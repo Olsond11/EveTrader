@@ -1,0 +1,819 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info with context %}
+{% block title %}EVE Trading Report{% endblock %}
+{% block extra_style %}
+        .action-btn {
+            display: inline-block;
+            padding: 10px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            text-decoration: none;
+            font-weight: 600;
+        }
+        .btn-sm {
+            display: inline-block;
+            padding: 5px 10px;
+            border-radius: 6px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--muted);
+            font-size: 0.8em;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .btn-sm:hover { color: var(--text); border-color: var(--accent); }
+        .cards {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 16px;
+            margin-bottom: 28px;
+        }
+        .card {
+            background: var(--card);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            padding: 18px;
+        }
+        .card small { display: block; color: var(--muted); margin-bottom: 8px; }
+        .card strong { font-size: 1.7rem; }
+        /* Sparkline inside a stat card (2026-10-04). The card's own value
+           stays the headline; the trend is deliberately quiet underneath it.
+           Geometry is built server-side (report_and_holdings._spark_path),
+           so this is only presentation. */
+        /* Fixed 28px band, full card width. The stretch is made harmless by
+           vector-effect: non-scaling-stroke on every mark -- see
+           report_and_holdings.SPARK_WIDTH's comment for why this beats both
+           a plain stretch (squashed marks) and uniform scaling (the band's
+           height tracked the card width, 21.7px to 51.3px across viewports). */
+        .card-spark { display: block; margin-top: 10px; width: 100%; height: 28px; overflow: visible; }
+        .card-spark .spark-line { fill: none; stroke: var(--spark); stroke-width: 2;
+                                  stroke-linejoin: round; stroke-linecap: round;
+                                  vector-effect: non-scaling-stroke; }
+        .card-spark .spark-area { fill: var(--spark); opacity: 0.10; stroke: none; }
+        /* The end marker is a zero-length round-capped stroke, not a <circle>:
+           a radius is geometry and would stretch with the viewBox, a stroke
+           width does not. 7px of stroke = a 7px dot, round at any width.
+           Drawn twice -- the wider surface-coloured pass underneath is the
+           2px ring that keeps it legible where it crosses the line. */
+        .card-spark .spark-dot { fill: none; stroke: var(--spark); stroke-width: 7;
+                                 stroke-linecap: round; vector-effect: non-scaling-stroke; }
+        .card-spark .spark-dot-ring { fill: none; stroke: var(--card); stroke-width: 11;
+                                      stroke-linecap: round; vector-effect: non-scaling-stroke; }
+        /* Hairline zero reference, one step off the surface. Only drawn when
+           the range actually spans zero -- net profit does go negative. */
+        .card-spark .spark-zero { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+        /* min-height, not height: the message wraps to two lines on a narrow
+           card (a 4-column layout around 1024-1280px), and a fixed 28px box
+           let it spill past the card's padding. */
+        .card-spark-empty { display: block; margin-top: 10px; min-height: 28px; font-size: 11px;
+                            color: var(--muted); line-height: 1.3; }
+        .range-tabs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+        .range-tabs a {
+            padding: 4px 10px; border-radius: 999px; font-size: 12px; text-decoration: none;
+            color: var(--muted); border: 1px solid var(--line);
+        }
+        .range-tabs a:hover { color: var(--text); }
+        .range-tabs a.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+        .panel {
+            background: rgba(var(--panel-rgb), 0.95);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            padding: 18px;
+            margin-bottom: 28px;
+        }
+        h1, h2, h3 { margin-top: 0; }
+        .toolbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 16px;
+            flex-wrap: wrap;
+            margin-bottom: 18px;
+        }
+        table {
+            border-collapse: collapse;
+            width: 100%;
+            margin-bottom: 10px;
+            background: rgba(var(--bg-rgb), 0.4);
+        }
+        th, td { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--line); }
+        th:first-child, td:first-child { text-align: left; }
+        .positive { color: var(--good); font-weight: bold; }
+        .negative { color: var(--bad); font-weight: bold; }
+        .totals td { font-weight: bold; border-top: 2px solid var(--line); }
+        /* Click-to-sort column headers on the Holdings tables (see the
+           sort script at the bottom of this file). Only the headers the
+           script actually wires up get .sortable, so the blank action
+           column at the end of each table keeps a normal cursor and no
+           arrow. The arrow is a ::after glyph rather than a separate
+           element so it can't disturb the cell's own layout. */
+        th.sortable { cursor: pointer; user-select: none; }
+        th.sortable:hover { color: var(--accent); }
+        th.sort-asc::after { content: " \25B2"; font-size: 10px; }
+        th.sort-desc::after { content: " \25BC"; font-size: 10px; }
+        .muted { color: var(--muted); }
+        .cache-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 14px;
+            margin: 0 0 18px;
+            border-radius: 999px;
+            font-size: 13px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--muted);
+        }
+        .cache-badge .cache-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--muted);
+            flex-shrink: 0;
+        }
+        .cache-badge strong { color: var(--text); }
+        .cache-badge.fresh {
+            border-color: var(--accent);
+            background: rgba(84, 208, 255, 0.12);
+            color: var(--text);
+        }
+        .cache-badge.fresh .cache-dot { background: var(--good); box-shadow: 0 0 6px var(--good); }
+        .cache-badge.expired {
+            border-color: var(--bad);
+            background: rgba(255, 107, 107, 0.1);
+            color: var(--text);
+        }
+        .cache-badge.expired .cache-dot { background: var(--bad); }
+        .cache-badge.disabled { color: var(--muted); }
+        .cache-badge.disabled .cache-dot { background: var(--muted); }
+        .cache-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 0 0 18px; }
+        .cache-row .cache-badge { margin: 0; }
+        .auto-refresh-toggle {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 13px;
+            color: var(--muted);
+            cursor: pointer;
+        }
+        .auto-refresh-toggle input { cursor: pointer; }
+{% endblock %}
+{% block content %}
+        {% if all_characters %}
+        <div class="panel" style="margin-bottom: 20px; display: flex; align-items: center; gap: 10px;">
+            <form method="post" action="/settings/character" style="display: flex; align-items: center; gap: 10px;">
+                <label for="selected_character_id" style="font-weight: 600;"
+                       title="Which character Arbitrage's skill-adjusted Ship dropdown and the whole Production page are scoped to -- switch here and it applies everywhere those are used, no need to hunt down a per-page picker. Overview and My Orders don't use this by design, not because it's unfinished -- trading (wallet/orders) stays on your primary character and the profit ledger stays pooled across characters on purpose (see MULTI_CHARACTER_PLAN.md's Phase 4), since your trading model moves stock between characters as a normal step and a per-character split would misrepresent that as a loss.">Character:</label>
+                <select name="character_id" id="selected_character_id" onchange="this.form.submit()">
+                    {% for c in all_characters %}
+                    <option value="{{ c.character_id }}" {{ "selected" if c.character_id == selected_character_id else "" }}>{{ c.name }}{% if c.is_primary %} (primary){% endif %}</option>
+                    {% endfor %}
+                </select>
+            </form>
+        </div>
+        {% endif %}
+
+        <div class="cache-row">
+            <div id="cache-countdown" class="cache-badge"
+                data-has-data="{{ 'true' if character_data_status.has_data else 'false' }}"
+                data-seconds-remaining="{{ character_data_status.seconds_remaining }}"
+                data-ttl-seconds="{{ character_data_status.ttl_seconds }}"
+                data-auto-refresh-enabled="{{ 'true' if character_data_status.auto_refresh_enabled else 'false' }}"><span class="cache-dot"></span><span class="cache-badge-text"></span></div>
+
+            <form method="POST" action="/settings/auto_refresh">
+                <label class="auto-refresh-toggle" title="When on, wallet/order/blueprint data refreshes from ESI on its own every 5 minutes (on page views and in the background) -- when off, nothing updates automatically and you'll need to click Refresh Now yourself.">
+                    <input type="checkbox" name="auto_refresh_enabled"
+                           {{ "checked" if character_data_status.auto_refresh_enabled else "" }}
+                           onchange="this.form.submit()">
+                    Auto-refresh from ESI
+                </label>
+            </form>
+        </div>
+
+        {# Time range for the four realized-profit figures AND the Profit by
+           Item table below them (the maintainer, 2026-10-04). Plain links, not a form:
+           the range belongs in the URL so a particular view is bookmarkable
+           and the back button works. #}
+        <div class="toolbar" style="margin-bottom: 14px;">
+            <div class="range-tabs">
+                <span class="muted" style="font-size: 12px; margin-right: 4px;">Showing:{% call info("this time range") %}
+            These four figures and the <strong>Profit by Item</strong> table below are limited to
+            {{ profit_range_label|lower }}. Holdings, capital tied up and order health are not &mdash; those are
+            "what you own right now", so a time window doesn't apply to them.
+<br><br>
+            <strong>Market fees</strong> is every broker fee and all sales tax you actually paid, over your sell
+            revenue for the same window. Broker fees include the ones charged for placing BUY orders &mdash; EVE
+            charges that fee on any order that isn't an immediate fill, whichever side it's on &mdash; so this is
+            "what the market cost me per ISK of sales", not the rate you'd pay on one sale. For that, see the
+            rates on the Production page, which come from your trained Accounting and Broker Relations.
+            {% if profit_range in ('24h', '7d') %}
+            On a short range this figure is noisy by nature: EVE charges a broker fee when an order is
+            <em>created</em>, not when it fills, so this window includes fees for orders that haven't sold yet and
+            excludes fees for sales that closed here but were listed earlier.
+            {% endif %}
+            {% endcall %}</span>
+                {% for key, label, _days in profit_ranges %}
+                <a href="{{ url_for('report', profit_range=key) }}"
+                   class="{{ 'active' if key == profit_range else '' }}">{{ label }}</a>
+                {% endfor %}
+            </div>
+        </div>
+
+        {% macro sparkline(geo, caption) %}
+            {% if geo %}
+            {# role=img + a title: a 12-point trend line is decorative detail
+               next to the number it sits under, so it gets one accessible
+               description rather than a per-point hover layer. The exact
+               values are all in the Profit by Item table and the
+               reconciliation below -- nothing is gated behind the picture. #}
+            <svg class="card-spark" viewBox="0 0 {{ geo.width }} {{ geo.height }}"
+                 preserveAspectRatio="none" role="img" aria-label="{{ caption }}">
+                <title>{{ caption }}</title>
+                {% if geo.has_zero %}
+                <line class="spark-zero" x1="0" y1="{{ geo.zero_y }}" x2="{{ geo.width }}" y2="{{ geo.zero_y }}"/>
+                {% endif %}
+                {% if geo.area %}<path class="spark-area" d="{{ geo.area }}"/>{% endif %}
+                <path class="spark-line" d="{{ geo.line }}"/>
+                <path class="spark-dot-ring" d="M {{ geo.last_x }} {{ geo.last_y }} L {{ geo.last_x }} {{ geo.last_y }}"/>
+                <path class="spark-dot" d="M {{ geo.last_x }} {{ geo.last_y }} L {{ geo.last_x }} {{ geo.last_y }}"/>
+            </svg>
+            {% else %}
+            <span class="card-spark-empty">Not enough history in this range to show a trend</span>
+            {% endif %}
+        {% endmacro %}
+
+        <div class="cards">
+            <div class="card">
+                <small>Gross trading profit &middot; {{ profit_range_label|lower }}</small>
+                <strong>{{ "{:,.2f}".format(grand_total_net) }}</strong>
+                {{ sparkline(spark.gross, "Gross trading profit across " ~ profit_range_label|lower ~ ", in 12 equal periods, oldest first") }}
+            </div>
+            <div class="card">
+                <small>Broker fees &middot; {{ profit_range_label|lower }}</small>
+                <strong class="negative">-{{ "{:,.2f}".format(broker_fees) }}</strong>
+                {{ sparkline(spark.broker_fees, "Broker fees charged across " ~ profit_range_label|lower ~ ", in 12 equal periods, oldest first") }}
+            </div>
+            <div class="card">
+                <small>Net after fees &middot; {{ profit_range_label|lower }}</small>
+                <strong>{{ "{:,.2f}".format(final_total) }}</strong>
+                {{ sparkline(spark.net, "Net profit after fees across " ~ profit_range_label|lower ~ ", in 12 equal periods, oldest first" ~ (". The horizontal rule is zero; the line dips below it in loss-making periods." if spark.net and spark.net.has_zero else ". It stays positive throughout, so no zero rule is drawn.")) }}
+            </div>
+            <div class="card">
+                <small>Market fees &middot; % of sales &middot; {{ profit_range_label|lower }}</small>
+                <strong>{{ "%.2f"|format(effective_fee_rate) }}%</strong>
+                {{ sparkline(spark.fee_rate, "Market fees as a percentage of sales across " ~ profit_range_label|lower ~ ", in 12 equal periods, oldest first" ~ (", ranging %.2f%% to %.2f%%"|format(spark.fee_rate.min, spark.fee_rate.max) if spark.fee_rate else "") ~ ". The scale fits that band rather than starting at zero. Gaps are periods with no sales.") }}
+            </div>
+        </div>
+
+        <div class="panel">
+            <h2>Order Health</h2>
+            <div class="cards" style="margin-top: 12px; margin-bottom: 18px;">
+                <div class="card">
+                    <small>Sell orders best</small>
+                    <strong>{{ order_summary.sell_best }}</strong>
+                </div>
+                <div class="card">
+                    <small>Sell orders undercut</small>
+                    <strong class="negative">{{ order_summary.sell_undercut }}</strong>
+                </div>
+                <div class="card">
+                    <small>Buy orders best</small>
+                    <strong>{{ order_summary.buy_best }}</strong>
+                </div>
+                <div class="card">
+                    <small>Buy orders undercut</small>
+                    <strong class="negative">{{ order_summary.buy_undercut }}</strong>
+                </div>
+                {% if order_summary.unknown %}
+                <div class="card">
+                    <small>Status unknown (ESI error)</small>
+                    <strong class="muted">{{ order_summary.unknown }}</strong>
+                </div>
+                {% endif %}
+            </div>
+            {% if order_alerts %}
+            <table>
+                <tr><th>Item</th><th>Side</th><th>My Price</th><th>Best Price</th><th>Status</th></tr>
+                {% for s in order_alerts %}
+                <tr>
+                    <td>{{ s.name }}</td>
+                    <td>{{ 'Buy' if s.is_buy_order else 'Sell' }}</td>
+                    <td>{{ "{:,.2f}".format(s.my_price) }}</td>
+                    <td>{{ "{:,.2f}".format(s.best_price) }}</td>
+                    <td class="undercut">Undercut</td>
+                </tr>
+                {% endfor %}
+            </table>
+            {% else %}
+            <p class="muted">All active orders are currently priced at or better than the best competing price.</p>
+            {% endif %}
+        </div>
+
+        {% if arbitrage_alerts %}
+        <div class="panel">
+            <div class="toolbar">
+                <h2 style="margin: 0;">Arbitrage Alerts</h2>
+                <a href="/arbitrage" class="action-btn">Open Scanner</a>
+            </div>
+            <table>
+                <tr><th>Item</th><th>Route</th><th>Net Profit</th><th>Profit/m&sup3;</th></tr>
+                {% for a in arbitrage_alerts %}
+                <tr>
+                    <td>{{ a.item_name }}</td>
+                    <td class="muted">{{ a.origin_hub }} &rarr; {{ a.destination_hub }}</td>
+                    <td class="positive">{{ "{:,.2f}".format(a.net_profit) }}</td>
+                    <td class="positive">{{ "{:,.2f}".format(a.profit_per_m3) }}</td>
+                </tr>
+                {% endfor %}
+            </table>
+        </div>
+        {% endif %}
+
+        <div class="panel">
+            <div class="toolbar">
+                <h1>Profit by Item {% call info("Profit by Item") %}
+The Net Profit column above only ever charges an item the broker fees this app could actually prove were caused by an order for that item (matched by exact timestamp against your order history) — so summing that column won't match "Total (after broker fees)" below it, and the gap can be large. It's made up of: broker fees from before this app started tracking individual order timestamps (unrecoverable — there's no way to retroactively figure out which historical order a fee belonged to), a handful of fees whose item was known but whose side (buy vs. sell) wasn't, and the buy-side fee already sunk into stock you're still holding (that portion belongs to its cost basis under "Current Holdings" below, not to a closed sale's realized profit, so it's deliberately left out of the per-item rows here rather than double-counted).
+                {% if unattributed_broker_fees %}
+                Of the {{ "{:,.2f}".format(broker_fees) }} ISK in total broker fees, {{ "{:,.2f}".format(unattributed_broker_fees) }} ISK couldn't be matched to a specific item at all (wrong side or no match).
+                {% endif %}
+                {% if since %}
+                <p><strong>Why the same sale can show a different net in a different range.</strong>
+                The two halves of a trade are dated differently and neither date is wrong. Profit is dated when the
+                sale <em>closed</em>; a broker fee is dated when the order was <em>posted or repriced</em>, because
+                that is when EVE charges it. So a sale that closed inside this window, on an order you listed before
+                it began, appears here with its profit and without its fee &mdash; and that item's net is overstated
+                in this view by exactly the fee. Widen the range and both halves fall inside it. All time is the only
+                view where every fee sits beside the sale it paid for.</p>
+                <p>A dash in the Broker Fees column therefore means "no fee attributed <em>in this window</em>",
+                not "this item cost nothing to list".</p>
+                {% endif %}
+{% endcall %}</h1>
+                <form method="POST" action="/refresh">
+                    <button type="submit" class="action-btn">Refresh Now</button>
+                </form>
+            </div>
+            <table>
+                <tr><th>Item</th><th>Qty</th><th>Broker Fees</th><th>Net Profit</th></tr>
+                {% for name, qty, gross, tax, broker_fee, net in items %}
+                <tr>
+                    <td>{{ name }}</td>
+                    <td>{{ qty }}</td>
+                    <td class="{{ 'negative' if broker_fee else 'muted' }}"
+                        {% if not broker_fee and since %}title="No broker fee is attributed to this item inside this window. That does NOT mean the order was free to list -- a fee is dated when the order was posted, so an order listed before this window began has its fee outside it while the sale sits inside. This row's net is overstated by that fee; widen the range to see both halves."{% endif %}>{{
+                        "-{:,.2f}".format(broker_fee) if broker_fee else "&mdash;"|safe }}</td>
+                    <td class="{{ 'positive' if net >= 0 else 'negative' }}">{{ "{:,.2f}".format(net) }}</td>
+                </tr>
+                {% endfor %}
+                <tr class="totals">
+                    <td colspan="3">Total (before broker fees)</td>
+                    <td>{{ "{:,.2f}".format(grand_total_net) }}</td>
+                </tr>
+                <tr class="totals">
+                    <td colspan="3">Broker fees charged above (per item)</td>
+                    <td class="negative">-{{ "{:,.2f}".format(items_broker_fee_total) }}</td>
+                </tr>
+                {% if fees_not_reflected_in_items %}
+                <tr class="totals">
+                    <td colspan="3">Broker fees not tied to a specific item above</td>
+                    <td class="negative">-{{ "{:,.2f}".format(fees_not_reflected_in_items) }}</td>
+                </tr>
+                {% endif %}
+                <tr class="totals">
+                    <td colspan="3">Total broker fees paid (whole account)</td>
+                    <td class="negative">-{{ "{:,.2f}".format(broker_fees) }}</td>
+                </tr>
+                <tr class="totals">
+                    <td colspan="3">Total (after broker fees)</td>
+                    <td>{{ "{:,.2f}".format(final_total) }}</td>
+                </tr>
+                <tr class="totals">
+                    <td colspan="3">Effective broker fee rate</td>
+                    <td>{{ "%.2f"|format(effective_fee_rate) }}%</td>
+                </tr>
+            </table>
+            
+        </div>
+
+        <div class="panel">
+            <h1>Realized Return per Day {% call info("Realized Return per Day") %}
+Every return-per-day figure on My Orders and Station Trading is a PROJECTION &mdash; what an order should earn, at an assumed share of the item's daily volume, over an estimated fill time. This table is the other half: what your closed trades actually returned, per ISK, per day it was tied up. Nothing here is assumed; it already happened.
+            <p>The arithmetic is total net profit divided by ISK-days &mdash; capital multiplied by the days it was committed, summed across every flip. That is deliberately NOT the average of each flip's own rate: a 200 ISK profit held for half a day is an enormous daily percentage on almost no capital, and averaging it beside a month-long hold would let the trivial trade dominate a figure that is supposed to be about ISK.</p>
+            <p>Trades closed within {{ "%.0f"|format(realized_instant_hours) }} hour(s) are counted separately as instant flips rather than folded in. They tie up capital for essentially no time, so they divide real profit by nearly nothing and report a daily return in the thousands of percent &mdash; true, and useless next to a number meant for judging slow orders.</p>
+            <p>Net profit here is the same broker-fee-attributed figure the Profit by Item table uses, over the same window, so the two can't disagree.</p>
+{% endcall %}</h1>
+            {% if realized_error %}
+            <p class="note"><strong class="negative">This table could not be built:</strong> {{ realized_error }}. The figures above are unaffected.</p>
+            {% elif realized_total and realized_total.return_per_day is not none %}
+            <p class="note">Across {{ realized_total.flips }} closed flip(s) in this window, your capital earned
+                <strong class="{{ 'positive' if realized_total.return_per_day >= 0 else 'negative' }}">{{ "%.3f"|format(realized_total.return_per_day * 100) }}%/day</strong>
+                &mdash; {{ "{:,.0f}".format(realized_total.net_profit) }} ISK over {{ "{:,.0f}".format(realized_total.isk_days) }} ISK-days committed.
+                Compare that against the projected figures on My Orders.
+                {% if realized_total.instant_flips %}({{ realized_total.instant_flips }} instant flip(s) excluded.){% endif %}
+            </p>
+            {% else %}
+            <p class="note">Nothing in this window was held long enough to measure a daily return{% if realized_total and realized_total.instant_flips %} &mdash; all {{ realized_total.instant_flips }} flip(s) closed within {{ "%.0f"|format(realized_instant_hours) }} hour(s){% endif %}.</p>
+            {% endif %}
+            <table>
+                <tr><th>Item</th><th>Flips</th><th>Net Profit</th><th title="Capital multiplied by the days it was tied up, summed. The denominator of the return.">ISK-days</th><th>Avg Hold</th><th title="Net profit divided by ISK-days. Comparable across items of any price, and directly comparable to the projected figure on My Orders.">Return/day</th></tr>
+                {% for r in realized_rows %}
+                <tr>
+                    <td>{{ r.name }}{% if r.instant_flips %}<span class="muted" title="Closed too fast to contribute to a daily rate; excluded from the columns to the right."> &middot; {{ r.instant_flips }} instant</span>{% endif %}</td>
+                    <td>{{ r.flips }}</td>
+                    <td class="{{ 'positive' if (r.net_profit or 0) >= 0 else 'negative' }}"
+                        {% if r.instant_flips and r.instant_net_profit %}title="{{ "{:,.2f}".format(r.instant_net_profit) }} ISK of this was earned on {{ r.instant_flips }} instant flip(s), which tied up no measurable capital-time and are excluded from Return/day. That column divides the remaining {{ "{:,.2f}".format(r.rated_net_profit) }} ISK by the ISK-days shown."{% endif %}>{{
+                        "{:,.2f}".format(r.net_profit) if r.net_profit is not none else "&mdash;"|safe }}{% if r.instant_flips and r.instant_net_profit %}<span class="muted"> *</span>{% endif %}</td>
+                    <td class="muted">{{ "{:,.0f}".format(r.isk_days) }}</td>
+                    <td class="muted">{{ "%.1f"|format(r.avg_hold_days) ~ "d" if r.avg_hold_days is not none else "&mdash;"|safe }}</td>
+                    <td class="{{ 'positive' if (r.return_per_day or 0) >= 0 else 'negative' }}">{% if r.return_per_day is not none %}{{ "%.3f"|format(r.return_per_day * 100) }}%/day{% else %}<span class="muted" title="Every trade in this item closed too fast to measure, or its net profit could not be attributed.">not measurable</span>{% endif %}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="6" class="muted">No closed flips in this window.</td></tr>
+                {% endfor %}
+            </table>
+        </div>
+
+        <div class="panel">
+            <h2>Quick links</h2>
+            <div class="nav">
+                <a href="/orders">View My Orders</a>
+                <a href="/arbitrage">Open Arbitrage Scanner</a>
+            </div>
+        </div>
+
+        <div class="panel">
+            <h2>Current Holdings {% call info("Current Holdings") %}
+{% if holdings_reconciled %}
+            <p>Stock you've bought but haven't sold yet, cross-checked against your actual inventory -- capital tied up, valued at what you actually paid (not live market price). Items used up outside the market (industry jobs, ship fitting, contracts, losses) are excluded.</p>
+            {% else %}
+            <p>Stock you've bought but haven't sold yet -- capital tied up, valued at what you actually paid (not live market price). This is a transactions-only estimate; delete token.json, log in again, then click "Refresh Now" to cross-check it against your real inventory.</p>
+            {% endif %}
+<p>Breakeven is the price you'd need to sell above (as your own new sell order) to not lose money on this stock from here forward, after sales tax and broker fee
+                {% if holdings_fee_rate_source == "skills" %}
+                (using your actual trained skill levels).
+                {% elif holdings_fee_rate_source == "history" %}
+                (estimated from your recent trading history — train and sync Accounting/Broker Relations for an exact number).
+                {% else %}
+                (EVE's base rates — sync your skills or trade a bit for a more accurate estimate).
+                {% endif %}
+                Where possible, it also folds in the broker fee you already paid to create the buy order that got you this stock, so the number reflects everything spent so far, not just the raw purchase price — but only for stock you haven't sold any of yet, to avoid double-counting a fee that's already been subtracted from a closed sale's profit above. For anything you've partially sold, that sunk fee is left out here (already reflected in the broker fee totals above instead), so breakeven is a slight underestimate for those rows rather than a double-counted overestimate.</p>
+            {% endcall %}</h2>
+            <div class="cards" style="margin-top: 12px; margin-bottom: 18px;">
+                <div class="card">
+                    <small>Capital tied up</small>
+                    <strong>{{ "{:,.2f}".format(holdings_value) }}</strong>
+                </div>
+                <div class="card">
+                    <small>Distinct items held</small>
+                    <strong>{{ holdings|length }}</strong>
+                </div>
+            </div>
+            {% if holdings %}
+            {% set produced_count = holdings | selectattr(7) | list | length %}
+            {% if produced_count %}
+            <label class="muted" style="display: block; margin-bottom: 8px; cursor: pointer;"
+                   title="Shows only items you manufactured -- anything with stock left from a delivered job. Hides bought ore, minerals and everything else you're sitting on, so the breakeven you're hunting for isn't buried.">
+                <input type="checkbox" id="produced-only"> Only the {{ produced_count }} items I produced
+            </label>
+            {% endif %}
+            <table data-sortable id="holdings-table">
+                <tr><th>Item</th><th>Qty Remaining</th><th>Avg Cost</th><th>Value</th><th>Breakeven</th><th>Location</th><th></th></tr>
+                {% for type_id, name, qty, avg_cost, value, breakeven_price, location_summary, is_produced in holdings %}
+                <tr{% if is_produced %} data-produced="1"{% endif %}>
+                    <td>{{ name }}{% if is_produced %}
+                        <span class="muted" title="You manufactured at least some of this">· made</span>{% endif %}</td>
+                    <td>{{ qty }}</td>
+                    <td>{{ "{:,.2f}".format(avg_cost) }}</td>
+                    <td>{{ "{:,.2f}".format(value) }}</td>
+                    <td>{{ "{:,.2f}".format(breakeven_price) if breakeven_price is not none else "—" }}</td>
+                    <td>{{ location_summary }}</td>
+                    <td>
+                        <form method="POST" action="/holdings/tag" style="margin: 0;">
+                            <input type="hidden" name="type_id" value="{{ type_id }}">
+                            <button type="submit" class="btn-sm" title="Move this item out of trading inventory -- excludes it from Capital Tied Up and breakeven pricing.">Mark as personal</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </table>
+
+            <script>
+            // Pure show/hide on rows already rendered -- no reload, and the
+            // sort state survives flipping it.
+            (function () {
+                const toggle = document.getElementById('produced-only');
+                if (!toggle) return;
+                const table = document.getElementById('holdings-table');
+                toggle.addEventListener('change', function () {
+                    table.querySelectorAll('tr[data-produced], tr:not([data-produced])')
+                         .forEach(function (row, index) {
+                        if (index === 0 || row.querySelector('th')) return;
+                        row.hidden = toggle.checked && row.dataset.produced !== '1';
+                    });
+                });
+            })();
+            </script>
+            {% else %}
+            <p class="muted">None -- everything bought has been sold.</p>
+            {% endif %}
+        </div>
+
+        {% if personal_holdings %}
+        <div class="panel">
+            <h2>Personal Holdings (Not For Sale) {% call info("Personal Holdings (Not For Sale)") %}
+Stock you've manually tagged as not for sale -- a ship you fly, a fitted-out spare, a stash you keep on hand. Same reconciled quantity and cost basis as Current Holdings above, but left out of "Capital tied up" there, since this stock was never headed for a sale to unlock. Breakeven is still shown for reference in case you ever change your mind.
+{% endcall %}</h2>
+            
+            <div class="cards" style="margin-top: 12px; margin-bottom: 18px;">
+                <div class="card">
+                    <small>Value (informational only)</small>
+                    <strong>{{ "{:,.2f}".format(personal_holdings_value) }}</strong>
+                </div>
+                <div class="card">
+                    <small>Distinct items</small>
+                    <strong>{{ personal_holdings|length }}</strong>
+                </div>
+            </div>
+            <table data-sortable>
+                <tr><th>Item</th><th>Qty</th><th>Avg Cost</th><th>Value</th><th>Breakeven</th><th>Location</th><th></th></tr>
+                {% for type_id, name, qty, avg_cost, value, breakeven_price, location_summary, is_produced in personal_holdings %}
+                <tr>
+                    <td>{{ name }}</td>
+                    <td>{{ qty }}</td>
+                    <td>{{ "{:,.2f}".format(avg_cost) }}</td>
+                    <td>{{ "{:,.2f}".format(value) }}</td>
+                    <td>{{ "{:,.2f}".format(breakeven_price) if breakeven_price is not none else "—" }}</td>
+                    <td>{{ location_summary }}</td>
+                    <td>
+                        <form method="POST" action="/holdings/untag" style="margin: 0;">
+                            <input type="hidden" name="type_id" value="{{ type_id }}">
+                            <button type="submit" class="btn-sm" title="Move this item back into trading inventory.">Back to trading</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </table>
+        </div>
+        {% endif %}
+
+        {% if unmatched_sales %}
+        <div class="panel">
+            <h2>Sold With No Tracked Cost Basis {% call info("Sold With No Tracked Cost Basis") %}
+These sold on the market but were never bought on the market — manufactured from a blueprint, mined and reprocessed, looted, salvaged, moved in from a contract or corp hangar, or acquired before this tool started tracking. There's no purchase price on record to net against the sale, so profit for these is genuinely unknown (not zero) and they're deliberately left out of the Profit by Item totals above rather than counted as if they cost nothing. This revenue IS already included in the "Market fees" card's sell-value denominator further up the page.
+{% endcall %}</h2>
+            
+            <div class="cards" style="margin-top: 12px; margin-bottom: 18px;">
+                <div class="card">
+                    <small>Gross revenue, unknown profit</small>
+                    <strong>{{ "{:,.2f}".format(unmatched_sales_value) }}</strong>
+                </div>
+                <div class="card">
+                    <small>Distinct items</small>
+                    <strong>{{ unmatched_sales|length }}</strong>
+                </div>
+            </div>
+            <table>
+                <tr><th>Item</th><th>Qty Sold</th><th>Gross Revenue</th></tr>
+                {% for name, type_id, qty, value in unmatched_sales %}
+                <tr>
+                    <td>{{ name }}</td>
+                    <td>{{ qty }}</td>
+                    <td>{{ "{:,.2f}".format(value) }}</td>
+                </tr>
+                {% endfor %}
+            </table>
+        </div>
+        {% endif %}
+{% endblock %}
+{% block extra_scripts %}
+<script>
+    // Countdown to when your wallet/transaction data auto-refreshes from
+    // ESI again (see app.get_or_refresh_character_data /
+    // get_character_data_status). This page now pulls fresh data on its
+    // own once that timer runs out -- no need to click "Refresh Now"
+    // unless you want it sooner. Purely informational, doesn't trigger
+    // anything itself; the next page load (including the one right after
+    // this countdown hits zero) is what actually re-syncs.
+    //
+    // When auto-refresh is OFF (see the checkbox next to this badge), the
+    // countdown would be actively misleading -- it'd keep ticking down
+    // and hit "due for a refresh" even though nothing is going to
+    // actually refresh on its own anymore -- so this skips the countdown
+    // entirely in that state and says so plainly instead.
+    (function () {
+        const el = document.getElementById('cache-countdown');
+        if (!el) {
+            return;
+        }
+        const textEl = el.querySelector('.cache-badge-text');
+        const hasData = el.dataset.hasData === 'true';
+        const autoRefreshEnabled = el.dataset.autoRefreshEnabled === 'true';
+        let secondsRemaining = Math.round(Number(el.dataset.secondsRemaining) || 0);
+
+        function formatMMSS(totalSeconds) {
+            const clamped = Math.max(0, totalSeconds);
+            const m = Math.floor(clamped / 60);
+            const s = clamped % 60;
+            return m + ':' + String(s).padStart(2, '0');
+        }
+
+        function render() {
+            if (!autoRefreshEnabled) {
+                el.classList.remove('fresh', 'expired');
+                el.classList.add('disabled');
+                textEl.textContent = hasData
+                    ? 'Auto-refresh is off -- showing wallet data from your last refresh. Click Refresh Now to update.'
+                    : 'Auto-refresh is off and no wallet data has been synced yet -- click Refresh Now to pull it from ESI.';
+            } else if (!hasData) {
+                el.classList.remove('fresh', 'expired', 'disabled');
+                textEl.textContent = 'No wallet data synced yet -- loading this page will pull it from ESI.';
+            } else if (secondsRemaining <= 0) {
+                el.classList.remove('fresh', 'disabled');
+                el.classList.add('expired');
+                textEl.textContent = 'Wallet data is due for a refresh -- reloading this page will pull fresh data from ESI.';
+            } else {
+                el.classList.remove('expired', 'disabled');
+                el.classList.add('fresh');
+                textEl.innerHTML = 'Showing wallet data synced this cycle -- auto-refreshes from ESI in <strong>' + formatMMSS(secondsRemaining) + '</strong>';
+            }
+        }
+
+        render();
+        if (autoRefreshEnabled && hasData && secondsRemaining > 0) {
+            const tick = setInterval(function () {
+                secondsRemaining -= 1;
+                render();
+                if (secondsRemaining <= 0) {
+                    clearInterval(tick);
+                }
+            }, 1000);
+        }
+    })();
+
+    /* Click-to-sort column headers on the Holdings tables (the maintainer,
+       2026-10-04: "can you make current holdings sortable?").
+
+       DONE IN THE BROWSER, not with a server round-trip. These tables are
+       a few hundred rows at most and are already fully rendered, so
+       sorting here is instant. A server-side sort would also have to
+       thread a sort key and direction through every link and every POST
+       redirect on this page alongside the profit range that already
+       lives in the query string (see report.profit_range_from_referrer)
+       -- more moving parts, for a slower result.
+
+       OPT-IN per table via data-sortable, rather than "every table on
+       the page". "Profit by Item" ends in a block of tr.totals summary
+       rows that must never be shuffled in among the data, and Order
+       Health / Arbitrage Alerts are short alert lists where sorting
+       earns nothing. The helper below pins tr.totals to the bottom
+       regardless, so switching another table on later is a one-attribute
+       change rather than a rewrite.
+
+       NOT SHARED WITH templates/arbitrage.html, which has its own older
+       copy of this idea -- deliberately, for now. That page's version
+       carries behaviour specific to it (stripping the security badge
+       glued to the front of a station name, keeping the expandable
+       hub-compare sub-row attached to its parent row) and nothing tests
+       it, so folding the two together is its own change with its own
+       verification, not a side effect of this one. */
+    (function () {
+        // Cells that mean "no value here" sort to the BOTTOM in both
+        // directions, so flipping the arrow never parades a column of
+        // blanks at you. The em dash is what Jinja renders for a missing
+        // breakeven price; the rest are here because other columns on
+        // this page have used each of them at some point.
+        const NO_VALUE = new Set(['', '-', '--', '–', '—', 'N/A']);
+
+        function cellText(row, index) {
+            const cell = row.children[index];
+            return cell ? cell.textContent.trim() : '';
+        }
+
+        function asNumber(text) {
+            // "1,234.56" -> 1234.56 and "12.50%" -> 12.5. Anything with
+            // other characters in it (an item name, a location summary
+            // like "Jita IV - Moon 4 (1,234)") returns null and is
+            // compared as text instead -- the whole string has to parse,
+            // so a stray number embedded in prose can never hijack the
+            // sort order of a text column.
+            const cleaned = text.replace(/,/g, '').replace(/%$/, '');
+            return /^-?\d+(\.\d+)?$/.test(cleaned) ? parseFloat(cleaned) : null;
+        }
+
+        function sortableRows(table) {
+            // table.rows, NOT table.children: the browser wraps the <tr>s
+            // of a plain <table><tr>...</table> in an implicit <tbody>, so
+            // children is just [tbody] and looking for rows there finds
+            // nothing at all. arbitrage.html shipped exactly that bug once
+            // and sorting silently did nothing on every table on the page.
+            // Row 0 is the header; tr.totals rows are footers and stay put.
+            return Array.from(table.rows).slice(1)
+                .filter((r) => !r.classList.contains('totals'));
+        }
+
+        function totalsRows(table) {
+            return Array.from(table.rows).filter((r) => r.classList.contains('totals'));
+        }
+
+        function makeSortable(table) {
+            const headerRow = table.rows[0];
+            if (!headerRow) return;
+            const headers = Array.from(headerRow.querySelectorAll('th'));
+            if (!headers.length) return;
+
+            let activeIndex = -1;
+            let descending = false;
+
+            function sortBy(columnIndex, th) {
+                const rows = sortableRows(table);
+                if (rows.length < 2) return;
+
+                // Decide numeric-vs-text from the DATA, not from the column
+                // heading: a column counts as numeric only if every cell
+                // that has a value at all parses as one. Qty, Avg Cost,
+                // Value and Breakeven land here; Item and Location don't.
+                const scored = rows.map((row, position) => {
+                    const text = cellText(row, columnIndex);
+                    const empty = NO_VALUE.has(text);
+                    return {
+                        row: row,
+                        position: position,
+                        empty: empty,
+                        num: empty ? null : asNumber(text),
+                        str: text.toLowerCase(),
+                    };
+                });
+                const filled = scored.filter((s) => !s.empty);
+                const numeric = filled.length > 0 && filled.every((s) => s.num !== null);
+
+                if (columnIndex === activeIndex) {
+                    descending = !descending;
+                } else {
+                    // First click: biggest first on a number column, A-Z on
+                    // a text one. Clicking "Value" to find your largest
+                    // position is the common case and shouldn't take two
+                    // clicks; clicking "Item" to find something by name
+                    // shouldn't start at Z.
+                    descending = numeric;
+                }
+                activeIndex = columnIndex;
+
+                scored.sort(function (a, b) {
+                    // Blanks last in BOTH directions -- deliberately not
+                    // flipped with the rest, see NO_VALUE above.
+                    if (a.empty !== b.empty) return a.empty ? 1 : -1;
+                    let result = 0;
+                    if (!a.empty) {
+                        result = numeric
+                            ? a.num - b.num
+                            : (a.str < b.str ? -1 : (a.str > b.str ? 1 : 0));
+                        if (descending) result = -result;
+                    }
+                    // Original row order breaks every tie, so equal values
+                    // keep the server's ordering instead of shuffling on
+                    // each click.
+                    return result || (a.position - b.position);
+                });
+
+                headers.forEach(function (h) {
+                    h.classList.remove('sort-asc', 'sort-desc');
+                    if (h.classList.contains('sortable')) h.setAttribute('aria-sort', 'none');
+                });
+                th.classList.add(descending ? 'sort-desc' : 'sort-asc');
+                th.setAttribute('aria-sort', descending ? 'descending' : 'ascending');
+
+                // One fragment, one reflow -- and appending an element that
+                // is already in the table MOVES it, so the old rows don't
+                // need removing first. The totals footer is re-appended
+                // after the data so it stays at the bottom.
+                const frag = document.createDocumentFragment();
+                scored.forEach(function (s) { frag.appendChild(s.row); });
+                totalsRows(table).forEach(function (r) { frag.appendChild(r); });
+                (table.tBodies[0] || table).appendChild(frag);
+            }
+
+            headers.forEach(function (th, columnIndex) {
+                // The action column ("Mark as personal" / "Back to
+                // trading") has an empty header and nothing to sort on.
+                if (!th.textContent.trim()) return;
+
+                th.classList.add('sortable');
+                th.title = 'Click to sort';
+                th.setAttribute('role', 'button');
+                th.setAttribute('tabindex', '0');
+                th.setAttribute('aria-sort', 'none');
+                th.addEventListener('click', function () { sortBy(columnIndex, th); });
+                th.addEventListener('keydown', function (event) {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        sortBy(columnIndex, th);
+                    }
+                });
+            });
+        }
+
+        document.querySelectorAll('table[data-sortable]').forEach(makeSortable);
+    })();
+</script>
+{% endblock %}

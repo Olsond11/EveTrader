@@ -1,0 +1,2439 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info, stock_notices with context %}
+{% block title %}Production{% endblock %}
+{% block extra_style %}
+        /* overflow-x: clip, NOT hidden -- the maintainer, 2026-08-28: the sticky
+           scrollbar bars below weren't sticking at all (just scrolling
+           normally with the page). Root cause: per the CSS Overflow spec,
+           an element with overflow-x set to anything other than
+           visible/clip while overflow-y is left at its default (visible)
+           has overflow-y silently forced to `auto` -- which turns
+           html/body into a new scroll container and breaks
+           `position: sticky` for every descendant on the page (a
+           well-documented CSS gotcha, confirmed here with a minimal
+           repro). `clip` is exempted from that auto-conversion rule, so
+           it keeps the original point of this rule (stop a wide table
+           from ever giving the whole PAGE a horizontal scrollbar) without
+           silently breaking sticky positioning elsewhere on the page. */
+        html, body { max-width: 100%; overflow-x: clip; }
+        .action-btn {
+            display: inline-block;
+            padding: 10px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            text-decoration: none;
+            font-weight: 600;
+        }
+        .row-action-btn {
+            padding: 5px 9px;
+            border-radius: 6px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            font-weight: 600;
+            font-size: 12px;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .row-action-btn:disabled { opacity: 0.6; cursor: default; }
+        .panel {
+            background: rgba(var(--panel-rgb), 0.95);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            padding: 18px;
+            margin-bottom: 28px;
+        }
+        .note { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+        .muted { color: var(--muted); font-size: 13px; }
+        .good { color: var(--good); font-weight: bold; }
+        .bad { color: var(--bad); font-weight: bold; }
+        .warn { color: var(--warn); font-weight: bold; }
+        .price-tiers { display: block; font-size: 12px; color: var(--muted); font-weight: normal; margin-top: 2px; }
+        /* .price-tiers sets its own colour, and both it and .bad are
+           single-class selectors -- so .bad on the same element loses,
+           and a warning written as class="price-tiers bad" renders in
+           ordinary muted grey. Its own class, defined after, so the
+           contested-stock line actually reads as a warning. */
+        .price-tiers.contested { color: var(--bad); }
+        .warn-box {
+            background: rgba(240, 180, 41, 0.1);
+            border: 1px solid var(--warn);
+            border-radius: 8px;
+            padding: 10px 14px;
+            margin-bottom: 18px;
+            color: var(--text);
+            font-size: 13px;
+        }
+        .activity-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+        .activity-tabs label {
+            padding: 8px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 13px;
+        }
+        .activity-tabs input { display: none; }
+        .activity-tabs input:checked + span { color: var(--accent-text); }
+        .activity-tabs label:has(input:checked) { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+        form { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+        select, input {
+            background: var(--panel-alt);
+            color: var(--text);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 9px 10px;
+        }
+        select#blueprint_item_id { min-width: 340px; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; vertical-align: top; }
+        th:first-child, td:first-child { text-align: left; white-space: normal; }
+        .column { width: 100%; overflow-x: auto; scrollbar-width: none; }
+        .column::-webkit-scrollbar { height: 0; }
+        /* A wide table's native horizontal scrollbar sits at the bottom of
+           the .column div -- for a long table that's far below the fold,
+           so reaching it means scrolling the whole page down first. This
+           bar is a synced stand-in that stays pinned to the bottom of the
+           VIEWPORT (via position: sticky) for as long as any part of the
+           table above it is still on screen, so there's always a reachable
+           scrollbar without hunting for it -- see initStickyScrollbars()
+           below, which creates/sizes one of these after every .column. The
+           real .column keeps its own overflow-x (mouse-drag/trackpad/shift
+           +wheel scrolling and keyboard focus still work on it directly);
+           only its native scrollbar rendering is hidden above so this is
+           the one scrollbar the user actually sees. */
+        .sticky-scrollbar {
+            position: sticky;
+            bottom: 0;
+            overflow-x: auto;
+            overflow-y: hidden;
+            height: 14px;
+            background: var(--panel);
+            border-top: 1px solid var(--line);
+            display: none;
+        }
+        .sticky-scrollbar-spacer { height: 1px; }
+        .error-box {
+            background: rgba(255, 107, 107, 0.1);
+            border: 1px solid var(--bad);
+            border-radius: 8px;
+            padding: 12px 14px;
+            margin-bottom: 20px;
+            color: var(--text);
+        }
+        .summary-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 14px;
+            margin-bottom: 24px;
+        }
+        .stat-card {
+            background: var(--card);
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            padding: 14px 16px;
+        }
+        .stat-card .label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+        .stat-card .value { font-size: 1.3rem; font-weight: bold; }
+        .estimate-note {
+            background: rgba(84, 208, 255, 0.08);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 12px 14px;
+            margin: 12px 0 20px;
+            font-size: 13px;
+            color: var(--muted);
+        }
+        h2 { font-size: 1.05rem; margin: 0 0 12px; }
+{% endblock %}
+{% block content %}
+    {# the maintainer, 2026-08-30: material costs can need buying at more than one
+       price to fill the full quantity once a hub's own order book (not
+       its whole region -- see industry_calculator._sell_orders_at_hub_station)
+       doesn't have enough at the single best price. Shared across every
+       "From market" cell below (shopping list, Build vs Buy, Invention)
+       so the breakdown looks the same everywhere it appears. #}
+    {% macro market_cell(m) %}
+        {% if m.qty_from_market > 0 %}
+            {% if m.market_unavailable %}
+                <span class="bad">{{ "{:,}".format(m.qty_from_market) }} @ no sell orders!</span>
+            {% elif m.market_price_tiers and m.market_price_tiers | length > 1 %}
+                <span>{{ "{:,}".format(m.qty_from_market - (m.market_depth_short or 0)) }} @ {{ "{:,.2f}".format(m.market_unit_cost) }} avg</span>
+                <span class="price-tiers">{% for t in m.market_price_tiers %}{{ "{:,}".format(t.qty) }} @ {{ "{:,.2f}".format(t.price) }}{% if not loop.last %} + {% endif %}{% endfor %}</span>
+                {% if m.market_depth_short %}
+                <span class="price-tiers warn">{{ "{:,}".format(m.market_depth_short) }} short -- not enough sell orders at this hub</span>
+                {% endif %}
+            {% else %}
+                {{ "{:,}".format(m.qty_from_market) }} @ {{ "{:,.2f}".format(m.market_unit_cost) }}
+                {% if m.market_depth_short %}
+                <span class="price-tiers warn">{{ "{:,}".format(m.market_depth_short) }} short -- not enough sell orders at this hub</span>
+                {% endif %}
+            {% endif %}
+        {% else %}
+            <span class="muted">—</span>
+        {% endif %}
+    {% endmacro %}
+    {# the maintainer, 2026-08-30: "Does the shopping list ever look at inventory
+       obtained outside the market? Like NPC drops?" / "I would like to
+       include them at market rate" -- qty_from_untracked_assets is real
+       stock with no buy/manufactured lot behind it -- loot, mission
+       rewards, salvage, and (since 2026-10-02) the corp hangar, which
+       has no lots at all because this app never syncs the corp wallet --
+       so it can't use a real cost basis; it's valued at the hub's
+       current best sell price instead, purely for the cost total --
+       nothing is actually being bought.
+       Shared across the same three tables as market_cell above. #}
+    {% macro owned_cell(m) %}
+        {% if m.qty_from_cost_basis > 0 %}
+            {{ "{:,}".format(m.qty_from_cost_basis) }} @ {{ "{:,.2f}".format(m.cost_basis_unit_cost) }}
+        {% elif m.qty_from_untracked_assets == 0 %}
+            <span class="muted">—</span>
+        {% endif %}
+        {% if m.qty_from_untracked_assets > 0 %}
+            <span class="price-tiers">+{{ "{:,}".format(m.qty_from_untracked_assets) }} already owned, no purchase record{% if m.untracked_unit_cost %} (valued @ {{ "{:,.2f}".format(m.untracked_unit_cost) }} market rate){% elif m.untracked_price_unavailable %} (no market price to value it){% endif %}</span>
+        {% endif %}
+        {# Owned / committed / free (2026-10-25). Shown, never subtracted:
+           this list's quantities are exactly what they were before this
+           column existed. The contested figure is the one that bites --
+           stock counted as "already owned" here that an unstarted plan
+           line is also counting on. #}
+        {% if m.contested_quantity %}
+            <span class="price-tiers contested"
+                  title="Your open build plans still need {{ '{:,}'.format(m.committed_elsewhere) }} of this, and {{ '{:,}'.format(m.contested_quantity) }} of what this list counts as already owned is the same stock. Nothing above has been adjusted for it -- build both and you'll be short by that much.">
+                {{ "{:,}".format(m.contested_quantity) }} of this is already promised to another build
+            </span>
+        {% elif m.committed_elsewhere %}
+            <span class="price-tiers muted"
+                  title="Your open build plans need this material too, but not out of the stock this list is counting.">
+                {{ "{:,}".format(m.committed_elsewhere) }} committed to other plans
+            </span>
+        {% endif %}
+    {% endmacro %}
+        {% if production_characters %}
+        <div class="panel" style="margin-bottom: 20px; display: flex; align-items: center; gap: 10px;">
+            <form method="post" action="/settings/character" style="display: flex; align-items: center; gap: 10px;">
+                <label for="production_character_id" style="font-weight: 600;"
+                       title="The ENTIRE Production page -- job slots, owned-blueprint dropdowns, Opportunities, Potential Inventions, and Buildable Now -- is scoped to this one character at a time. Switch here to see a different character's blueprints and materials instead of hunting for a per-tab picker.">Character:</label>
+                <select name="character_id" id="production_character_id" onchange="this.form.submit()">
+                    {% for c in production_characters %}
+                    <option value="{{ c.character_id }}" {{ "selected" if c.character_id == selected_production_character_id else "" }}>{{ c.name }}{% if c.is_primary %} (primary){% endif %}</option>
+                    {% endfor %}
+                </select>
+            </form>
+        </div>
+        {% elif not selected_production_character_id %}
+        <div class="panel" style="margin-bottom: 20px;">
+            <p class="muted" style="margin: 0;">No characters synced yet -- log in via the Characters page first, then come back here.</p>
+        </div>
+        {% endif %}
+
+        <h1 class="page-title">Production {% call info("the Production page") %}
+Cost calculator for {{ selected_production_character_name ~ "'s" if selected_production_character_name else "your" }} owned blueprints --
+            manufacturing (build-vs-buy), Material/Time Efficiency research, or invention. Materials are
+            priced from what you've actually paid first (your real cost basis), falling back to the live
+            market only for whatever quantity you don't already hold or have bought -- see the notes below
+            the results for exactly how each number is sourced. Reactions aren't covered here.
+        {% endcall %}</h1>
+
+        {% if job_slots %}
+        <div class="panel" style="margin-bottom: 20px;">
+            {% for js in job_slots %}
+            <div class="summary-grid" style="margin-bottom: {{ '0' if loop.last else '14px' }};">
+                <div class="stat-card" style="grid-column: 1 / -1; padding-bottom: 2px;">
+                    <div class="label" style="font-size: 13px; color: var(--text); font-weight: bold;">{{ js.character_name }}</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Manufacturing job slots</div>
+                    <div class="value {{ 'bad' if js.manufacturing_slots_free == 0 else 'good' }}">
+                        {{ js.manufacturing_slots_free }} free
+                    </div>
+                    <div class="muted">{{ js.manufacturing_slots_used }} used / {{ js.manufacturing_slots_total }} total</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Science job slots (research/copying/invention)</div>
+                    <div class="value {{ 'bad' if js.science_slots_free == 0 else 'good' }}">
+                        {{ js.science_slots_free }} free
+                    </div>
+                    <div class="muted">{{ js.science_slots_used }} used / {{ js.science_slots_total }} total</div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        <div class="panel">
+            {# Corp sync health (2026-10-03). Only rendered when a corp is actually
+               failing -- a permanent banner is one nobody reads. The point is that an
+               EXCLUSION is explicable: ESI gates the corp endpoints on the Director
+               role, so a permanent 403 is an ordinary state, and silently dropping the
+               hangar would just swap "it says I own material I can't find" for "it
+               stopped counting material I definitely have". #}
+            {% for h in corp_sync_health %}
+            <div class="warn-box" style="margin-bottom: 8px;">
+                {% if h.counted %}
+                <strong>{{ h.name }}:</strong> the last {{ h.failures }} corp data sync{{ "s" if h.failures != 1 else "" }}
+                failed. Its stock is still being counted for now
+                {%- if h.last_success_age_hours is not none %} (last good sync
+                {{ "%.1f"|format(h.last_success_age_hours) }} hours ago){%- endif %}, but it will stop being counted
+                if this keeps up.
+                {% else %}
+                <strong>{{ h.name }}: corp stock is NOT being counted.</strong>
+                {{ h.failures }} consecutive syncs have failed, so its stored hangar contents are too unreliable to
+                treat as material on hand
+                {%- if h.never_synced %} &mdash; it has never synced successfully
+                {%- elif h.last_success_age_hours is not none %} &mdash; last good sync was
+                {{ "%.1f"|format(h.last_success_age_hours) }} hours ago{%- endif %}.
+                The usual cause is the <strong>Director role</strong>: ESI requires it for corp assets and
+                blueprints, and without it every call is refused. One successful sync brings the data straight
+                back &mdash; nothing has been deleted.
+                {% endif %}
+            </div>
+            {% endfor %}
+
+            <form method="post" action="/settings/include_corp_assets" id="include-corp-assets-form" style="margin-bottom: 8px;">
+                <label class="muted" style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;"
+                       title="Counts your corporation's own hangar at a station as materials you already have, and lists corp-owned blueprints alongside your personal ones. Only the corp the selected character is actually IN -- an alt in a different corp never sees this one's stock. Needs the two corp ESI scopes and the Director role in that corp; without Director, ESI refuses the data and this shows nothing. Corp stock is deliberately kept out of Holdings and profit figures: corp ISK isn't yours.">
+                    <input type="checkbox" name="include_corp_assets" {{ "checked" if include_corp_assets else "" }} onchange="this.form.submit()">
+                    Include corp hangar
+                </label>
+            </form>
+            <form method="post" action="/settings/build_location_stock_only" id="build-location-stock-only-form" style="margin-bottom: 8px;">
+                <label class="muted" style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;"
+                       title="An industry job can only consume what is loose in the hangar it runs from. With this on, material only counts as &quot;already owned&quot; if it is at the station the selected blueprints are at -- not in another station, and not in a ship's cargo hold or a container there. Anything excluded is still listed under the shopping list, with where it actually is, so you can haul it in instead of buying it. Turn it off to go back to counting every unit you own anywhere, which is the right answer if you intend to haul it all in first and just want the total bill.">
+                    <input type="checkbox" name="build_location_stock_only" {{ "checked" if build_location_stock_only else "" }} onchange="this.form.submit()">
+                    Only count material at the build location
+                </label>
+            </form>
+            <form method="post" action="/settings/exclude_abyssal_blueprints" id="exclude-abyssal-form" style="margin-bottom: 14px;">
+                <label class="muted" style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px;"
+                       title="EVE's data has no field marking a blueprint's origin, so this works by matching known Abyssal-Deadspace-sourced blueprint families by name (Triglavian T1 ship hulls, Entropic Disintegrators, Exotic Plasma ammo, Mutadaptive Remote Armor Repairers, and Glorified mutaplasmids) -- see the note below the Opportunities table for the full list and sourcing. Applies everywhere owned blueprints are listed on this page (Manufacture/Research/Invention dropdowns, Opportunities scan).">
+                    <input type="checkbox" name="exclude_abyssal_blueprints" {{ "checked" if exclude_abyssal_blueprints else "" }} onchange="this.form.submit()">
+                    Exclude Abyssal blueprint copies
+                </label>
+            </form>
+            <form method="get" action="/production" id="production-form">
+                <div class="activity-tabs">
+                    <label><input type="radio" name="activity" value="manufacturing" {{ "checked" if activity == "manufacturing" else "" }} onchange="this.form.submit()"><span>Manufacture</span></label>
+                    <label><input type="radio" name="activity" value="me" {{ "checked" if activity == "me" else "" }} onchange="this.form.submit()"><span>Research: Material Efficiency</span></label>
+                    <label><input type="radio" name="activity" value="te" {{ "checked" if activity == "te" else "" }} onchange="this.form.submit()"><span>Research: Time Efficiency</span></label>
+                    <label><input type="radio" name="activity" value="invention" {{ "checked" if activity == "invention" else "" }} onchange="this.form.submit()"><span>Invention</span></label>
+                    <label><input type="radio" name="activity" value="opportunities" {{ "checked" if activity == "opportunities" else "" }} onchange="this.form.submit()"><span>Opportunities</span></label>
+                    <label><input type="radio" name="activity" value="potential_inventions" {{ "checked" if activity == "potential_inventions" else "" }} onchange="this.form.submit()"><span>Potential Inventions</span></label>
+                    <label><input type="radio" name="activity" value="buildable" {{ "checked" if activity == "buildable" else "" }} onchange="this.form.submit()"><span>Buildable Now</span></label>
+                    <label title="Which components you buy would be cheaper as a standing buy order, or cheaper to build than to buy at all."><input type="radio" name="activity" value="material_buying" {{ "checked" if activity == "material_buying" else "" }} onchange="this.form.submit()"><span>Material Buying</span></label>
+                </div>
+
+                {% if activity == "opportunities" %}
+                <label for="opp_sort">Sort by:</label>
+                <select name="opp_sort" id="opp_sort">
+                    <option value="net_margin_pct" {{ "selected" if opp_sort == "net_margin_pct" else "" }}>Margin %</option>
+                    <option value="net_margin" {{ "selected" if opp_sort == "net_margin" else "" }}>Margin (ISK)</option>
+                </select>
+
+                <label for="opp_limit">Show:</label>
+                <select name="opp_limit" id="opp_limit">
+                    {% for lim in ["10", "25", "50", "all"] %}
+                    <option value="{{ lim }}" {{ "selected" if opp_limit == lim else "" }}>{{ "Top " ~ lim if lim != "all" else "All" }}</option>
+                    {% endfor %}
+                </select>
+
+                <label for="hub">Price at:</label>
+                <select name="hub" id="hub">
+                    {% for h in hub_names %}
+                    <option value="{{ h }}" {{ "selected" if h == selected_hub else "" }}>{{ h }}</option>
+                    {% endfor %}
+                </select>
+
+                <button type="submit" class="action-btn">Refresh</button>
+                {% elif activity == "potential_inventions" %}
+                <label for="pi_sort">Sort by:</label>
+                <select name="pi_sort" id="pi_sort">
+                    <option value="net_margin_pct" {{ "selected" if pi_sort == "net_margin_pct" else "" }}>Margin %</option>
+                    <option value="net_margin" {{ "selected" if pi_sort == "net_margin" else "" }}>Margin (ISK)</option>
+                </select>
+
+                <label for="pi_limit">Show:</label>
+                <select name="pi_limit" id="pi_limit">
+                    {% for lim in ["10", "25", "50", "all"] %}
+                    <option value="{{ lim }}" {{ "selected" if pi_limit == lim else "" }}>{{ "Top " ~ lim if lim != "all" else "All" }}</option>
+                    {% endfor %}
+                </select>
+
+                <label for="hub">Price at:</label>
+                <select name="hub" id="hub">
+                    {% for h in hub_names %}
+                    <option value="{{ h }}" {{ "selected" if h == selected_hub else "" }}>{{ h }}</option>
+                    {% endfor %}
+                </select>
+
+                <button type="submit" class="action-btn">Refresh</button>
+                {% elif activity == "buildable" %}
+                {% if buildable_locations %}
+                <label for="buildable_location_id" title="Only stations where the selected character (top of page) actually has a manufacturing-eligible blueprint synced -- materials sitting anywhere else can't be used to build it, so there's nothing useful to show for other stations.">Station:</label>
+                <select name="buildable_location_id" id="buildable_location_id" onchange="this.form.submit()">
+                    {% for loc in buildable_locations %}
+                    <option value="{{ loc.location_id }}" {{ "selected" if loc.location_id == selected_buildable_location_id else "" }}>{{ loc.location_name }}</option>
+                    {% endfor %}
+                </select>
+                {% elif selected_production_character_id %}
+                <span class="muted">No blueprints synced for this character at any station.</span>
+                {% endif %}
+
+                <button type="submit" class="action-btn">Refresh</button>
+                {% elif not owned_blueprints %}
+                <p class="muted">
+                    {% if activity == "manufacturing" %}
+                        No owned blueprints with an imported manufacturing recipe found. Two things need to
+                        be true for a blueprint to show up here: your blueprints need to be synced
+                        (automatic on refresh, same as orders), and <code>sde_import.py</code> needs to have
+                        been run at least once to import blueprint recipes (a one-time/periodic standalone
+                        script -- see INDUSTRY_PLAN.md).
+                    {% elif activity in ("me", "te") %}
+                        No owned blueprint ORIGINALS (BPOs) found. Material/Time Efficiency research only
+                        works on BPOs, never blueprint copies -- if you only own BPCs of everything, there's
+                        nothing to research yet.
+                    {% else %}
+                        No owned blueprint COPIES (BPCs) with runs remaining and an imported invention
+                        recipe found. Invention needs a Tech 1 item's BPC as the base (not the BPO), and
+                        only ~1,116 of the game's ~4,500 blueprints have an invention recipe at all --
+                        double check <code>sde_import.py</code> has been run.
+                    {% endif %}
+                </p>
+                {% else %}
+                <label for="blueprint_item_id">Blueprint:</label>
+                <select name="blueprint_item_id" id="blueprint_item_id">
+                    <option value="">-- select one of your owned blueprints --</option>
+                    {% for bp in owned_blueprints %}
+                    <option value="{{ bp.item_id }}" {{ "selected" if bp.item_id == selected_blueprint_item_id else "" }}>
+                        {{ bp.blueprint_name }} ({{ "BPO" if bp.is_bpo else ("BPC, unlimited runs" if bp.runs_unlimited else "BPC, " ~ bp.runs ~ " runs left") }},
+                        ME {{ bp.material_efficiency }}% / TE {{ bp.time_efficiency }}%) -- {{ bp.location_name }}
+                    </option>
+                    {% endfor %}
+                </select>
+
+                {% if activity == "manufacturing" %}
+                <label for="runs">Runs:</label>
+                <input type="number" name="runs" id="runs" min="1" value="{{ runs }}" style="width: 80px;">
+                {% elif activity in ("me", "te") %}
+                <label for="target_level" title="Each research job advances the blueprint by exactly one level -- this is how far you want to take it, not a run count.">Target level:</label>
+                <select name="target_level" id="target_level">
+                    {% for lvl in range(1, 11) %}
+                    <option value="{{ lvl }}" {{ "selected" if lvl == target_level else "" }}>{{ lvl }}</option>
+                    {% endfor %}
+                </select>
+                {% elif activity == "invention" %}
+                <label for="attempts" title="Each attempt consumes one run of the source BPC plus the listed datacores, and succeeds or fails independently.">Attempts:</label>
+                <input type="number" name="attempts" id="attempts" min="1" value="{{ attempts }}" style="width: 80px;">
+
+                <label for="decryptor" title="Optional -- shifts success chance and the resulting BPC's runs/ME/TE, and is itself consumed (bought) once per attempt.">Decryptor:</label>
+                <select name="decryptor" id="decryptor">
+                    <option value="" {{ "selected" if not selected_decryptor_key else "" }}>-- none --</option>
+                    {% for key, d in decryptors.items() %}
+                    <option value="{{ key }}" {{ "selected" if key == selected_decryptor_key else "" }}>
+                        {{ d.name }} ({{ "{:+.0f}".format(d.probability_modifier * 100) }}% chance,
+                        {{ "{:+d}".format(d.run_modifier) }} runs, {{ "{:+d}".format(d.me_modifier) }} ME,
+                        {{ "{:+d}".format(d.te_modifier) }} TE)
+                    </option>
+                    {% endfor %}
+                </select>
+                {% endif %}
+
+                <label for="hub">Price at:</label>
+                <select name="hub" id="hub">
+                    {% for h in hub_names %}
+                    <option value="{{ h }}" {{ "selected" if h == selected_hub else "" }}>{{ h }}</option>
+                    {% endfor %}
+                </select>
+
+                {% if activity == "manufacturing" %}
+                <label for="actual_install_cost" title="ESI has no way to look up your structure's real manufacturing tax rate, so this app can only estimate install cost using default rates. If you know the real number (checked in-game), enter it here to override the estimate for this exact run count -- leave blank to use the estimate.">Actual install cost (ISK, optional):</label>
+                <input type="number" name="actual_install_cost" id="actual_install_cost" min="0" step="any"
+                       placeholder="leave blank to estimate"
+                       value="{{ actual_install_cost if actual_install_cost is not none else '' }}" style="width: 170px;">
+                {% endif %}
+
+                <button type="submit" class="action-btn">Calculate</button>
+                {% endif %}
+            </form>
+        </div>
+
+        {% if activity == "opportunities" %}
+        <div class="panel">
+            <h2>What's actually worth building right now {% call info("What's actually worth building right now") %}
+Every owned BPO/BPC ranked by build-vs-buy margin at 1 run each (a fair comparison across
+                BPOs and BPCs regardless of how many runs each has left -- see "Runs left" per row for what's
+                actually available). A blueprint is left off this list entirely (not shown as unprofitable)
+                if its product has no live sell orders at {{ selected_hub }}, isn't liquid there, or any
+                required material can't be priced at all -- see the note below the table.
+<br><br>
+<strong>Margin</strong> and <strong>Margin %</strong> are <strong>net</strong> &mdash;
+                after {{ "%.2f"|format(sell_fees.tax * 100) }}% sales tax and
+                {{ "%.2f"|format(sell_fees.broker * 100) }}% broker fee
+                ({{ "%.2f"|format(sell_fees.rate * 100) }}% of revenue in total), so they're what you'd
+                actually keep once the item is listed and sells. The smaller <strong>gross</strong> figure
+                under each is the old before-fees number, kept for reference against in-game numbers and
+                other tools.
+                {% if sell_fees.source == "skills" %}
+                    Those rates come from your primary character's trained Accounting and Broker Relations
+                    levels.
+                {% elif sell_fees.source == "history" %}
+                    Those rates are estimated from your own trading history (fees and tax actually paid
+                    against total sell value), since your primary character's skills haven't been synced.
+                {% else %}
+                    Those are EVE's base rates &mdash; no skills synced and no trading history to estimate
+                    from yet, so treat them as a worst case; your real rates are likely lower.
+                {% endif %}
+                This assumes you <em>list</em> the item: a sell order pays the broker fee when it's created
+                and sales tax when it fills. Dumping straight into a buy order skips the broker fee, but
+                you'd also get the buy price rather than the sell price shown here, which this table doesn't
+                model. Standings-based broker reductions aren't included either, so net is very slightly
+                pessimistic. Ranking is by the net figures too, so nothing sorts above something it
+                doesn't actually beat.
+                <br><br>
+                <strong>Build cost</strong>, <strong>Margin</strong>, and <strong>Margin %</strong> are computed
+                at exactly 1 run, same cost-basis-first/market-fallback material pricing and install cost
+                estimate as the Manufacture tab -- see its notes for exactly how those numbers are sourced.
+                Changing <strong>Shop for</strong> scales all three of them (in your browser, instantly --
+                Build cost linearly from the 1-run figure, Margin/Margin % from that against
+                <strong>Sell price</strong>, which stays per-unit and does NOT itself change) as a quick
+                estimate of what that batch size would actually cost/net; it's a linear approximation, not a
+                re-price, since ME rounding can make small run counts slightly cheaper per-unit than this
+                shows. Reloading the page (Refresh, or changing sort/hub) resets everything back to the
+                1-run figures, which is also what ranks/sorts the list -- "Shop for" never changes the order.
+                <strong>Build cost</strong> for a blueprint marked "(incl. invention)" also folds in an
+                estimated invention cost -- see the Manufacture tab's own build-vs-buy notes below for the
+                full reasoning; a row is left off this list entirely (rather than shown with that cost
+                guessed at zero) if its invention job can't be priced.
+                <strong>Skills</strong> reflects whether you currently meet the skill LEVEL required to run
+                this blueprint's manufacturing job at all (hover "Missing skill" for specifics) -- separate
+                from job slots above, which is about whether you have a free slot to run it in right now.
+                Owning more than one copy of the identical blueprint (same Material Efficiency) shows as ONE
+                row -- <strong>Runs left</strong> is the total across every copy, and every other number is
+                priced from whichever copy is cheapest to build (never a blend), so what's shown is exactly
+                what you'd pay building from that copy. A copy at a different ME always stays its own
+                separate row, since its per-run cost genuinely differs.
+                <strong>"Exclude Abyssal blueprint copies"</strong> (top of the panel) hides blueprints from
+                the specific families that are genuinely sourced from Abyssal Deadspace: Triglavian Tech I
+                ship hulls (Damavik, Kikimora, Vedmak, Rodiva, Drekavac, Leshak -- "there are no blueprint
+                originals for Triglavian items... blueprint copies for Tech I ships, weapons, and munitions
+                must be acquired in Abyssal Deadspace," per EVE University's wiki), Entropic Disintegrators
+                and Exotic Plasma ammo (their weapons/ammunition, all sizes and meta/faction variants),
+                Mutadaptive Remote Armor Repairers (their logi modules), and "Glorified" mutaplasmid
+                blueprints. ESI has no field marking a blueprint's origin, so this can only match by name
+                against that specific, real list -- it won't catch something Abyssal-sourced this list
+                doesn't happen to cover, and it can't mistakenly catch anything else. The setting persists
+                and applies everywhere owned blueprints are listed on this page, not just here.
+{% endcall %}</h2>
+            
+
+            <div id="opp-cache-status">
+                {% if cache_cold %}
+                <div class="warn-box">
+                    The shared market snapshot this scanner reads from isn't warm yet -- it's fed by
+                    whatever Station Trading's last scan pulled (5-minute TTL from then), and never fetches
+                    on its own to avoid hammering ESI across 100+ blueprints at once. Warm it now, or run a
+                    scan from the <a href="/station-trading" style="color: var(--accent);">Station Trading</a>
+                    page.
+                    <br><br>
+                    <button type="button" class="action-btn" id="warm-cache-btn" onclick="warmOpportunitiesCache()">Warm cache now</button>
+                    <span id="warm-cache-message" class="muted" style="margin-left: 8px;"></span>
+                </div>
+                {% else %}
+                <p class="muted" style="margin-bottom: 14px;">
+                    Priced from {{ selected_hub }}'s market snapshot
+                    {% if hub_cache_status.has_data and hub_cache_status.seconds_remaining > 0 %}
+                        (refreshes from ESI in {{ (hub_cache_status.seconds_remaining // 60) | int }}m
+                        {{ (hub_cache_status.seconds_remaining % 60) | int }}s, or
+                        <button type="button" class="action-btn" id="warm-cache-btn" onclick="warmOpportunitiesCache()" style="padding: 2px 8px; font-size: 12px;">refresh now</button>)
+                    {% else %}
+                        -- cached data has expired; the next Station Trading scan or
+                        <button type="button" class="action-btn" id="warm-cache-btn" onclick="warmOpportunitiesCache()" style="padding: 2px 8px; font-size: 12px;">refreshing now</button>
+                        will pull fresh prices
+                    {% endif %}
+                    <span id="warm-cache-message" class="muted" style="margin-left: 8px;"></span>
+                </p>
+                {% endif %}
+            </div>
+
+            {% if opportunities %}
+            <form method="post" action="/production/shopping_list" id="shopping-list-form">
+                <input type="hidden" name="hub" value="{{ selected_hub }}">
+                <input type="hidden" name="opp_sort" value="{{ opp_sort }}">
+                <input type="hidden" name="opp_limit" value="{{ opp_limit }}">
+                <div class="column">
+                    {# data-sell-fee-rate is read by recalcOpportunityRow so the
+                       "net" lines rescale with "Shop for" alongside the gross
+                       ones. Stamped on the table rather than each row: it's the
+                       selling character's rate, the same for every blueprint. #}
+                    <table data-sell-fee-rate="{{ sell_fees.rate }}">
+                        <thead>
+                            <tr>
+                                <th></th>
+                                <th>Blueprint</th>
+                                <th>Product</th>
+                                <th title="Total across every owned copy of this blueprint at the same Material Efficiency -- see the note below the table for how copies combine.">Runs left</th>
+                                <th title="How many runs to shop materials for -- defaults to 1, raise it to batch up more of a profitable blueprint. Not capped by &quot;Runs left&quot;: ask for more than the copy holds and the list is still priced in full, with a warning that you'd need more copies to run it all. Build cost/Margin/Margin % to the right update live as you change this.">Shop for</th>
+                                <th>ME</th>
+                                <th title="Scales with &quot;Shop for&quot; -- see that column's note.">Build cost</th>
+                                <th title="Per unit -- doesn't change with &quot;Shop for&quot;.">Sell price ({{ selected_hub }})</th>
+                                <th title="Net of sales tax and broker fee, for a WHOLE RUN's output (if a run makes 100 units, that's 100 units of revenue against one run's cost). Scales with &quot;Shop for&quot; -- see that column's note.">Margin (net)</th>
+                                <th title="Net of sales tax and broker fee. Scales with &quot;Shop for&quot; -- see that column's note.">Margin % (net)</th>
+                                <th>Skills</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for o in opportunities %}
+                            <tr data-build-cost-per-run="{{ o.build_cost }}" data-sell-price="{{ o.sell_price }}"
+                                data-units-per-run="{{ o.units_per_run }}">
+                                <td><input type="checkbox" name="item_id" value="{{ o.item_id }}"
+                                           {{ "disabled" if o.all_copies_in_use else "" }}
+                                           {% if o.all_copies_in_use %}title="Every copy of this blueprint is installed in a job right now, so there's nothing to start it with."{% endif %}></td>
+                                <td{% if o.all_copies_in_use %} class="muted"{% endif %}>{{ o.blueprint_name }} <span class="muted">({{ "BPO" if o.is_bpo else "BPC" }}{% if o.combined_copies > 1 %}, {{ o.combined_copies }} copies combined{% endif %})</span>
+                                    {% if o.in_use_copies %}
+                                    {# Owned but busy. The row stays -- the opportunity is real --
+                                       but it can't claim to be startable right now. #}
+                                    <br><span class="muted" title="A blueprint installed in a job is locked until that job is delivered, so it isn't counted in the runs available here.">
+                                        {{ o.in_use_copies }} {{ "copy" if o.in_use_copies == 1 else "copies" }} in a job{% if o.in_use_until %},
+                                        first free {{ o.in_use_until[:16] | replace("T", " ") }}{% endif %}
+                                    </span>
+                                    {% endif %}
+                                    <br><span class="muted">{{ o.location_names_display }}</span></td>
+                                <td>{{ o.product_name }}{% if o.units_per_run and o.units_per_run != 1 %}<br><span class="muted" title="One run of this blueprint produces this many units. Margin below is for a whole run, so it's this many units' worth of revenue against one run's cost.">&times;{{ "{:,}".format(o.units_per_run) }} per run</span>{% endif %}</td>
+                                <td>{{ "—" if o.is_bpo else (o.runs_available if o.runs_available is not none else "Unlimited") }}</td>
+                                <td>
+                                    {# NO max= HERE, deliberately (the maintainer, 2026-10-05: "I get an error
+                                       saying 'Value must be less than or equal to 100'. I will be doing
+                                       builds in the thousands").
+
+                                       This used to carry max="{{ o.runs_available }}", the runs left on
+                                       the copy, which the browser enforced BEFORE the form could even be
+                                       submitted. That contradicted the backend outright:
+                                       scan_shopping_list deliberately does NOT cap requested runs against
+                                       a BPC's remaining runs -- it prices the full amount asked for and
+                                       sets runs_exceed_available so the page can WARN instead of silently
+                                       truncating (the warn-box further down this file). The browser gate
+                                       meant that warning could never fire, and a perfectly reasonable
+                                       request -- shop for 5,000 runs now, invent or buy the copies to run
+                                       them -- was simply refused with a message that didn't say why.
+
+                                       A shopping list is about what to BUY, which isn't bounded by what
+                                       you can currently run. min="1" stays: zero or negative runs isn't a
+                                       request, it's a mistake. #}
+                                    <input type="number" name="runs_{{ o.item_id }}" value="1" min="1" step="1"
+                                           style="width: 80px;" oninput="recalcOpportunityRow(this)">
+                                </td>
+                                <td>{{ o.material_efficiency }}%</td>
+                                <td class="cell-build-cost" title="Estimated at the &quot;Shop for&quot; quantity -- materials/install cost scaled linearly from the 1-run figure, not re-priced (ME rounding at low run counts means this is an approximation).">
+                                    <span class="value">{{ "{:,.2f}".format(o.build_cost) }}</span>
+                                    {% if o.is_invented %}<span class="muted" title="Includes an estimated {{ "{:,.2f}".format(o.invention_cost) }} ISK invention cost per run, amortized from a fresh no-decryptor invention attempt -- see the Invention tab.">(incl. invention)</span>{% endif %}
+                                </td>
+                                <td class="cell-sell-price" title="Per unit -- doesn't change with &quot;Shop for&quot; quantity.">{{ "{:,.2f}".format(o.sell_price) }}</td>
+                                <td class="cell-margin">
+                                    <span class="value {{ 'good' if o.net_margin >= 0 else 'bad' }}" title="After sales tax and broker fee -- what you'd actually keep.">{{ "{:,.2f}".format(o.net_margin) }}</span>
+                                    <br><span class="gross muted" title="Before fees -- sell price minus build cost.">gross {{ "{:,.2f}".format(o.margin) }}</span>
+                                </td>
+                                <td class="cell-margin-pct">
+                                    <span class="value {{ 'good' if o.net_margin_pct >= 0 else 'bad' }}" title="After sales tax and broker fee -- what you'd actually keep.">{{ "{:+.1f}".format(o.net_margin_pct) }}%</span>
+                                    <br><span class="gross muted" title="Before fees -- sell price minus build cost.">gross {{ "{:+.1f}".format(o.margin_pct) }}%</span>
+                                </td>
+                                <td>
+                                    {% if o.skill_gate.meets_requirements %}
+                                        <span class="good">OK</span>
+                                    {% else %}
+                                        <span class="bad" title="{% for m in o.skill_gate.missing %}{{ m.name }} (need {{ m.required_level }}, have {{ m.trained_level }}){% if not loop.last %}, {% endif %}{% endfor %}">Missing skill</span>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                <label for="compare_hub" style="margin-top: 14px;" title="Prices the built shopping list at BOTH this hub and the one picked here, side by side -- just the two hubs' own prices, no mixing and no hauler fees (see the 'Cheapest hub per material, hauled in instead' option further down for that).">Compare against:</label>
+                <select name="compare_hub" id="compare_hub">
+                    <option value="">-- none --</option>
+                    {% for h in hub_names %}
+                    {% if h != selected_hub %}
+                    <option value="{{ h }}" {{ "selected" if h == compare_hub else "" }}>{{ h }}</option>
+                    {% endif %}
+                    {% endfor %}
+                </select>
+                <label style="margin-top: 14px; display: block;"
+                       title="For any material you hold a blueprint for AT the build station, compare building it against buying it, and if building wins by at least {{ '%.0f'|format((substitute_min_saving | default(0.10)) * 100) }}% show its materials instead -- plus the job you'd have to run. Goes two levels deep, so a component's own components are considered too. Materials you already hold are never substituted: there is nothing to save on stock you own.">
+                    <input type="checkbox" name="substitute_buildable" value="1"
+                           {{ "checked" if substitute_buildable | default(false) else "" }}>
+                    Build components instead of buying them, where it saves
+                    {{ "%.0f"|format((substitute_min_saving | default(0.10)) * 100) }}% or more
+                </label>
+                <label style="margin-top: 8px; display: block;"
+                       title="Stock that your open build plans have already laid claim to stops counting as 'already owned' for this list, so it only credits material that is genuinely free. Off by default -- with it off you still see what is contested, you just aren't shopping around it yet.">
+                    <input type="checkbox" name="subtract_committed" value="1"
+                           {{ "checked" if subtract_committed | default(false) else "" }}>
+                    Don't credit me with stock my other plans have already claimed
+                </label>
+                <button type="submit" class="action-btn" style="margin-top: 14px;">Build shopping list from checked rows</button>
+            </form>
+            {% elif not cache_cold %}
+            <p class="muted">
+                No profitable opportunities found among your owned blueprints at {{ selected_hub }} right
+                now -- either nothing owned clears a margin once materials + install cost (and, for an
+                invented T2 blueprint, an estimated invention cost) are priced, or every candidate's
+                product isn't liquid/has no sell orders there yet.
+            </p>
+            {% endif %}
+
+            
+        </div>
+
+        {% if plan_notice | default(none) %}
+        <div class="panel" style="margin-bottom: 16px;">{{ plan_notice }}</div>
+        {% endif %}
+        {% if shopping_list %}
+        <div class="panel">
+            <h2>Shopping list &mdash; {% for bp in shopping_list.blueprints %}{{ bp.name }} &times;{{ bp.runs }}{% if not loop.last %}, {% endif %}{% endfor %} {% call info("the shopping list") %}
+Combined materials for the requested runs of each blueprint above, priced live at
+                {{ shopping_list.hub_name }} (cost-basis-first, market-fallback second -- same as everywhere
+                else in this app). Matching materials across multiple blueprints are summed into one line
+                rather than listed twice.
+{% endcall %}</h2>
+
+            {# the maintainer, 2026-10-03: "it only takes the last 3 selected". The cause was
+               corp-owned blueprints silently failing to resolve in get_shopping_list,
+               so checked rows were dropped with nothing said -- a quietly WRONG list
+               rather than a visible error. The resolve bug is fixed; this box exists
+               so the next cause of a dropped selection can never hide the same way.
+               A genuinely stale selection (sold or consumed since the table rendered)
+               still skips rather than erroring, but now says so. #}
+            {% if shopping_list.skipped_item_ids %}
+            <div class="warn-box">
+                {{ shopping_list.skipped_item_ids | length }} checked row{{ "s" if shopping_list.skipped_item_ids | length != 1 else "" }}
+                {{ "were" if shopping_list.skipped_item_ids | length != 1 else "was" }} left out of this list:
+                the blueprint{{ "s" if shopping_list.skipped_item_ids | length != 1 else "" }} couldn't be found any more
+                (sold, consumed, or no longer synced since this table was loaded). The materials below do NOT
+                include {{ "them" if shopping_list.skipped_item_ids | length != 1 else "it" }} -- refresh the
+                page to get an up-to-date table.
+            </div>
+            {% endif %}
+
+            {# the maintainer, 2026-10-03: "It says 1,263,708 already owned of tritanium and I
+               can't find it". It was real -- a 2,343,750 corp Office stack at a
+               station where he owns no blueprints, while the blueprints he was
+               costing sat in Aufay. A corp hangar spans every station the corp holds
+               an office in, so "already owned" had quietly come to mean "exists
+               somewhere in the corp". Stock away from the build station no longer
+               counts, and these two boxes say where it went instead of dropping it
+               silently -- the whole problem was that nothing on the page could tell
+               him. #}
+            {{ stock_notices(shopping_list) }}
+            {% set overrun_blueprints = shopping_list.blueprints | selectattr("runs_exceed_available") | list %}
+            {% if overrun_blueprints %}
+            <div class="warn-box">
+                You asked for more runs than you have copies for:
+                {% for bp in overrun_blueprints %}{{ bp.name }} ({{ bp.runs }} requested, only {{ bp.runs_available }} available{% if bp.pooled_copies and bp.pooled_copies > 1 %} across {{ bp.pooled_copies }} copies{% endif %}){% if not loop.last %}, {% endif %}{% endfor %}.
+                Copies currently installed in a job aren't counted, since they can't start another one.
+                Materials below are still priced for the full amount requested -- you'd need to invent/buy
+                more copies to actually run all of it.
+            </div>
+            {% endif %}
+
+            
+            <div style="margin-bottom: 10px;">
+                {# the maintainer, 2026-09-14: the JSON payload used to sit directly inside this
+                   button's onclick="..." attribute -- tojson's escaping makes JSON safe
+                   to embed in a <script> block, NOT inside a double-quoted HTML
+                   attribute, so every double-quote already required by the JSON itself
+                   (every key, every string value) closed the attribute early and spilled
+                   the rest of the payload out as garbage HTML/attributes. That's what
+                   you saw rendering "like a screenshot" -- it wasn't a rendering
+                   glitch, the button tag itself was corrupted, so its onclick never
+                   ran the real copy logic and nothing usable ever reached the
+                   clipboard. Fixed by keeping the JSON in its own inert
+                   <script type="application/json"> element (never executed, never
+                   HTML-attribute-parsed) and having the button reference it by id. #}
+                <script type="application/json" id="shopping-list-items-main">{{ shopping_list.line_items | tojson }}</script>
+                <button type="button" class="row-action-btn"
+                        onclick="copyShoppingList('shopping-list-items-main', this)"
+                        title="Copies one line per material as &quot;Name[tab]Quantity&quot; -- pastes directly into EVE's Multibuy window.">Copy list (name + qty)</button>
+                <button type="button" class="row-action-btn"
+                        onclick="copyShoppingList('shopping-list-items-main', this, 'buy')"
+                        title="Same, but only materials (and only the quantity) not already covered by your cost basis or untracked assets -- what's actually left to go buy.">Copy to-buy list (name + qty)</button>
+                {# Record the build, so its material counts as committed from
+                   now on and the NEXT list doesn't credit the same stock
+                   again. Offered here rather than done automatically: only
+                   now has he decided this list is real, and a plan line per
+                   exploratory pricing would reserve material for builds that
+                   never happen. #}
+                {% set plannable = shopping_list.blueprints | selectattr("product_type_id") | list %}
+                {% set unplannable = shopping_list.blueprints | rejectattr("product_type_id") | list %}
+                {% if plannable %}
+                <form method="post" action="/production/shopping_list/plan" style="display: inline;">
+                    <input type="hidden" name="hub" value="{{ shopping_list.hub_name }}">
+                    {# The form carries the SELECTION as well as the products, so
+                       the route can rebuild this very list and leave it on the
+                       page. Without these the click destroyed the list it was
+                       attached to -- see production_shopping_list_to_plan. #}
+                    {% for bp in shopping_list.blueprints %}
+                    <input type="hidden" name="item_id" value="{{ bp.item_id }}">
+                    <input type="hidden" name="runs_{{ bp.item_id }}" value="{{ bp.runs }}">
+                    {% endfor %}
+                    {% if shopping_list.substitute_buildable %}
+                    <input type="hidden" name="substitute_buildable" value="1">
+                    {% endif %}
+                    {% if shopping_list.subtract_committed %}
+                    <input type="hidden" name="subtract_committed" value="1">
+                    {% endif %}
+                    {% if compare_hub %}
+                    <input type="hidden" name="compare_hub" value="{{ compare_hub }}">
+                    {% endif %}
+                    <input type="hidden" name="opp_sort" value="{{ opp_sort }}">
+                    <input type="hidden" name="opp_limit" value="{{ opp_limit }}">
+                    {% for bp in plannable %}
+                    <input type="hidden" name="plan_product"
+                           value="{{ bp.product_type_id }}:{{ bp.product_quantity }}:{{ bp.product_name or bp.name }}">
+                    {% endfor %}
+                    <button type="submit" class="row-action-btn"
+                            title="Adds {% for bp in plannable %}{{ bp.product_quantity }} {{ bp.product_name or bp.name }}{% if not loop.last %}, {% endif %}{% endfor %} to your build plan, so the material this list is for stops being offered to the next one. A product you have already planned isn't added twice. The list stays on this page.">Add this build to my plan</button>
+                </form>
+                {% endif %}
+                {% if unplannable %}
+                {# A blueprint whose manufacturing product the SDE doesn't name
+                   can't be recorded on the plan -- there is no product line to
+                   open. Its materials ARE in the list above, so staying quiet
+                   would leave the committed figure short by exactly this build,
+                   which is the error the committed-materials feature exists to
+                   prevent. #}
+                <p class="note" style="margin-top: 8px;">
+                    {{ unplannable | length }} of these blueprint{{ "s" if shopping_list.blueprints | length != 1 else "" }}
+                    can't be added to the plan &mdash;
+                    {% for bp in unplannable %}<strong>{{ bp.name }}</strong>{% if not loop.last %}, {% endif %}{% endfor %}:
+                    the SDE doesn't say what {{ "they make" if unplannable | length != 1 else "it makes" }},
+                    so there's no product to open a plan line for. Its materials are still
+                    priced above, and won't count as committed until you add that product
+                    to the plan yourself.
+                </p>
+                {% endif %}
+            </div>
+            {% if shopping_list.substitutions %}
+            {# Never let "cheaper" hide "and four more jobs". Each swap is
+               named, with what it saves and what it costs you in work. #}
+            <p class="note" style="margin-top: 18px; margin-bottom: 6px;">
+                <strong style="color: var(--text);">Building these instead of buying them,
+                saving {{ "{:,.2f}".format(shopping_list.substitutions | sum(attribute="saving")) }} ISK:</strong>
+                the materials below already reflect the swap.
+            </p>
+            <table style="margin-bottom: 18px;">
+                <thead>
+                    <tr>
+                        <th>Build instead of buy</th>
+                        <th>Need</th>
+                        <th>Job</th>
+                        <th>Buying</th>
+                        <th>Building</th>
+                        <th>Saving</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for sub in shopping_list.substitutions %}
+                    <tr>
+                        <td>{{ sub.name }}</td>
+                        <td>{{ "{:,}".format(sub.qty_needed) }}</td>
+                        <td title="{{ sub.blueprint_name }} at ME {{ sub.material_efficiency }}. Install cost {{ '{:,.2f}'.format(sub.install_cost) }} ISK.">
+                            {{ "{:,}".format(sub.runs) }} run{{ "s" if sub.runs != 1 else "" }}{% if sub.surplus %},
+                            <span class="muted">{{ "{:,}".format(sub.surplus) }} spare</span>{% endif %}
+                        </td>
+                        <td>{{ "{:,.2f}".format(sub.buy_cost) }}</td>
+                        <td>{{ "{:,.2f}".format(sub.build_cost) }}</td>
+                        <td class="good">{{ "{:,.2f}".format(sub.saving) }}
+                            <span class="muted">({{ "%.1f"|format(sub.saving_fraction * 100) }}%)</span></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            {% elif shopping_list.substitute_buildable and shopping_list.substitution_notes %}
+            <p class="note" style="margin-top: 18px;">
+                <strong style="color: var(--text);">Build instead of buy:</strong>
+                {{ shopping_list.substitution_notes[0] }}
+            </p>
+            {% endif %}
+            <div class="column">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Material</th>
+                            <th>Qty needed</th>
+                            <th>From your cost basis</th>
+                            <th>From market ({{ shopping_list.hub_name }})</th>
+                            <th>Line cost</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for m in shopping_list.line_items %}
+                        <tr>
+                            <td>{{ m.name }}</td>
+                            <td>{{ "{:,}".format(m.quantity) }}</td>
+                            <td>{{ owned_cell(m) }}</td>
+                            <td>{{ market_cell(m) }}</td>
+                            <td>{{ "{:,.2f}".format(m.line_cost) }}</td>
+                            <td>
+                                <button type="button" class="row-action-btn" onclick="openInGame({{ m.type_id }}, this)">Open Market</button>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                        <tr>
+                            <td colspan="4"><strong>Total</strong></td>
+                            <td><strong>{{ "{:,.2f}".format(shopping_list.total_cost) }}</strong></td>
+                            <td></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            {% if shopping_list.hub_comparison %}
+            {% set hc = shopping_list.hub_comparison %}
+            <p class="note" style="margin-top: 16px; margin-bottom: 14px;">
+                <strong style="color: var(--text);">{{ hc.hub_a }} vs {{ hc.hub_b }}:</strong>
+                buying everything at {{ hc.hub_a }} totals {{ "{:,.2f}".format(hc.total_cost_a) }}, at
+                {{ hc.hub_b }} it's {{ "{:,.2f}".format(hc.total_cost_b) }}
+                &mdash; <span class="{{ 'good' if hc.total_cost_a <= hc.total_cost_b else 'bad' }}">{{ hc.hub_a if hc.total_cost_a <= hc.total_cost_b else hc.hub_b }} is
+                {{ "{:,.2f}".format((hc.total_cost_b - hc.total_cost_a) | abs) }} ISK cheaper overall</span>.
+                Just the two hubs' own prices, no mixing between them and no hauler fees -- see "Cheapest hub
+                per material, hauled in instead" below for that comparison instead.
+            </p>
+            <div class="column">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Material</th>
+                            <th>Qty needed</th>
+                            <th>From your cost basis</th>
+                            <th>{{ hc.hub_a }}</th>
+                            <th>{{ hc.hub_b }}</th>
+                            <th>Cheaper</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for m in hc.line_items %}
+                        <tr>
+                            <td>{{ m.name }}</td>
+                            <td>{{ "{:,}".format(m.quantity) }}</td>
+                            <td>
+                                {% if m.qty_from_cost_basis > 0 %}
+                                    {{ "{:,}".format(m.qty_from_cost_basis) }} @ {{ "{:,.2f}".format(m.cost_basis_unit_cost) }}
+                                {% elif m.qty_from_untracked_assets == 0 %}
+                                    <span class="muted">—</span>
+                                {% endif %}
+                                {% if m.qty_from_untracked_assets > 0 %}
+                                    <span class="price-tiers">+{{ "{:,}".format(m.qty_from_untracked_assets) }} already owned, no purchase record (valuation differs by hub, see right)</span>
+                                {% endif %}
+                            </td>
+                            <td class="{{ 'good' if m.cheaper_hub == 'a' else '' }}">
+                                {% if m.qty_from_market > 0 %}
+                                    {% if m.market_unavailable_a %}
+                                        <span class="bad">no sell orders!</span>
+                                    {% else %}
+                                        {{ "{:,.2f}".format(m.unit_cost_a) }} &times; {{ "{:,}".format(m.qty_from_market) }} = {{ "{:,.2f}".format(m.line_cost_a) }}
+                                    {% endif %}
+                                {% elif m.qty_from_untracked_assets == 0 %}
+                                    <span class="muted">—</span>
+                                {% endif %}
+                                {% if m.qty_from_untracked_assets > 0 %}
+                                    <span class="price-tiers">+{{ "{:,}".format(m.qty_from_untracked_assets) }} already owned (no purchase record){% if m.untracked_unit_cost_a %}, valued @ {{ "{:,.2f}".format(m.untracked_unit_cost_a) }} here{% else %}, no market price to value it here{% endif %}</span>
+                                {% endif %}
+                            </td>
+                            <td class="{{ 'good' if m.cheaper_hub == 'b' else '' }}">
+                                {% if m.qty_from_market > 0 %}
+                                    {% if m.market_unavailable_b %}
+                                        <span class="bad">no sell orders!</span>
+                                    {% else %}
+                                        {{ "{:,.2f}".format(m.unit_cost_b) }} &times; {{ "{:,}".format(m.qty_from_market) }} = {{ "{:,.2f}".format(m.line_cost_b) }}
+                                    {% endif %}
+                                {% elif m.qty_from_untracked_assets == 0 %}
+                                    <span class="muted">—</span>
+                                {% endif %}
+                                {% if m.qty_from_untracked_assets > 0 %}
+                                    <span class="price-tiers">+{{ "{:,}".format(m.qty_from_untracked_assets) }} already owned (no purchase record){% if m.untracked_unit_cost_b %}, valued @ {{ "{:,.2f}".format(m.untracked_unit_cost_b) }} here{% else %}, no market price to value it here{% endif %}</span>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if m.cheaper_hub == 'a' %}{{ hc.hub_a }}
+                                {% elif m.cheaper_hub == 'b' %}{{ hc.hub_b }}
+                                {% else %}<span class="muted">—</span>{% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                        <tr>
+                            <td colspan="3"><strong>Total</strong></td>
+                            <td class="{{ 'good' if hc.total_cost_a <= hc.total_cost_b else '' }}"><strong>{{ "{:,.2f}".format(hc.total_cost_a) }}</strong></td>
+                            <td class="{{ 'good' if hc.total_cost_b <= hc.total_cost_a else '' }}"><strong>{{ "{:,.2f}".format(hc.total_cost_b) }}</strong></td>
+                            <td></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            {% endif %}
+
+            {% if shopping_list.cheapest_hub_option %}
+            {% set cheaper_elsewhere = shopping_list.cheapest_hub_option.total_cost < shopping_list.total_cost %}
+            <p class="note" style="margin-top: 16px; margin-bottom: {{ '4px' if cheaper_elsewhere else '0' }};">
+                <strong style="color: var(--text);">Cheapest hub per material, hauled in instead:</strong>
+                materials {{ "{:,.2f}".format(shopping_list.cheapest_hub_option.total_material_cost) }}
+                + est. hauler fees {{ "{:,.2f}".format(shopping_list.cheapest_hub_option.total_hauler_fee) }}
+                = <span class="{{ 'good' if cheaper_elsewhere else 'bad' }}">{{ "{:,.2f}".format(shopping_list.cheapest_hub_option.total_cost) }}</span>
+                {% if cheaper_elsewhere %}
+                    &mdash; {{ "{:,.2f}".format(shopping_list.total_cost - shopping_list.cheapest_hub_option.total_cost) }} ISK cheaper than buying everything at {{ shopping_list.hub_name }} above.
+                {% else %}
+                    &mdash; not cheaper than buying everything at {{ shopping_list.hub_name }} above once estimated hauler fees are factored in.
+                {% endif %}
+                Rates come from <code>hauler_config.py</code> (a manual flat-fee + collateral-% estimate, not a live quote) &mdash; verify they're still current before trusting this over the number above.
+            </p>
+            {% if cheaper_elsewhere %}
+            <div class="column">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Material</th>
+                            <th>Qty to haul in</th>
+                            <th>Cheapest hub</th>
+                            <th>Unit price there</th>
+                            <th>Est. hauler fee</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for m in shopping_list.cheapest_hub_option.line_items %}
+                        {% if m.qty_from_market > 0 and m.source_hub and m.source_hub != shopping_list.hub_name %}
+                        <tr>
+                            <td>{{ m.name }}</td>
+                            <td>{{ "{:,}".format(m.qty_from_market) }}</td>
+                            <td>{{ m.source_hub }}</td>
+                            <td>{{ "{:,.2f}".format(m.market_unit_cost) }}</td>
+                            <td>{{ "{:,.2f}".format(m.hauler_fee) }}</td>
+                        </tr>
+                        {% endif %}
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% endif %}
+            {% else %}
+            <p class="muted" style="margin-top: 16px;">
+                Cheapest-hub-elsewhere comparison isn't available right now &mdash; it needs Station Trading's shared market snapshot to be warm. Visit Station Trading (or use its cache-warm action) and reload this page to see it.
+            </p>
+            {% endif %}
+
+            {% if shopping_list.ore_option %}
+            {% set ore = shopping_list.ore_option %}
+            {% set ore_cheaper = ore.ore_cost < ore.mineral_cost %}
+            <p class="note" style="margin-top: 22px; margin-bottom: 8px;">
+                <strong style="color: var(--text);">Buy compressed ore and refine it here instead:</strong>
+                ore <span class="{{ 'good' if ore_cheaper else 'bad' }}">{{ "{:,.2f}".format(ore.ore_cost) }}</span>
+                vs {{ "{:,.2f}".format(ore.mineral_cost) }} for the same
+                {{ ore.covered_count }} material(s) bought directly
+                {% if ore_cheaper %}
+                    &mdash; {{ "{:,.2f}".format(ore.mineral_cost - ore.ore_cost) }} ISK cheaper.
+                {% else %}
+                    &mdash; {{ "{:,.2f}".format(ore.ore_cost - ore.mineral_cost) }} ISK more expensive.
+                {% endif %}
+                {{ "{:,.0f}".format(ore.volume_m3) }} m&sup3; compressed.
+                {% call info("the buy-ore-instead comparison") %}
+Prices the minerals you still have to BUY as compressed ore bought at {{ shopping_list.hub_name }} and
+                refined at the station you're building in, instead of buying the minerals themselves. Compressed
+                ore is a fraction of the volume, which is the whole point -- the m&sup3; figure is what you'd
+                actually haul.
+<br><br>
+This is a COMPARISON, not a decision: the shopping list above still prices everything as minerals, and
+                the total you see there is the mineral route. Nothing switches automatically -- if ore wins you
+                go and buy the ore listed here instead of the minerals it replaces. Both sides cover exactly the
+                same materials, so the two numbers are comparable; anything ore can't supply (T2 components,
+                datacores) is bought either way and is called out separately rather than being charged to one side.
+<br><br>
+The mix is chosen to cover every mineral for the least ISK, in whole 100-unit refining batches. Refining
+                never lands exactly on a recipe, so covering the mineral you're shortest on always overshoots the
+                others; the leftover is listed below at what it would have cost to buy, since you'll use it on a
+                later build rather than throw it away. That value is deliberately NOT subtracted from the ore cost
+                above -- the comparison is ore vs minerals at face value, and the surplus is a separate bonus to
+                weigh yourself.
+<br><br>
+Yield uses your own synced skills{% if ore.profile.skills_known %} (Reprocessing {{ ore.profile.reprocessing }},
+                Reprocessing Efficiency {{ ore.profile.reprocessing_efficiency }}, plus the ore-group skill for each
+                ore){% else %} -- none are synced for this character yet, so every skill is treated as level 0 and
+                this understates what you'd actually get back{% endif %}, and the station's own rate of
+                {{ "%.0f"|format(ore.profile.base_rate * 100) }}%{% if ore.profile.tax_rate %} with
+                {{ "%.1f"|format(ore.profile.tax_rate * 100) }}% tax{% endif %}.
+                {% if ore.profile.station_is_default %}That station rate is the un-configured default for a plain
+                NPC station or Upwell structure -- set the real one under Settings if you refine somewhere rigged,
+                since it changes the answer a lot.{% endif %}
+{% endcall %}
+            </p>
+
+            {% if ore.uncovered %}
+            <div class="warn-box">
+                {{ ore.uncovered | length }} material(s) in this list can't come from ore at all
+                (T2 components, datacores and the like){% if ore.uncovered_cost %}, costing
+                {{ "{:,.2f}".format(ore.uncovered_cost) }}{% endif %}. You buy those either way, so
+                they're left out of BOTH sides of the comparison above rather than being charged to one.
+            </div>
+            {% endif %}
+            {% if ore.short_after_rounding %}
+            <div class="warn-box">
+                Rounding to whole refining batches leaves this mix a few units short on
+                {{ ore.short_after_rounding | length }} mineral(s). Buy one more batch of anything that yields
+                them, or top those up directly.
+            </div>
+            {% endif %}
+
+            <div class="column">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Ore</th>
+                            <th>Batches</th>
+                            <th>Units</th>
+                            <th>Volume (m&sup3;)</th>
+                            <th>Your yield</th>
+                            <th>Cost</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for line in ore.lines %}
+                        <tr>
+                            <td>{{ line.name }}</td>
+                            <td>{{ "{:,}".format(line.portions) }}</td>
+                            <td>{{ "{:,}".format(line.units) }}</td>
+                            <td>{{ "{:,.1f}".format(line.volume_m3) }}</td>
+                            <td>{{ "%.1f"|format(line.yield_pct) }}%</td>
+                            <td>{{ "{:,.2f}".format(line.cost) }}{% if line.market_depth_short %}
+                                <span class="bad">+{{ "{:,}".format(line.market_depth_short) }} short</span>{% endif %}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            {% if ore.surplus %}
+            <p class="muted" style="margin-top: 10px;">
+                Left over afterwards, worth {{ "{:,.2f}".format(ore.surplus_value) }} to buy:
+                {% for s in ore.surplus %}{{ "{:,}".format(s.quantity) }} &times; {{ s.name }}{% if not loop.last %}, {% endif %}{% endfor %}.
+            </p>
+            {% endif %}
+            {% elif shopping_list.ore_option_note %}
+            <p class="note" style="margin-top: 22px;">
+                <strong style="color: var(--text);">Buy ore instead?</strong>
+                {{ shopping_list.ore_option_note }}
+            </p>
+            {% endif %}
+        </div>
+        {% endif %}
+        {% endif %}
+
+        {% if activity == "potential_inventions" %}
+        <div class="panel">
+            <h2>What you could invent from BPOs you already own {% call info("What you could invent from BPOs you already own") %}
+Every owned blueprint ORIGINAL with an invention recipe, showing what a fresh, no-decryptor
+                invention attempt from a copy of it would cost and what building out the resulting Tech 2
+                BPC's full run count would be worth -- distinct from the Opportunities tab, which only
+                covers items you've already invented or otherwise own. A candidate is left off this list
+                entirely (not shown as unprofitable) if its invention cost, the resulting item's build cost,
+                or its sell price at {{ selected_hub }} can't be resolved -- see the note below the table.
+<br><br>
+<strong>Margin</strong> and <strong>Margin %</strong> here are <strong>net</strong> --
+                after {{ "%.2f"|format(sell_fees.tax * 100) }}% sales tax and
+                {{ "%.2f"|format(sell_fees.broker * 100) }}% broker fee
+                ({{ "%.2f"|format(sell_fees.rate * 100) }}% of revenue), i.e. what you'd keep once the
+                resulting item is listed and sells. The muted <strong>gross</strong> figure under each is
+                the before-fees number, for reference.
+                {% if sell_fees.source == "skills" %}From your primary character's trained Accounting and
+                Broker Relations levels.{% elif sell_fees.source == "history" %}Estimated from your own
+                trading history, since your primary character's skills haven't been synced.{% else %}EVE's
+                base rates -- no synced skills and no trading history to estimate from yet, so your real
+                rates are likely lower.{% endif %}
+                Assumes a sell order (broker fee on creation, sales tax on the fill); selling into a buy
+                order skips the broker fee but gets the buy price, which isn't modelled here.
+                Sorted by the net figures.
+                <br><br>
+                <strong>Est. invention cost</strong> assumes a FRESH, no-decryptor invention attempt starting
+                from a copy of the blueprint original -- ESI has no way to know what decryptor (if any) you'd
+                actually use, so this is the same base-case estimate shown on the Invention tab, not a
+                guess at your specific plans. It's the expected total cost of one SUCCESSFUL BPC, already
+                folding in the chance a fresh attempt fails and needs retrying. If you know the invention
+                job's real install cost (checked in-game), enter it in the box under that row's estimate and
+                click "Apply install cost overrides" -- it replaces the estimate for that row's invention cost
+                (and everything downstream: total build cost, margin, margin %) until changed or cleared.
+                Only the invention job's install cost can be overridden this way; the resulting BPC's own
+                manufacturing install cost (folded into <strong>Manufacturing cost</strong> below) still uses
+                the same estimate as everywhere else in this app.
+                <strong>Manufacturing cost</strong> and <strong>Total build cost</strong> price out building
+                every run the resulting BPC would carry (ME {{ "2" }}% / no decryptor), same cost-basis-first/
+                market-fallback material pricing and install cost estimate used everywhere else in this app.
+                <strong>Sell value</strong> and <strong>Margin</strong> are for that same full run count, not
+                per unit -- this is "invent once, build it all out" economics, not a per-run figure.
+                <strong>Skills</strong> covers BOTH the invention job (on the blueprint original) and the
+                resulting item's manufacturing job -- hover "Missing skill" for which side is short.
+{% endcall %}</h2>
+            
+
+            <div id="opp-cache-status">
+                {% if cache_cold %}
+                <div class="warn-box">
+                    The shared market snapshot this scanner reads from isn't warm yet -- it's fed by
+                    whatever Station Trading's last scan pulled (5-minute TTL from then), and never fetches
+                    on its own to avoid hammering ESI across every candidate at once. Warm it now, or run a
+                    scan from the <a href="/station-trading" style="color: var(--accent);">Station Trading</a>
+                    page.
+                    <br><br>
+                    <button type="button" class="action-btn" id="warm-cache-btn" onclick="warmOpportunitiesCache()">Warm cache now</button>
+                    <span id="warm-cache-message" class="muted" style="margin-left: 8px;"></span>
+                </div>
+                {% else %}
+                <p class="muted" style="margin-bottom: 14px;">
+                    Priced from {{ selected_hub }}'s market snapshot
+                    {% if hub_cache_status.has_data and hub_cache_status.seconds_remaining > 0 %}
+                        (refreshes from ESI in {{ (hub_cache_status.seconds_remaining // 60) | int }}m
+                        {{ (hub_cache_status.seconds_remaining % 60) | int }}s, or
+                        <button type="button" class="action-btn" id="warm-cache-btn" onclick="warmOpportunitiesCache()" style="padding: 2px 8px; font-size: 12px;">refresh now</button>)
+                    {% else %}
+                        -- cached data has expired; the next Station Trading scan or
+                        <button type="button" class="action-btn" id="warm-cache-btn" onclick="warmOpportunitiesCache()" style="padding: 2px 8px; font-size: 12px;">refreshing now</button>
+                        will pull fresh prices
+                    {% endif %}
+                    <span id="warm-cache-message" class="muted" style="margin-left: 8px;"></span>
+                </p>
+                {% endif %}
+            </div>
+
+            {% if potential_inventions %}
+            <form method="get" action="/production" id="potential-inventions-form">
+                <input type="hidden" name="activity" value="potential_inventions">
+                <input type="hidden" name="hub" value="{{ selected_hub }}">
+                <input type="hidden" name="pi_sort" value="{{ pi_sort }}">
+                <input type="hidden" name="pi_limit" value="{{ pi_limit }}">
+                <div class="column">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th></th>
+                                <th>Blueprint original</th>
+                                <th>Invents into</th>
+                                <th>Product</th>
+                                <th title="Chance one fresh invention attempt succeeds, adjusted with your trained skills where resolvable.">Chance</th>
+                                <th title="Runs / ME / TE a fresh no-decryptor BPC would carry.">Runs / ME / TE</th>
+                                <th title="How many fresh invention attempts to shop materials for -- defaults to 1, raise it to batch up more datacores/decryptors at once. 'Build shopping list' below prices out exactly this many attempts, no more.">Shop for</th>
+                                <th title="Expected total cost of landing one successful BPC -- already accounts for the chance an attempt fails and needs retrying. ESI has no way to look up the invention job's real install cost, so this is estimated; enter a known real number below to override it for this row.">Est. invention cost</th>
+                                <th>Manufacturing cost</th>
+                                <th>Total build cost</th>
+                                <th>Sell value</th>
+                                <th title="Net of sales tax and broker fee.">Margin (net)</th>
+                                <th title="Net of sales tax and broker fee.">Margin % (net)</th>
+                                <th>Skills</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for pi in potential_inventions %}
+                            <tr>
+                                <td><input type="checkbox" name="source_item_id" value="{{ pi.source_item_id }}"></td>
+                                <td>{{ pi.source_blueprint_name }}<br><span class="muted">{{ pi.location_name }}</span></td>
+                                <td>{{ pi.t2_blueprint_name }}</td>
+                                <td>{{ pi.product_name }} <span class="muted">&times;{{ pi.total_units_produced }}</span></td>
+                                <td>{{ "{:.1%}".format(pi.chance) }}</td>
+                                <td>{{ pi.final_runs }} / {{ pi.final_me }}% / {{ pi.final_te }}%</td>
+                                <td>
+                                    <input type="number" name="runs_{{ pi.source_item_id }}" value="1" min="1"
+                                           style="width: 70px;">
+                                </td>
+                                <td>{{ "{:,.2f}".format(pi.invention_cost) }}{% if pi.invention_install_cost_is_override %} <span class="muted" title="Using the actual install cost entered below instead of the estimate.">(override)</span>{% endif %}
+                                    <br>
+                                    <input type="number" name="install_cost_{{ pi.source_blueprint_type_id }}" min="0" step="any"
+                                           placeholder="actual install cost"
+                                           value="{{ install_cost_overrides.get(pi.source_blueprint_type_id, '') }}"
+                                           style="width: 130px; font-size: 12px;"
+                                           title="ESI has no way to look up your structure's real invention job install cost, so this is estimated using default rates. If you know the real number (checked in-game), enter it here and click 'Apply install cost overrides' below -- leave blank to use the estimate.">
+                                </td>
+                                <td>{{ "{:,.2f}".format(pi.manufacturing_material_cost + pi.manufacturing_install_cost) }}</td>
+                                <td>{{ "{:,.2f}".format(pi.total_build_cost) }}</td>
+                                <td>{{ "{:,.2f}".format(pi.total_revenue) }}</td>
+                                <td>
+                                    <span class="{{ 'good' if pi.net_margin >= 0 else 'bad' }}" title="After sales tax and broker fee.">{{ "{:,.2f}".format(pi.net_margin) }}</span>
+                                    <br><span class="muted" title="Before fees.">gross {{ "{:,.2f}".format(pi.margin) }}</span>
+                                </td>
+                                <td>
+                                    <span class="{{ 'good' if pi.net_margin_pct >= 0 else 'bad' }}" title="After sales tax and broker fee.">{{ "{:+.1f}".format(pi.net_margin_pct) }}%</span>
+                                    <br><span class="muted" title="Before fees.">gross {{ "{:+.1f}".format(pi.margin_pct) }}%</span>
+                                </td>
+                                <td>
+                                    {% if pi.invention_skill_gate.meets_requirements and pi.manufacturing_skill_gate.meets_requirements %}
+                                        <span class="good">OK</span>
+                                    {% else %}
+                                        <span class="bad" title="{% if not pi.invention_skill_gate.meets_requirements %}Invention -- {% for m in pi.invention_skill_gate.missing %}{{ m.name }} (need {{ m.required_level }}, have {{ m.trained_level }}){% if not loop.last %}, {% endif %}{% endfor %}{% endif %}{% if not pi.invention_skill_gate.meets_requirements and not pi.manufacturing_skill_gate.meets_requirements %}; {% endif %}{% if not pi.manufacturing_skill_gate.meets_requirements %}Build -- {% for m in pi.manufacturing_skill_gate.missing %}{{ m.name }} (need {{ m.required_level }}, have {{ m.trained_level }}){% if not loop.last %}, {% endif %}{% endfor %}{% endif %}">Missing skill</span>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                <label for="compare_hub_pi" style="margin-top: 14px;" title="Prices the built shopping list at BOTH this hub and the one picked here, side by side -- just the two hubs' own prices, no mixing and no hauler fees (see the 'Cheapest hub per material, hauled in instead' option further down for that).">Compare against:</label>
+                <select name="compare_hub" id="compare_hub_pi">
+                    <option value="">-- none --</option>
+                    {% for h in hub_names %}
+                    {% if h != selected_hub %}
+                    <option value="{{ h }}" {{ "selected" if h == compare_hub else "" }}>{{ h }}</option>
+                    {% endif %}
+                    {% endfor %}
+                </select>
+                <button type="submit" class="action-btn" style="margin-top: 14px;">Apply install cost overrides</button>
+                <button type="submit" class="action-btn" style="margin-top: 14px;"
+                        formmethod="post" formaction="/production/potential_inventions/shopping_list">Build shopping list from checked rows</button>
+            </form>
+            {% elif not cache_cold %}
+            <p class="muted">
+                No potential inventions found among your owned blueprint originals right now -- either none
+                of them have an invention recipe imported, or every candidate's invention cost, resulting
+                build cost, or sell price at {{ selected_hub }} couldn't be resolved.
+            </p>
+            {% endif %}
+
+            
+        </div>
+
+        {% if pi_shopping_list %}
+        <div class="panel">
+            <h2>Shopping list &mdash; {% for bp in pi_shopping_list.blueprints %}{{ bp.name }} &times;{{ bp.attempts }} attempt{{ "s" if bp.attempts != 1 else "" }}{% if not loop.last %}, {% endif %}{% endfor %} {% call info("the invention shopping list") %}
+Invention materials only (datacores/decryptor) for the requested number of attempts of each
+                blueprint above -- priced live at {{ pi_shopping_list.hub_name }} (cost-basis-first, market-
+                fallback second, same as everywhere else in this app). Matching materials across multiple
+                blueprints are summed into one line rather than listed twice.
+{% endcall %}</h2>
+
+            {% if pi_shopping_list.skipped_item_ids %}
+            <div class="warn-box">
+                {{ pi_shopping_list.skipped_item_ids | length }} checked row{{ "s" if pi_shopping_list.skipped_item_ids | length != 1 else "" }}
+                {{ "were" if pi_shopping_list.skipped_item_ids | length != 1 else "was" }} left out of this list --
+                the blueprint{{ "s" if pi_shopping_list.skipped_item_ids | length != 1 else "" }} couldn't be found
+                any more (sold, consumed, or no longer synced since this table was loaded). Materials below
+                exclude {{ "them" if pi_shopping_list.skipped_item_ids | length != 1 else "it" }}; refresh the
+                page for an up-to-date table. Same reasoning as the manufacturing list's own copy of this box.
+            </div>
+            {% endif %}
+
+            {{ stock_notices(pi_shopping_list) }}
+
+            <div style="margin-bottom: 10px;">
+                {# See the manufacturing shopping list's own comment above this same
+                   pattern -- the JSON must live in an inert <script type=
+                   "application/json"> element, never directly inside a double-quoted
+                   onclick attribute. #}
+                <script type="application/json" id="shopping-list-items-pi">{{ pi_shopping_list.line_items | tojson }}</script>
+                <button type="button" class="row-action-btn"
+                        onclick="copyShoppingList('shopping-list-items-pi', this)"
+                        title="Copies one line per material as &quot;Name[tab]Quantity&quot; -- pastes directly into EVE's Multibuy window.">Copy list (name + qty)</button>
+                <button type="button" class="row-action-btn"
+                        onclick="copyShoppingList('shopping-list-items-pi', this, 'buy')"
+                        title="Same, but only materials (and only the quantity) not already covered by your cost basis or untracked assets -- what's actually left to go buy.">Copy to-buy list (name + qty)</button>
+            </div>
+            <div class="column">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Material</th>
+                            <th>Qty needed</th>
+                            <th>From your cost basis</th>
+                            <th>From market ({{ pi_shopping_list.hub_name }})</th>
+                            <th>Line cost</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for m in pi_shopping_list.line_items %}
+                        <tr>
+                            <td>{{ m.name }}</td>
+                            <td>{{ "{:,}".format(m.quantity) }}</td>
+                            <td>{{ owned_cell(m) }}</td>
+                            <td>{{ market_cell(m) }}</td>
+                            <td>{{ "{:,.2f}".format(m.line_cost) }}</td>
+                            <td>
+                                <button type="button" class="row-action-btn" onclick="openInGame({{ m.type_id }}, this)">Open Market</button>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                        <tr>
+                            <td colspan="4"><strong>Total</strong></td>
+                            <td><strong>{{ "{:,.2f}".format(pi_shopping_list.total_cost) }}</strong></td>
+                            <td></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            {% if pi_shopping_list.hub_comparison %}
+            {% set hc = pi_shopping_list.hub_comparison %}
+            <p class="note" style="margin-top: 16px; margin-bottom: 14px;">
+                <strong style="color: var(--text);">{{ hc.hub_a }} vs {{ hc.hub_b }}:</strong>
+                buying everything at {{ hc.hub_a }} totals {{ "{:,.2f}".format(hc.total_cost_a) }}, at
+                {{ hc.hub_b }} it's {{ "{:,.2f}".format(hc.total_cost_b) }}
+                &mdash; <span class="{{ 'good' if hc.total_cost_a <= hc.total_cost_b else 'bad' }}">{{ hc.hub_a if hc.total_cost_a <= hc.total_cost_b else hc.hub_b }} is
+                {{ "{:,.2f}".format((hc.total_cost_b - hc.total_cost_a) | abs) }} ISK cheaper overall</span>.
+                Just the two hubs' own prices, no mixing between them and no hauler fees -- see "Cheapest hub
+                per material, hauled in instead" below for that comparison instead.
+            </p>
+            <div class="column">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Material</th>
+                            <th>Qty needed</th>
+                            <th>From your cost basis</th>
+                            <th>{{ hc.hub_a }}</th>
+                            <th>{{ hc.hub_b }}</th>
+                            <th>Cheaper</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for m in hc.line_items %}
+                        <tr>
+                            <td>{{ m.name }}</td>
+                            <td>{{ "{:,}".format(m.quantity) }}</td>
+                            <td>
+                                {% if m.qty_from_cost_basis > 0 %}
+                                    {{ "{:,}".format(m.qty_from_cost_basis) }} @ {{ "{:,.2f}".format(m.cost_basis_unit_cost) }}
+                                {% elif m.qty_from_untracked_assets == 0 %}
+                                    <span class="muted">—</span>
+                                {% endif %}
+                                {% if m.qty_from_untracked_assets > 0 %}
+                                    <span class="price-tiers">+{{ "{:,}".format(m.qty_from_untracked_assets) }} already owned, no purchase record (valuation differs by hub, see right)</span>
+                                {% endif %}
+                            </td>
+                            <td class="{{ 'good' if m.cheaper_hub == 'a' else '' }}">
+                                {% if m.qty_from_market > 0 %}
+                                    {% if m.market_unavailable_a %}
+                                        <span class="bad">no sell orders!</span>
+                                    {% else %}
+                                        {{ "{:,.2f}".format(m.unit_cost_a) }} &times; {{ "{:,}".format(m.qty_from_market) }} = {{ "{:,.2f}".format(m.line_cost_a) }}
+                                    {% endif %}
+                                {% elif m.qty_from_untracked_assets == 0 %}
+                                    <span class="muted">—</span>
+                                {% endif %}
+                                {% if m.qty_from_untracked_assets > 0 %}
+                                    <span class="price-tiers">+{{ "{:,}".format(m.qty_from_untracked_assets) }} already owned (no purchase record){% if m.untracked_unit_cost_a %}, valued @ {{ "{:,.2f}".format(m.untracked_unit_cost_a) }} here{% else %}, no market price to value it here{% endif %}</span>
+                                {% endif %}
+                            </td>
+                            <td class="{{ 'good' if m.cheaper_hub == 'b' else '' }}">
+                                {% if m.qty_from_market > 0 %}
+                                    {% if m.market_unavailable_b %}
+                                        <span class="bad">no sell orders!</span>
+                                    {% else %}
+                                        {{ "{:,.2f}".format(m.unit_cost_b) }} &times; {{ "{:,}".format(m.qty_from_market) }} = {{ "{:,.2f}".format(m.line_cost_b) }}
+                                    {% endif %}
+                                {% elif m.qty_from_untracked_assets == 0 %}
+                                    <span class="muted">—</span>
+                                {% endif %}
+                                {% if m.qty_from_untracked_assets > 0 %}
+                                    <span class="price-tiers">+{{ "{:,}".format(m.qty_from_untracked_assets) }} already owned (no purchase record){% if m.untracked_unit_cost_b %}, valued @ {{ "{:,.2f}".format(m.untracked_unit_cost_b) }} here{% else %}, no market price to value it here{% endif %}</span>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if m.cheaper_hub == 'a' %}{{ hc.hub_a }}
+                                {% elif m.cheaper_hub == 'b' %}{{ hc.hub_b }}
+                                {% else %}<span class="muted">—</span>{% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                        <tr>
+                            <td colspan="3"><strong>Total</strong></td>
+                            <td class="{{ 'good' if hc.total_cost_a <= hc.total_cost_b else '' }}"><strong>{{ "{:,.2f}".format(hc.total_cost_a) }}</strong></td>
+                            <td class="{{ 'good' if hc.total_cost_b <= hc.total_cost_a else '' }}"><strong>{{ "{:,.2f}".format(hc.total_cost_b) }}</strong></td>
+                            <td></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            {% endif %}
+
+            {% if pi_shopping_list.cheapest_hub_option %}
+            {% set pi_cheaper_elsewhere = pi_shopping_list.cheapest_hub_option.total_cost < pi_shopping_list.total_cost %}
+            <p class="note" style="margin-top: 16px; margin-bottom: {{ '4px' if pi_cheaper_elsewhere else '0' }};">
+                <strong style="color: var(--text);">Cheapest hub per material, hauled in instead:</strong>
+                materials {{ "{:,.2f}".format(pi_shopping_list.cheapest_hub_option.total_material_cost) }}
+                + est. hauler fees {{ "{:,.2f}".format(pi_shopping_list.cheapest_hub_option.total_hauler_fee) }}
+                = <span class="{{ 'good' if pi_cheaper_elsewhere else 'bad' }}">{{ "{:,.2f}".format(pi_shopping_list.cheapest_hub_option.total_cost) }}</span>
+                {% if pi_cheaper_elsewhere %}
+                    &mdash; {{ "{:,.2f}".format(pi_shopping_list.total_cost - pi_shopping_list.cheapest_hub_option.total_cost) }} ISK cheaper than buying everything at {{ pi_shopping_list.hub_name }} above.
+                {% else %}
+                    &mdash; not cheaper than buying everything at {{ pi_shopping_list.hub_name }} above once estimated hauler fees are factored in.
+                {% endif %}
+                Rates come from <code>hauler_config.py</code> (a manual flat-fee + collateral-% estimate, not a live quote) &mdash; verify they're still current before trusting this over the number above.
+            </p>
+            {% if pi_cheaper_elsewhere %}
+            <div class="column">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Material</th>
+                            <th>Qty to haul in</th>
+                            <th>Cheapest hub</th>
+                            <th>Unit price there</th>
+                            <th>Est. hauler fee</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for m in pi_shopping_list.cheapest_hub_option.line_items %}
+                        {% if m.qty_from_market > 0 and m.source_hub and m.source_hub != pi_shopping_list.hub_name %}
+                        <tr>
+                            <td>{{ m.name }}</td>
+                            <td>{{ "{:,}".format(m.qty_from_market) }}</td>
+                            <td>{{ m.source_hub }}</td>
+                            <td>{{ "{:,.2f}".format(m.market_unit_cost) }}</td>
+                            <td>{{ "{:,.2f}".format(m.hauler_fee) }}</td>
+                        </tr>
+                        {% endif %}
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% endif %}
+            {% else %}
+            <p class="muted" style="margin-top: 16px;">
+                Cheapest-hub-elsewhere comparison isn't available right now &mdash; it needs Station Trading's shared market snapshot to be warm. Visit Station Trading (or use its cache-warm action) and reload this page to see it.
+            </p>
+            {% endif %}
+        </div>
+        {% endif %}
+        {% endif %}
+
+        {% if activity == "material_buying" %}
+        <div class="panel">
+            <h2>Material Buying &mdash; {{ selected_hub }}, last {{ material_window_days }} days {% call info("Material Buying") %}
+Which components a <strong>standing buy order</strong> would save you most on, from what you have actually
+            bought rather than an estimate. Ranked by ISK saved over the window, which is the spread times
+            how much you really get through &mdash; not by unit price, and not by total spend. A cheap
+            component you buy constantly with a wide spread beats an expensive one you buy twice a year.
+            <p><strong>Fill time is half the decision.</strong> A buy order that fills slower than you
+            consume the material starves the build it was meant to feed, and a stalled build costs more
+            than the spread. Those rows are flagged rather than ranked away.</p>
+            <p>The saving is a <strong>ceiling</strong>: it assumes you outbid the current top buy order by
+            0.01 and win. If you are outbid you either reprice (a fee each time) or wait longer.</p>
+            <p>Materials are scoped to blueprints you own or have run jobs with. Without that, anything
+            consumed by any recipe in EVE counts &mdash; including finished ships you bought to fly.</p>
+{% endcall %}</h2>
+            <form method="get" class="inline-form" style="margin-bottom: 12px;">
+                <input type="hidden" name="activity" value="material_buying">
+                <label class="muted">Hub:
+                    <select name="hub" onchange="this.form.submit()">
+                        {% for h in hub_names %}
+                        <option value="{{ h }}" {{ "selected" if h == selected_hub else "" }}>{{ h }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <label class="muted">Window:
+                    <input type="number" name="material_window_days" min="1" max="365"
+                           value="{{ material_window_days }}"> days
+                </label>
+                <button type="submit" class="action-btn">Rescan</button>
+            </form>
+
+            {% if error %}
+            <p class="note"><strong class="negative">{{ error }}</strong></p>
+            {% elif not material_buying or not material_buying.results %}
+            <p class="note">Nothing bought in this window cleared the reporting floor. Widen the window, or
+                there is genuinely nothing to act on.</p>
+            {% else %}
+            {% if material_buying.material_scope == "sde" %}
+            <p class="note"><strong>No blueprints or industry jobs on record</strong>, so "material" here
+                means anything consumed by any blueprint in EVE &mdash; which includes finished ships you
+                bought to fly. Sync your blueprints and this narrows to what you actually build with.</p>
+            {% endif %}
+            <p class="note">
+                Spent on materials: <strong>{{ "{:,.0f}".format(material_buying.total_spend) }}</strong> ISK.
+                Ceiling on what buy orders save:
+                <strong class="positive">{{ "{:,.0f}".format(material_buying.total_saving) }}</strong> ISK
+                ({{ "%.1f"|format(material_buying.total_saving / material_buying.total_spend * 100) if material_buying.total_spend else "0" }}%),
+                assuming you win {{ "%.0f"|format(material_buying.share * 100) }}% of each item's daily volume.
+            </p>
+            <table>
+                <tr><th>Material</th><th>Bought</th><th>You paid</th><th>Best bid</th>
+                    <th title="Paid, less the best bid plus one tick.">Save/unit</th>
+                    <th title="Saving per unit times what you actually got through in this window. The ranking.">Saved</th>
+                    <th title="How long a buy order for that quantity would take to fill, at a conservative share of daily volume.">Fills</th>
+                    <th>Note</th></tr>
+                {% for r in material_buying.results[:30] %}
+                <tr class="{{ 'muted' if r.reason or r.stockout_risk else '' }}">
+                    <td>{{ r.name }}</td>
+                    <td>{{ "{:,}".format(r.quantity) }}</td>
+                    <td>{{ "{:,.2f}".format(r.avg_unit_price) }}</td>
+                    <td>{{ "{:,.2f}".format(r.best_bid) if r.best_bid else "&mdash;"|safe }}</td>
+                    <td>{{ "{:,.2f}".format(r.saving_per_unit) if r.saving_per_unit is not none else "&mdash;"|safe }}</td>
+                    <td class="{{ 'positive' if (r.window_saving or 0) > 0 else 'muted' }}">{{
+                        "{:,.0f}".format(r.window_saving) if r.window_saving is not none else "&mdash;"|safe }}</td>
+                    <td class="muted">{% if r.fill_days is none %}?{% elif r.fill_days < 1 %}&lt;1d{% else %}{{ "%.0f"|format(r.fill_days) }}d{% endif %}</td>
+                    <td class="muted">{% if r.reason %}{{ r.reason }}{% elif r.stockout_risk %}<strong class="negative">Too slow</strong> &mdash; fills in {{ "%.0f"|format(r.fill_days) }}d, you use this in {{ material_window_days }}d{% endif %}</td>
+                </tr>
+                {% endfor %}
+            </table>
+            {% endif %}
+        </div>
+
+        {% set buildable_rows = (material_buying.results if material_buying else []) | selectattr("build_window_saving") | selectattr("owns_blueprint", "equalto", false) | list %}
+        {% if buildable_rows %}
+        <div class="panel">
+            <h2>Cheaper to build than to buy {% call info("Cheaper to build than to buy") %}
+The shopping list already swaps a material for its ingredients when building is cheaper &mdash; but only for
+            blueprints you <strong>already own</strong>. So it can never raise the case on this table: you are
+            paying well over the odds for something whose blueprint would repay itself quickly.
+            <p>Costed at <strong>ME 0</strong> on an unresearched blueprint, inputs at market ignoring stock you
+            hold (building from minerals you own is not a saving, it is spending the minerals), and
+            <strong>install cost is not included</strong>. Payback uses CCP's reference price for the blueprint,
+            which is a guide rather than a quote &mdash; a T1 module blueprint is usually NPC-seeded.</p>
+{% endcall %}</h2>
+            <table>
+                <tr><th>Material</th><th>You pay</th><th>Build for</th><th>Save/unit</th>
+                    <th>Saved over window</th><th>Blueprint</th><th title="How long the saving takes to repay buying the blueprint, at your current consumption.">Pays back</th></tr>
+                {% for r in buildable_rows|sort(attribute="build_window_saving", reverse=true) %}
+                {% if r.build_window_saving > 0 %}
+                <tr>
+                    <td>{{ r.name }}</td>
+                    <td>{{ "{:,.0f}".format(r.avg_unit_price) }}</td>
+                    <td>{{ "{:,.0f}".format(r.build_cost_per_unit) }}</td>
+                    <td class="positive">{{ "{:,.0f}".format(r.build_saving_per_unit) }}</td>
+                    <td class="positive">{{ "{:,.0f}".format(r.build_window_saving) }}</td>
+                    <td class="muted">{{ "{:,.0f}".format(r.blueprint_price) if r.blueprint_price else r.build_reason }}</td>
+                    <td>{{ "%.0f"|format(r.payback_days) ~ "d" if r.payback_days is not none else "&mdash;"|safe }}</td>
+                </tr>
+                {% endif %}
+                {% endfor %}
+            </table>
+        </div>
+        {% endif %}
+        {% endif %}
+
+        {% if activity == "buildable" %}
+        <div class="panel">
+            <h2>What you can build right now with materials on hand {% call info("What you can build right now with materials on hand") %}
+Only blueprints {{ (selected_production_character_name ~ " owns") if selected_production_character_name else "the selected character owns" }}
+                at {{ selected_buildable_location_name or "the selected station" }} that have
+                <strong>every material already on hand</strong> for at least one run -- nothing here needs
+                a trip to the market first. Anything short even one material is left out and counted
+                underneath. Materials are whatever that character can actually reach at that same station:
+                their own stock, plus their corporation's hangar when "Include corp hangar" is on. A
+                blueprint can't consume materials sitting on an alt, in a corp that character isn't in, or
+                in a hangar somewhere else, so both the Character picker (top of page) and this tab's
+                Station picker above apply to the materials check too, not just which blueprints are
+                listed. Corp-owned blueprints live in an Office rather than a station hangar, and are
+                placed at the station that Office is in. Owning more than one copy of the identical blueprint (same ME) at this station shows as
+                ONE row with runs summed across every copy, not one row each.
+                "Max runs now" is capped by whichever binds first: on-hand materials, or (for blueprint copies)
+                their combined remaining runs -- see "Limited by".
+<br><br>
+Quantity-only -- unlike every other tab on this page, nothing here is priced in ISK. Materials
+                are counted from your last asset sync (same data as the Holdings table), including anything
+                tucked inside a container, ship, or hangar division at this station.
+                {% if include_corp_assets %}Your corporation's own hangar at this station is counted too,
+                containers included -- untick "Include corp hangar" above to leave it out.{% else %}Corp-owned
+                stock is NOT counted: "Include corp hangar" above is unticked.{% endif %}
+                Stock in a corp your character isn't actually in is never counted either way. Blueprint
+                copies (BPCs) are capped at their own remaining runs regardless of materials; blueprint
+                originals (BPOs) have unlimited runs, so they're never "Limited by" their own copy.
+{% endcall %}</h2>
+            
+
+            {% if not selected_production_character_id %}
+            <p class="muted">Pick a character at the top of the page to see what they can build right now.</p>
+            {% elif not selected_buildable_location_id %}
+            <p class="muted">This character has no blueprints synced anywhere yet -- nothing to check.</p>
+            {% elif buildable_results %}
+            <div class="column">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Blueprint</th>
+                            <th>Product</th>
+                            <th>ME</th>
+                            <th title="Capped by on-hand materials or, for blueprint copies, their combined remaining runs -- whichever binds first.">Max runs now</th>
+                            <th>Limited by</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for b in buildable_results %}
+                        <tr>
+                            <td>{{ b.blueprint_name }} <span class="muted">({{ "BPO" if b.is_bpo else "BPC" }}{% if b.combined_copies > 1 %}, {{ b.combined_copies }} copies combined{% endif %})</span></td>
+                            <td>{{ b.product_name }}</td>
+                            <td>{{ b.material_efficiency }}%</td>
+                            <td class="good">{{ b.max_runs }}</td>
+                            <td class="muted">
+                                {% if b.limited_by == "materials" %}Materials
+                                {% elif b.limited_by == "blueprint_runs" %}{{ "Copy's" if b.combined_copies == 1 else "Copies'" }} {{ b.blueprint_runs_remaining }} runs left
+                                {% else %}&mdash;{% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% if buildable_short_count %}
+            <p class="muted" style="font-size: 0.9em; margin-top: 10px;">
+                {{ buildable_short_count }} other blueprint{{ "s" if buildable_short_count != 1 else "" }}
+                here {{ "are" if buildable_short_count != 1 else "is" }} short at least one material, so
+                {{ "they're" if buildable_short_count != 1 else "it's" }} not listed. Use the Opportunities
+                tab's shopping list to work out what to buy for those.
+            </p>
+            {% endif %}
+            {% if buildable_in_use and buildable_in_use.count %}
+            {# Held back for a different reason: not short of materials, just
+               busy. Counted rather than silently dropped -- a blueprint that
+               vanishes from a list you own reads as a sync failure. #}
+            <p class="muted" style="font-size: 0.9em; margin-top: 10px;"
+               title="{{ buildable_in_use.names | join(', ') }}">
+                {{ buildable_in_use.count }} blueprint{{ "s" if buildable_in_use.count != 1 else "" }}
+                here {{ "are" if buildable_in_use.count != 1 else "is" }} installed in a job right now, so
+                {{ "they're" if buildable_in_use.count != 1 else "it's" }} not listed
+                {%- if buildable_in_use.next_free %}; the first frees up
+                {{ buildable_in_use.next_free[:16] | replace("T", " ") }}{% endif %}.
+            </p>
+            {% endif %}
+            {% elif buildable_short_count %}
+            <p class="muted">
+                Nothing at this station can be built without buying something first --
+                {{ buildable_short_count }} blueprint{{ "s" if buildable_short_count != 1 else "" }}
+                here {{ "are" if buildable_short_count != 1 else "is" }} each short at least one material.
+                Try a different station above, or use the Opportunities tab's shopping list to see what's
+                missing.
+            </p>
+            {% else %}
+            <p class="muted">
+                This character owns no blueprints with an imported manufacturing recipe at this station --
+                try a different station above, or sync more blueprints (Refresh Now on the Characters page).
+            </p>
+            {% endif %}
+
+            
+        </div>
+        {% endif %}
+
+        {% if error %}
+        <div class="error-box">{{ error }}</div>
+        {% endif %}
+
+        {% if result and activity == "manufacturing" %}
+        <div class="panel">
+            <h2>{{ result.blueprint_name }} &rarr; {{ result.total_units_produced }}&times; {{ result.product_name }}
+                ({{ result.runs }} run{{ "s" if result.runs != 1 else "" }}, priced at {{ result.hub_name }})</h2>
+            {% if result.owner_name %}<p class="muted" style="margin-top: -8px;">Owned by {{ result.owner_name }}</p>{% endif %}
+
+            {% if result.skill_gate and not result.skill_gate.meets_requirements %}
+            <div class="warn-box">
+                You don't currently meet the skill level to run this manufacturing job:
+                {% for m in result.skill_gate.missing %}{{ m.name }} (need level {{ m.required_level }}, trained {{ m.trained_level }}){% if not loop.last %}, {% endif %}{% endfor %}.
+                The numbers below are still accurate for when you do.
+            </div>
+            {% endif %}
+
+            <div class="summary-grid">
+                <div class="stat-card">
+                    <div class="label">Material cost</div>
+                    <div class="value">{{ "{:,.2f}".format(result.material_cost) }} ISK</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">{{ "Install cost (your value)" if result.install_cost_is_override else "Est. install cost" }}</div>
+                    <div class="value">{{ "{:,.2f}".format(result.install_cost) }} ISK</div>
+                </div>
+                {% if result.is_invented %}
+                <div class="stat-card">
+                    <div class="label">Est. invention cost{{ " (incomplete)" if result.invention_cost_is_unknown else "" }}</div>
+                    <div class="value">{{ "{:,.2f}".format(result.invention_cost) }} ISK</div>
+                </div>
+                {% endif %}
+                <div class="stat-card">
+                    <div class="label">Total build cost</div>
+                    <div class="value">{{ "{:,.2f}".format(result.build_cost) }} ISK</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Sell value ({{ result.total_units_produced }}&times;)</div>
+                    <div class="value">
+                        {% if result.revenue is not none %}
+                            {{ "{:,.2f}".format(result.revenue) }} ISK
+                        {% else %}
+                            <span class="muted">no sell orders found</span>
+                        {% endif %}
+                    </div>
+                </div>
+                <div class="stat-card">
+                    <div class="label" title="After sales tax and broker fee -- what you'd actually keep.">Margin (net)</div>
+                    <div class="value {{ 'good' if result.net_margin is not none and result.net_margin >= 0 else 'bad' if result.net_margin is not none else '' }}">
+                        {% if result.net_margin is not none %}
+                            {{ "{:,.2f}".format(result.net_margin) }} ISK
+                            {% if result.net_margin_pct is not none %}({{ "{:+.1f}".format(result.net_margin_pct) }}%){% endif %}
+                        {% else %}
+                            <span class="muted">unknown</span>
+                        {% endif %}
+                    </div>
+                    {% if result.margin is not none %}
+                    <div class="muted" style="margin-top: 4px;"
+                         title="Before fees -- revenue minus build cost, with nothing deducted for {{ "%.2f"|format(result.sales_tax_rate * 100) }}% sales tax or {{ "%.2f"|format(result.broker_fee_rate * 100) }}% broker fee.">
+                        gross {{ "{:,.2f}".format(result.margin) }} ISK{% if result.margin_pct is not none %} ({{ "{:+.1f}".format(result.margin_pct) }}%){% endif %}
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+
+            <h2>Materials {% call info("Materials") %}
+<strong>Margin</strong> is <strong>net</strong> -- revenue minus build cost, then minus
+                {{ "%.2f"|format(sell_fees.tax * 100) }}% sales tax and
+                {{ "%.2f"|format(sell_fees.broker * 100) }}% broker fee
+                ({{ "%.2f"|format(sell_fees.rate * 100) }}% of revenue), so it's what you'd actually
+                keep. The muted <strong>gross</strong> line beneath it is the before-fees number.
+                {% if sell_fees.source == "skills" %}Those rates come from your primary character's trained
+                Accounting and Broker Relations levels.{% elif sell_fees.source == "history" %}Those rates
+                are estimated from your own trading history, since your primary character's skills haven't
+                been synced.{% else %}Those are EVE's base rates -- nothing synced to refine them with yet,
+                so your real rates are likely lower.{% endif %}
+                It assumes you list the item on a sell order: the broker fee is charged when the order is
+                created and sales tax when it fills. Selling straight into an existing buy order avoids the
+                broker fee, but pays the buy price rather than the sell price used here.
+                <br><br>
+                <strong>Material cost</strong> is priced from what you've actually paid first (your real
+                FIFO cost basis, same numbers as the Holdings table), and only falls back to
+                {{ result.hub_name }}'s live lowest sell price for whatever quantity you don't already hold
+                or have bought. That fallback price doesn't include the prorated broker fee from acquiring
+                held stock, so it's a slight underestimate rather than a double count.
+                <br><br>
+                {% if result.install_cost_is_override %}
+                <strong>Install cost</strong> is using the {{ "{:,.2f}".format(result.install_cost) }} ISK
+                you entered, not the estimate -- ESI has no way to look up a structure's real manufacturing
+                tax rate (confirmed while adding this: not even for structures your own corp owns), so a
+                typed-in real number is the most accurate option when you have one. Re-enter it if you
+                change the run count, since job cost scales with runs.
+                {% if result.install_cost_breakdown %}
+                    For comparison, this app's own estimate for the same job would have been
+                    {{ "{:,.2f}".format(result.install_cost_breakdown.total) }} ISK.
+                {% endif %}
+                {% elif result.install_cost_breakdown %}
+                <strong>Install cost</strong> is an estimate: EIV (Estimated Item Value) of
+                {{ "{:,.2f}".format(result.install_cost_breakdown.eiv) }} ISK &times; (system cost index
+                {{ "%.2f"|format(result.install_cost_breakdown.cost_index * 100) }}% + facility tax
+                {{ "%.2f"|format(result.install_cost_breakdown.facility_tax_rate * 100) }}% (NPC-station
+                default) + SCC surcharge {{ "%.1f"|format(result.install_cost_breakdown.scc_surcharge_rate * 100) }}%).
+                {% if result.system_id_is_estimated %}
+                    Your blueprint's actual station is a player structure this app hasn't resolved a system
+                    for yet (no docking access, or the docking-access scope hasn't been granted -- delete
+                    token.json and log in again if you haven't already), so the cost index used here is
+                    {{ result.hub_name }}'s system as a stand-in -- treat install cost as rougher than usual
+                    for this one.
+                {% endif %}
+                If your actual structure charges a different facility tax, this will be off by that
+                difference -- ESI has no way to look this up, so if you know your real job cost (checked
+                in-game), enter it above in "Actual install cost" to override this estimate entirely.
+                {% else %}
+                <strong>Install cost</strong> couldn't be estimated (missing cost index or material price
+                data) and is shown as 0 -- the build cost above is materials-only, an underestimate. Enter
+                a real number above in "Actual install cost" if you know it.
+                {% endif %}
+                {% if result.is_invented %}
+                <br><br>
+                <strong>Est. invention cost</strong> is what a FRESH, no-decryptor invention attempt for this
+                blueprint would cost today (materials + install cost, divided by success chance, divided
+                again by how many runs one successful attempt yields), amortized across the {{ result.runs }}
+                run{{ "s" if result.runs != 1 else "" }} priced here. This is deliberately NOT a lookup of
+                what THIS blueprint copy actually cost to invent -- ESI has no record of which attempt
+                produced a given BPC or what decryptor (if any) was used, so there's no real number to look
+                up, only an estimate of what inventing an equivalent one fresh would run today. See the
+                Invention tab to price a specific attempt count/decryptor combination directly.
+                {% if result.invention_cost_is_unknown %}
+                Install cost for that invention job specifically couldn't be estimated, so the figure above
+                is materials-only -- an underestimate, same caveat as install cost itself when it goes
+                missing.
+                {% endif %}
+                {% endif %}
+                <br><br>
+                <strong>Sell value</strong> is {{ result.hub_name }}'s current best (lowest) sell order price
+                for {{ result.product_name }} &times; units produced -- what you'd get listing your own
+                competing sell order there today, same convention as this app's breakeven-price numbers
+                elsewhere.
+{% endcall %}</h2>
+            <div style="margin-bottom: 10px;">
+                {# the maintainer, 2026-09-24: "add the same shopping list export to the
+                   manufacture section". Same two buttons, same copyShoppingList()
+                   and the same inert <script type="application/json"> payload
+                   pattern as the Opportunities and Potential Inventions shopping
+                   lists above -- see the long comment on the first one for why
+                   the JSON must NOT go directly in the onclick attribute.
+                   result.material_line_items comes out of the same
+                   industry_calculator.price_materials() those lists use, so it
+                   already carries the name/quantity/qty_from_market fields both
+                   copy modes read; nothing in the JS needed changing. #}
+                <script type="application/json" id="manufacture-materials-items">{{ result.material_line_items | tojson }}</script>
+                <button type="button" class="row-action-btn"
+                        onclick="copyShoppingList('manufacture-materials-items', this)"
+                        title="Copies one line per material as &quot;Name[tab]Quantity&quot; -- pastes directly into EVE's Multibuy window.">Copy list (name + qty)</button>
+                <button type="button" class="row-action-btn"
+                        onclick="copyShoppingList('manufacture-materials-items', this, 'buy')"
+                        title="Same, but only materials (and only the quantity) not already covered by your cost basis or untracked assets -- what's actually left to go buy.">Copy to-buy list (name + qty)</button>
+            </div>
+            <div class="column">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Material</th>
+                            <th>Qty needed</th>
+                            <th>From your cost basis</th>
+                            <th>From market ({{ result.hub_name }})</th>
+                            <th>Line cost</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for m in result.material_line_items %}
+                        <tr>
+                            <td>{{ m.name }}</td>
+                            <td>{{ "{:,}".format(m.quantity) }}</td>
+                            <td>{{ owned_cell(m) }}</td>
+                            <td>{{ market_cell(m) }}</td>
+                            <td>{{ "{:,.2f}".format(m.line_cost) }}</td>
+                        </tr>
+                        {% endfor %}
+                        <tr>
+                            <td colspan="4"><strong>Total materials</strong></td>
+                            <td><strong>{{ "{:,.2f}".format(result.material_cost) }}</strong></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            
+        </div>
+        {% endif %}
+
+        {% if result and activity in ("me", "te") %}
+        <div class="panel">
+            <h2>{{ result.blueprint_name }} &mdash; {{ result.activity_label }} research,
+                level {{ result.current_level }} &rarr; {{ result.target_level }} {% call info("this research job") %}
+{% if result.job_cost_breakdown %}
+                Each {{ result.activity_label }} research job costs the same regardless of level -- per
+                EVE University, research job cost is based on the blueprint's own manufacturing materials'
+                value, not a separate per-level number. That value here: EIV (Estimated Item Value) of
+                {{ "{:,.2f}".format(result.job_cost_breakdown.eiv) }} ISK &times; (system cost index
+                {{ "%.2f"|format(result.job_cost_breakdown.cost_index * 100) }}% + facility tax
+                {{ "%.2f"|format(result.job_cost_breakdown.facility_tax_rate * 100) }}% (NPC-station default)
+                + SCC surcharge {{ "%.1f"|format(result.job_cost_breakdown.scc_surcharge_rate * 100) }}%),
+                &times; {{ result.num_jobs }} job{{ "s" if result.num_jobs != 1 else "" }}.
+                {% if result.system_id_is_estimated %}
+                    Your blueprint's actual station is a player structure this app hasn't resolved a system
+                    for yet (no docking access, or the docking-access scope hasn't been granted -- delete
+                    token.json and log in again if you haven't already), so the cost index used here is
+                    {{ result.hub_name }}'s system as a stand-in -- treat this as rougher than usual.
+                {% endif %}
+                {% else %}
+                Cost couldn't be estimated (missing cost index or this blueprint's manufacturing material
+                price data) and is shown as 0 per job -- likely means <code>sde_import.py</code> hasn't
+                imported this blueprint's manufacturing recipe, or its materials have no adjusted price on
+                record yet.
+                {% endif %}
+                <br><br>
+                Job <strong>duration</strong> isn't estimated here -- this app doesn't currently import base
+                blueprint time from the SDE, only materials/products/skills. Only ISK cost is shown.
+{% endcall %}</h2>
+            {% if result.owner_name %}<p class="muted" style="margin-top: -8px;">Owned by {{ result.owner_name }}</p>{% endif %}
+
+            {% if result.skill_gate and not result.skill_gate.meets_requirements %}
+            <div class="warn-box">
+                You don't currently meet the skill level to run this research job:
+                {% for m in result.skill_gate.missing %}{{ m.name }} (need level {{ m.required_level }}, trained {{ m.trained_level }}){% if not loop.last %}, {% endif %}{% endfor %}.
+                The numbers below are still accurate for when you do.
+            </div>
+            {% endif %}
+
+            <div class="summary-grid">
+                <div class="stat-card">
+                    <div class="label">Current level</div>
+                    <div class="value">{{ result.current_level }}%</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Target level</div>
+                    <div class="value">{{ result.target_level }}%</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Jobs needed</div>
+                    <div class="value">{{ result.num_jobs }}</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Cost per job</div>
+                    <div class="value">{{ "{:,.2f}".format(result.cost_per_job) }} ISK</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Total cost</div>
+                    <div class="value">{{ "{:,.2f}".format(result.total_cost) }} ISK</div>
+                </div>
+            </div>
+
+            {% if result.num_jobs == 0 %}
+            <p class="muted">Already at or above target level {{ result.target_level }} -- no jobs needed.</p>
+            {% endif %}
+
+            
+        </div>
+        {% endif %}
+
+        {% if result and activity == "invention" %}
+        <div class="panel">
+            <h2>{{ result.blueprint_name }} &mdash; invention
+                ({{ result.attempts }} attempt{{ "s" if result.attempts != 1 else "" }}, priced at {{ result.hub_name }})</h2>
+            {% if result.owner_name %}<p class="muted" style="margin-top: -8px;">Owned by {{ result.owner_name }}</p>{% endif %}
+
+            {% if result.skill_gate and not result.skill_gate.meets_requirements %}
+            <div class="warn-box">
+                You don't currently meet the skill level to run this invention job:
+                {% for m in result.skill_gate.missing %}{{ m.name }} (need level {{ m.required_level }}, trained {{ m.trained_level }}){% if not loop.last %}, {% endif %}{% endfor %}.
+                The numbers below are still accurate for when you do.
+            </div>
+            {% endif %}
+
+            {% if result.attempts_exceed_available_runs %}
+            <div class="warn-box">
+                This BPC only has {{ result.bpc_runs_available }} run{{ "s" if result.bpc_runs_available != 1 else "" }}
+                left, but {{ result.attempts }} attempts were requested -- each attempt consumes one run, so
+                you can't actually run all of these on this copy. Costs below are still shown for the full
+                attempt count you entered.
+            </div>
+            {% endif %}
+
+            <div class="summary-grid">
+                <div class="stat-card">
+                    <div class="label">Material cost</div>
+                    <div class="value">{{ "{:,.2f}".format(result.material_cost) }} ISK</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Est. install cost</div>
+                    <div class="value">{{ "{:,.2f}".format(result.install_cost) }} ISK</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Total cost ({{ result.attempts }} attempts)</div>
+                    <div class="value">{{ "{:,.2f}".format(result.total_cost) }} ISK</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Success chance / attempt</div>
+                    <div class="value">
+                        {% if result.probability and result.probability.chance is not none %}
+                            {{ "%.1f"|format(result.probability.chance * 100) }}%
+                        {% else %}
+                            <span class="muted">unknown</span>
+                        {% endif %}
+                    </div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Expected successes</div>
+                    <div class="value">
+                        {% if result.expected_successes is not none %}
+                            {{ "%.2f"|format(result.expected_successes) }}
+                        {% else %}
+                            <span class="muted">unknown</span>
+                        {% endif %}
+                    </div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Cost per expected success</div>
+                    <div class="value">
+                        {% if result.cost_per_expected_success is not none %}
+                            {{ "{:,.2f}".format(result.cost_per_expected_success) }} ISK
+                        {% else %}
+                            <span class="muted">unknown</span>
+                        {% endif %}
+                    </div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Resulting BPC (on success)</div>
+                    <div class="value">
+                        {% if result.probability and result.probability.final_runs is not none %}
+                            {{ result.probability.final_runs }} runs, ME {{ result.probability.final_me }}%,
+                            TE {{ result.probability.final_te }}%
+                        {% else %}
+                            <span class="muted">unknown</span>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+
+            <h2>Materials (per {{ result.attempts }} attempt{{ "s" if result.attempts != 1 else "" }}) {% call info("Materials (per attempt)") %}
+<strong>Success chance</strong>
+                {% if result.probability and result.probability.skill_adjusted %}
+                is adjusted using your actual trained skills: base
+                {{ "%.1f"|format(result.probability.base_chance * 100) }}% &times; (1 +
+                ({{ result.probability.science_skills[0].name }} {{ result.probability.science_skills[0].trained_level }}
+                + {{ result.probability.science_skills[1].name }} {{ result.probability.science_skills[1].trained_level }}) / 30
+                + {{ result.probability.encryption_skill.name }} {{ result.probability.encryption_skill.trained_level }} / 40)
+                {% if result.probability.decryptor %}
+                &times; (1 + {{ "{:+.0f}".format(result.probability.decryptor.probability_modifier * 100) }}%
+                from the {{ result.probability.decryptor.name }})
+                {% endif %}
+                -- confirmed formula via wiki.eveuniversity.org/Invention.
+                {% elif result.probability %}
+                couldn't be adjusted for your actual skills (couldn't resolve the required science/encryption
+                skills against your synced character_skills), so this is the SDE base chance
+                ({{ "%.1f"|format(result.probability.base_chance * 100) }}%)
+                {% if result.probability.decryptor %}
+                &times; the {{ result.probability.decryptor.name }}'s
+                {{ "{:+.0f}".format(result.probability.decryptor.probability_modifier * 100) }}% modifier
+                {% endif %}
+                with no skill bonus applied -- your real chance is very likely higher once your skills are
+                accounted for.
+                {% else %}
+                is unknown -- this blueprint has no invention data imported.
+                {% endif %}
+                <br><br>
+                <strong>Expected successes</strong> = attempts &times; success chance; <strong>cost per
+                expected success</strong> = total cost &divide; expected successes -- the number that
+                actually matters for deciding whether inventing this is worth it, since not every attempt
+                succeeds.
+                <br><br>
+                {% if result.probability and result.probability.decryptor %}
+                <strong>Resulting BPC</strong>: a T2 BPC from invention starts at exactly ME 2% / TE 4% with
+                no decryptor; the {{ result.probability.decryptor.name }} adds
+                {{ "{:+d}".format(result.probability.decryptor.run_modifier) }} runs,
+                {{ "{:+d}".format(result.probability.decryptor.me_modifier) }} ME,
+                {{ "{:+d}".format(result.probability.decryptor.te_modifier) }} TE on top of that (and its own
+                purchase cost is priced as a material line above, once per attempt -- it's consumed by the job
+                same as a datacore).
+                {% elif result.probability %}
+                <strong>Resulting BPC</strong>: with no decryptor, invention always produces a BPC at exactly
+                ME 2% / TE 4% and the base run count shown above.
+                {% endif %}
+                <br><br>
+                <strong>Material cost</strong> is priced the same way as manufacturing: your real FIFO cost
+                basis first, live market fallback second for anything you don't already hold or have bought.
+                Invention materials are NOT reduced by the source blueprint's ME/TE -- each attempt consumes
+                the full listed quantity regardless.
+                {% if result.install_cost_breakdown %}
+                <br><br>
+                <strong>Install cost</strong> is an estimate: EIV of
+                {{ "{:,.2f}".format(result.install_cost_breakdown.eiv) }} ISK &times; (system cost index
+                {{ "%.2f"|format(result.install_cost_breakdown.cost_index * 100) }}% + facility tax
+                {{ "%.2f"|format(result.install_cost_breakdown.facility_tax_rate * 100) }}% (NPC-station
+                default) + SCC surcharge {{ "%.1f"|format(result.install_cost_breakdown.scc_surcharge_rate * 100) }}%).
+                {% if result.system_id_is_estimated %}
+                    Your blueprint's actual station is a player structure this app can't resolve a system
+                    for, so {{ result.hub_name }}'s system cost index is used as a stand-in.
+                {% endif %}
+                {% elif result.install_cost_is_unknown %}
+                <br><br>
+                <strong>Install cost</strong> couldn't be estimated (missing cost index or this blueprint's
+                manufacturing material price data) and is shown as 0 -- total cost above is materials-only,
+                an underestimate.
+                {% endif %}
+                <br><br>
+                The invented item itself (a Tech 2 blueprint copy) isn't priced here -- BPCs aren't a normal
+                tradeable market good the way a module is, so there's no "sell value" shown for it.
+{% endcall %}</h2>
+            <div style="margin-bottom: 10px;">
+                {# the maintainer, 2026-09-24: same two buttons as the Manufacture tab's
+                   Materials table above (and the two shopping lists) --
+                   get_invention_job() prices its datacores/decryptor through the
+                   same price_materials(), so result.material_line_items here has
+                   the identical name/quantity/qty_from_market shape both copy
+                   modes read. Note the quantities copied are for the whole
+                   attempt count in the heading, not for a single attempt. #}
+                <script type="application/json" id="invention-materials-items">{{ result.material_line_items | tojson }}</script>
+                <button type="button" class="row-action-btn"
+                        onclick="copyShoppingList('invention-materials-items', this)"
+                        title="Copies one line per material as &quot;Name[tab]Quantity&quot; -- pastes directly into EVE's Multibuy window.">Copy list (name + qty)</button>
+                <button type="button" class="row-action-btn"
+                        onclick="copyShoppingList('invention-materials-items', this, 'buy')"
+                        title="Same, but only materials (and only the quantity) not already covered by your cost basis or untracked assets -- what's actually left to go buy.">Copy to-buy list (name + qty)</button>
+            </div>
+            <div class="column">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Material</th>
+                            <th>Qty needed</th>
+                            <th>From your cost basis</th>
+                            <th>From market ({{ result.hub_name }})</th>
+                            <th>Line cost</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for m in result.material_line_items %}
+                        <tr>
+                            <td>{{ m.name }}</td>
+                            <td>{{ "{:,}".format(m.quantity) }}</td>
+                            <td>{{ owned_cell(m) }}</td>
+                            <td>{{ market_cell(m) }}</td>
+                            <td>{{ "{:,.2f}".format(m.line_cost) }}</td>
+                        </tr>
+                        {% endfor %}
+                        <tr>
+                            <td colspan="4"><strong>Total materials</strong></td>
+                            <td><strong>{{ "{:,.2f}".format(result.material_cost) }}</strong></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            
+        </div>
+        {% endif %}
+{% endblock %}
+{% block extra_scripts %}
+<script>
+    // "Open Market" on each shopping list material -- same remote-command
+    // pattern as the "Open in EVE" buttons on Orders/Arbitrage/Station
+    // Trading (see app.py's /open_in_game/market/<type_id>): tells ESI to
+    // pop the market details window for this item in the EVE client. Only
+    // works if the character behind the saved token is currently online.
+    function postRemoteAction(url, btn, successText, failMessage) {
+        const originalText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '...';
+        fetch(url, { method: 'POST' })
+            .then((response) => response.json().then((data) => ({ ok: response.ok, data: data })))
+            .then(({ ok, data }) => {
+                if (ok && data.ok) {
+                    btn.textContent = successText;
+                } else {
+                    btn.textContent = 'Failed';
+                    alert((data && data.message) || failMessage);
+                }
+            })
+            .catch(() => {
+                btn.textContent = 'Failed';
+                alert('Request failed -- is the app server reachable?');
+            })
+            .finally(() => {
+                setTimeout(function () {
+                    btn.disabled = false;
+                    btn.textContent = originalText;
+                }, 1500);
+            });
+    }
+
+    function openInGame(typeId, btn) {
+        postRemoteAction('/open_in_game/market/' + typeId, btn, 'Opened ✓', 'Could not open the market window in-game.');
+    }
+
+    // "Warm cache now" on the Opportunities tab -- kicks off a background
+    // refresh of station_trading's shared 5-hub order-book snapshot (see
+    // app.py's start_opportunities_cache_warm), then polls until it's
+    // done and reloads the page so the table picks up fresh prices.
+    // Deliberately does NOT try to update the table in place -- a full
+    // reload is simpler and this only runs on an explicit click, not
+    // automatically.
+    function warmOpportunitiesCache() {
+        const btn = document.getElementById('warm-cache-btn');
+        const msg = document.getElementById('warm-cache-message');
+        if (btn) {
+            btn.disabled = true;
+        }
+        if (msg) {
+            msg.textContent = 'Warming...';
+        }
+
+        fetch('/production/opportunities/warm_cache', { method: 'POST' })
+            .then((r) => r.json())
+            .then(() => pollWarmStatus())
+            .catch(() => {
+                if (msg) {
+                    msg.textContent = 'Failed to start -- is the app server reachable?';
+                }
+                if (btn) {
+                    btn.disabled = false;
+                }
+            });
+    }
+
+    function pollWarmStatus() {
+        const msg = document.getElementById('warm-cache-message');
+        fetch('/production/opportunities/warm_status')
+            .then((r) => r.json())
+            .then((status) => {
+                if (status.status === 'running') {
+                    if (msg) {
+                        msg.textContent = status.message || 'Warming...';
+                    }
+                    setTimeout(pollWarmStatus, 3000);
+                } else if (status.status === 'done') {
+                    if (msg) {
+                        msg.textContent = 'Done -- reloading...';
+                    }
+                    // the maintainer, 2026-09-13: a plain window.location.reload()
+                    // re-requests the CURRENT URL verbatim -- if you'd
+                    // just changed the Sort by/Show/hub dropdown without
+                    // clicking "Refresh" first, that change only lives in
+                    // the DOM, not the URL, so a reload silently discarded
+                    // it and showed the OLD sort with the fresh prices
+                    // (then needed a second manual Refresh to get both
+                    // together). Submitting production-form instead picks
+                    // up whatever's CURRENTLY selected in its controls --
+                    // same GET form the explicit Refresh button submits --
+                    // so a pending dropdown change and the fresh cache
+                    // land in the same reload. Falls back to reload() if
+                    // that form isn't on the page for some reason.
+                    const form = document.getElementById('production-form');
+                    if (form) {
+                        form.submit();
+                    } else {
+                        window.location.reload();
+                    }
+                } else if (status.status === 'error') {
+                    if (msg) {
+                        msg.textContent = status.message || 'Cache warm failed.';
+                    }
+                    const btn = document.getElementById('warm-cache-btn');
+                    if (btn) {
+                        btn.disabled = false;
+                    }
+                }
+            })
+            .catch(() => {
+                if (msg) {
+                    msg.textContent = 'Lost contact while warming -- try again.';
+                }
+                const btn = document.getElementById('warm-cache-btn');
+                if (btn) {
+                    btn.disabled = false;
+                }
+            });
+    }
+
+    // Live Build cost/Margin/Margin % recalculation as "Shop for" changes on
+    // the Opportunities table -- the maintainer, 2026-08-28: those numbers used to
+    // stay pinned at the 1-run figures no matter what you typed there. This
+    // is a client-side linear scale of the row's own 1-run build_cost/
+    // sell_price (stashed in data-build-cost-per-run/data-sell-price on the
+    // <tr>, see production.html's opportunities table) -- an approximation
+    // (ME rounding can make small run counts slightly cheaper per-unit than
+    // a straight multiply shows), not a re-price, and it never touches
+    // Sell price itself or the list's sort order (both still reflect the
+    // 1-run figures the server computed). See the estimate-note below the
+    // table for the same explanation shown to the user.
+    function formatIsk(n) {
+        return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+
+    function formatPct(n) {
+        return (n >= 0 ? '+' : '') + n.toFixed(1) + '%';
+    }
+
+    function recalcOpportunityRow(input) {
+        const row = input.closest('tr');
+        if (!row) return;
+
+        const qty = parseInt(input.value, 10);
+        const buildCostPerRun = parseFloat(row.dataset.buildCostPerRun);
+        const sellPrice = parseFloat(row.dataset.sellPrice);
+        // UNITS PRODUCED PER RUN (2026-10-03). qty is RUNS, sellPrice is per
+        // UNIT, so revenue needs both: a run of ammo makes 100+ units.
+        // Without this the JS reproduced the same per-unit-vs-per-run bug the
+        // server had, and "Shop for 10" showed 10 units of revenue against 10
+        // runs of cost. Falls back to 1 so a row missing the attribute
+        // degrades to the old behaviour rather than zeroing revenue.
+        const unitsPerRun = parseFloat(row.dataset.unitsPerRun) || 1;
+        if (!qty || qty < 1 || isNaN(buildCostPerRun) || isNaN(sellPrice)) {
+            return;  // leave the last-good figures showing rather than blank/NaN them out
+        }
+
+        const buildCost = buildCostPerRun * qty;
+        const revenue = sellPrice * unitsPerRun * qty;
+        const margin = revenue - buildCost;
+        const marginPct = buildCost !== 0 ? (margin / buildCost * 100) : 0;
+        // the maintainer, 2026-09-27: the net figures have to rescale too, or they'd
+        // sit at their 1-run values while everything around them moves --
+        // worse than not showing them. The rate is stamped once on the
+        // table (data-sell-fee-rate) rather than per row: it's the selling
+        // character's, identical for every blueprint. Same linear
+        // approximation caveat as the gross figures above.
+        const feeRate = parseFloat(row.closest('table').dataset.sellFeeRate) || 0;
+        const netMargin = (revenue * (1 - feeRate)) - buildCost;
+        const netMarginPct = buildCost !== 0 ? (netMargin / buildCost * 100) : 0;
+
+        const buildCostValue = row.querySelector('.cell-build-cost .value');
+        if (buildCostValue) {
+            buildCostValue.textContent = formatIsk(buildCost);
+        }
+
+        // Written into the inner .value/.gross spans, NOT onto the cell
+        // itself -- setting textContent on the <td> would delete the other
+        // line along with everything else in there.
+        //
+        // .value holds the NET figure (the maintainer, 2026-09-27: "I am more
+        // interested in what my net margin is over just what the margin is.
+        // I will need to pay the fees regardless."), and .gross holds the
+        // before-fees number as a muted footnote. The good/bad colouring
+        // follows the net one, so a row that only looks profitable before
+        // fees reads as a loss here.
+        const marginValue = row.querySelector('.cell-margin .value');
+        if (marginValue) {
+            marginValue.textContent = formatIsk(netMargin);
+            marginValue.classList.toggle('good', netMargin >= 0);
+            marginValue.classList.toggle('bad', netMargin < 0);
+        }
+        const marginGross = row.querySelector('.cell-margin .gross');
+        if (marginGross) {
+            marginGross.textContent = 'gross ' + formatIsk(margin);
+        }
+
+        const marginPctValue = row.querySelector('.cell-margin-pct .value');
+        if (marginPctValue) {
+            marginPctValue.textContent = formatPct(netMarginPct);
+            marginPctValue.classList.toggle('good', netMarginPct >= 0);
+            marginPctValue.classList.toggle('bad', netMarginPct < 0);
+        }
+        const marginPctGross = row.querySelector('.cell-margin-pct .gross');
+        if (marginPctGross) {
+            marginPctGross.textContent = 'gross ' + formatPct(marginPct);
+        }
+    }
+
+    // Sticky/floating horizontal scrollbar for every wide, scrollable
+    // .column table wrapper on this page (Opportunities, Potential
+    // Inventions, shopping list, hub comparison, single-item detail views,
+    // etc.) -- the maintainer, 2026-08-28: "you now need to scroll to see everything
+    // to the right, and the scroll bar is stuck to the bottom. Can you have
+    // the scroll bar move with the page?" A .column's native horizontal
+    // scrollbar sits at the bottom of its own content box, which for a
+    // long table is far below the fold; this creates one companion bar per
+    // .column, pinned via position: sticky so it stays reachable at the
+    // bottom of the VIEWPORT for as long as any part of that table is still
+    // on screen, and keeps it synced both ways with the real element's
+    // scrollLeft. The .column's own scrollbar rendering is hidden via CSS
+    // (see .column::-webkit-scrollbar/scrollbar-width above) so this is the
+    // only horizontal scrollbar the user actually sees; .column keeps its
+    // own overflow-x so drag/trackpad/keyboard scrolling on the table
+    // itself still works unchanged. Re-run on resize (a column can start or
+    // stop overflowing as the window is resized) -- a full page reload
+    // (every "Refresh"/sort/filter submit here is a plain GET) naturally
+    // rebuilds everything from scratch, so there's no stale-DOM case to
+    // handle beyond that.
+    function initStickyScrollbars() {
+        document.querySelectorAll('.column').forEach(function (column) {
+            let bar = column.nextElementSibling;
+            if (!bar || !bar.classList.contains('sticky-scrollbar')) {
+                bar = document.createElement('div');
+                bar.className = 'sticky-scrollbar';
+                const spacer = document.createElement('div');
+                spacer.className = 'sticky-scrollbar-spacer';
+                bar.appendChild(spacer);
+                column.insertAdjacentElement('afterend', bar);
+
+                let syncing = false;
+                column.addEventListener('scroll', function () {
+                    if (syncing) return;
+                    syncing = true;
+                    bar.scrollLeft = column.scrollLeft;
+                    syncing = false;
+                });
+                bar.addEventListener('scroll', function () {
+                    if (syncing) return;
+                    syncing = true;
+                    column.scrollLeft = bar.scrollLeft;
+                    syncing = false;
+                });
+            }
+
+            const spacer = bar.querySelector('.sticky-scrollbar-spacer');
+            if (spacer) {
+                spacer.style.width = column.scrollWidth + 'px';
+            }
+            bar.style.display = column.scrollWidth > column.clientWidth + 1 ? 'block' : 'none';
+        });
+    }
+
+    document.addEventListener('DOMContentLoaded', initStickyScrollbars);
+    window.addEventListener('resize', initStickyScrollbars);
+</script>
+{% endblock %}

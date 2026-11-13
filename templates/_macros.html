@@ -1,0 +1,92 @@
+{#
+   Shared Jinja macros. Imported, never extended:
+       {% from "_macros.html" import info with context %}
+
+   `with context` matters -- these are used inside pages that interpolate
+   their own variables into the body of a call block.
+#}
+
+{#
+   An explainer behind a hover icon (the maintainer, 2026-10-07: "Are you able to
+   put all of the info for what each section is doing as tooltips
+   instead? It is starting to take up a lot of room").
+
+   Every page had grown a paragraph under each heading describing what
+   that section computes -- 48 of them across the app, about 37,000
+   characters, one of them 4,600 on its own. All of it worth keeping and
+   none of it worth re-reading every visit, which is exactly what a
+   tooltip is for.
+
+   Takes a CALL BLOCK rather than a string, because most of these notes
+   interpolate (the selected character, the station, a corp-toggle
+   conditional) and would otherwise have to be flattened into the macro
+   signature:
+
+       <h2>Current Holdings {% call info("Current Holdings") %}
+         Stock you've bought but haven't sold ...
+       {% endcall %}</h2>
+
+   `label` names the section for screen readers, so the button isn't
+   announced as a bare "i".
+#}
+{% macro info(label) %}
+<span class="info-wrap">
+    <button type="button" class="info-dot" aria-expanded="false"
+            aria-label="What {{ label }} shows">i</button>
+    <span class="info-panel" role="tooltip" hidden>{{ caller() }}</span>
+</span>
+{% endmacro %}
+
+{#
+   The three ways a shopping list can be holding back material you really
+   do own (the maintainer, 2026-10-13: "I have been short on some items when I go to
+   build"). Shared by both shopping lists -- the manufacturing one and the
+   invention one -- because a datacore in the wrong station is the same
+   problem as a mineral in the wrong station, and the invention tab had no
+   build location at all until this change.
+#}
+{% macro stock_notices(sl) %}
+{% if sl.owned_elsewhere %}
+<div class="warn-box">
+    <strong>You own some of this, but not here.</strong> Not counted as "already owned"
+    below, because it isn't at the station you're building at:
+    <ul style="margin: 6px 0 0 18px;">
+        {% for e in sl.owned_elsewhere %}
+        <li>{{ "{:,}".format(e.total) }} &times; {{ e.name }} &mdash;
+            {% for l in e.locations %}{{ "{:,}".format(l.qty) }} at {{ l.station }}{% if not loop.last %}; {% endif %}{% endfor %}</li>
+        {% endfor %}
+    </ul>
+    <span class="muted" style="display: block; margin-top: 6px;">Haul it in and you won't need to buy it
+    &mdash; the "Cheapest hub per material, hauled in instead" option further down prices that trade-off
+    for market purchases, but it can't move stock you already own for you.</span>
+</div>
+{% endif %}
+
+{% if sl.owned_stuck_in_ships %}
+<div class="warn-box">
+    <strong>Owned, at hand, and still not usable.</strong> This is in a ship, a container, a fitted
+    slot, or sitting in Deliveries &mdash; an industry job can only pull from the hangar itself, so it
+    isn't counted as "already owned":
+    {% for a in sl.owned_stuck_in_ships %}{{ "{:,}".format(a.qty) }} &times; {{ a.name }}{% if not loop.last %}, {% endif %}{% endfor %}.
+    <span class="muted" style="display: block; margin-top: 6px;">Drag it into the hangar and it counts
+    &mdash; no need to buy it.</span>
+</div>
+{% endif %}
+
+{% if sl.owned_asset_safety %}
+<div class="warn-box">
+    <strong>In asset safety &mdash; owned but not usable.</strong> Excluded from "already owned":
+    {% for a in sl.owned_asset_safety %}{{ "{:,}".format(a.qty) }} &times; {{ a.name }}{% if not loop.last %}, {% endif %}{% endfor %}.
+    Asset-safety stock has to be delivered (and paid for) before it can go into a build, so counting it
+    as material on hand would tell you a build is ready when it isn't.
+</div>
+{% endif %}
+
+{% if sl.build_location_mixed %}
+<div class="warn-box">
+    The blueprints you selected are at <strong>different stations</strong>, so there's no single build
+    location to check your stock against &mdash; "already owned" below counts material from any of them.
+    Build one station at a time to get a figure you can rely on.
+</div>
+{% endif %}
+{% endmacro %}

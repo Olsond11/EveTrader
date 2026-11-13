@@ -1,0 +1,981 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info with context %}
+{% block title %}Market Trends{% endblock %}
+{% block extra_style %}
+        html, body { max-width: 100%; overflow-x: hidden; }
+        .action-btn {
+            display: inline-block;
+            padding: 10px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            text-decoration: none;
+            font-weight: 600;
+        }
+        .action-btn { cursor: pointer; font-family: inherit; font-size: 14px; }
+        .action-btn:disabled { opacity: 0.6; cursor: default; }
+        .panel {
+            background: rgba(var(--panel-rgb), 0.95);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            padding: 18px;
+            margin-bottom: 28px;
+        }
+        .note { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+        .muted { color: var(--muted); font-size: 13px; }
+        .good { color: var(--good); font-weight: bold; }
+        .bad { color: var(--bad); font-weight: bold; }
+        form { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px; }
+        select, input {
+            background: var(--panel-alt);
+            color: var(--text);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 9px 10px;
+            font-family: inherit;
+            font-size: 14px;
+        }
+        .search-field { position: relative; flex: 1 1 320px; min-width: 260px; }
+        .search-field input { width: 100%; }
+        .search-results {
+            position: absolute;
+            top: calc(100% + 4px);
+            left: 0;
+            right: 0;
+            z-index: 20;
+            background: var(--panel-alt);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            max-height: 320px;
+            overflow-y: auto;
+            display: none;
+        }
+        .search-results.visible { display: block; }
+        .search-result-row {
+            padding: 9px 12px;
+            cursor: pointer;
+            border-bottom: 1px solid var(--line);
+            font-size: 14px;
+        }
+        .search-result-row:last-child { border-bottom: none; }
+        .search-result-row:hover, .search-result-row.highlighted { background: rgba(84, 208, 255, 0.12); }
+        .search-empty { padding: 10px 12px; color: var(--muted); font-size: 13px; }
+        .item-header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+        .item-header h2 { margin: 0; }
+        .stat-cards { display: flex; flex-wrap: wrap; gap: 14px; margin: 18px 0 22px; }
+        .stat-card {
+            background: var(--card);
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            padding: 12px 16px;
+            min-width: 150px;
+        }
+        .stat-card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; }
+        .stat-card .value { font-size: 1.3rem; font-weight: bold; margin-top: 4px; }
+        .chart-wrap { width: 100%; }
+        .chart-legend { display: flex; gap: 18px; flex-wrap: wrap; margin-bottom: 10px; font-size: 13px; color: var(--muted); }
+        .chart-legend .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+        .chart-svg-wrap { position: relative; width: 100%; }
+        svg.chart-svg { width: 100%; height: auto; display: block; }
+        .chart-section-label { color: var(--muted); font-size: 12px; margin: 14px 0 4px; text-transform: uppercase; letter-spacing: 0.03em; }
+        .chart-tooltip {
+            position: absolute;
+            pointer-events: none;
+            background: var(--panel-alt);
+            border: 1px solid var(--accent);
+            border-radius: 8px;
+            padding: 8px 10px;
+            font-size: 12px;
+            line-height: 1.5;
+            color: var(--text);
+            white-space: nowrap;
+            display: none;
+            z-index: 10;
+        }
+        .chart-tooltip .tt-date { color: var(--muted); margin-bottom: 2px; }
+        .empty-state { color: var(--muted); padding: 24px 0; text-align: center; }
+        .error-panel {
+            border: 1px solid var(--bad);
+            background: rgba(255, 107, 107, 0.08);
+            border-radius: 10px;
+            padding: 14px 16px;
+            color: var(--text);
+            margin-bottom: 20px;
+        }
+        .view-tabs { display: flex; gap: 8px; margin: 4px 0 18px; }
+        .view-tab {
+            padding: 8px 16px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--muted);
+            text-decoration: none;
+            font-weight: 600;
+            font-size: 14px;
+        }
+        .view-tab.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+        .event-cards { display: flex; flex-wrap: wrap; gap: 14px; margin: 4px 0 24px; }
+        .event-card {
+            background: var(--card);
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            padding: 14px 16px;
+            width: 280px;
+        }
+        .event-card .event-name {
+            font-weight: bold;
+            margin-bottom: 6px;
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 6px;
+        }
+        .event-card .event-window { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+        .event-card .event-desc { font-size: 13px; color: var(--muted); line-height: 1.5; }
+        .badge {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+        }
+        .badge.active { background: rgba(87, 217, 139, 0.16); color: var(--good); }
+        .badge.soon { background: rgba(84, 208, 255, 0.16); color: var(--accent); }
+        .movers-table-wrap { width: 100%; overflow-x: auto; }
+        table.movers-table { border-collapse: collapse; width: 100%; min-width: 900px; }
+        table.movers-table th, table.movers-table td {
+            padding: 10px 12px;
+            text-align: right;
+            border-bottom: 1px solid var(--line);
+            white-space: nowrap;
+            font-size: 13px;
+        }
+        table.movers-table th:first-child, table.movers-table td:first-child,
+        table.movers-table th:nth-child(2), table.movers-table td:nth-child(2) {
+            text-align: left;
+            white-space: normal;
+        }
+        table.movers-table th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; }
+        table.movers-table td a { color: var(--accent); text-decoration: none; }
+        table.movers-table td a:hover { text-decoration: underline; }
+        .event-tag {
+            display: inline-block;
+            background: var(--panel-alt);
+            border: 1px solid var(--line);
+            border-radius: 6px;
+            padding: 2px 6px;
+            font-size: 11px;
+            color: var(--muted);
+            margin: 1px;
+        }
+        .disclaimer {
+            font-size: 12px;
+            color: var(--muted);
+            border-top: 1px solid var(--line);
+            padding-top: 12px;
+            margin-top: 18px;
+            line-height: 1.6;
+        }
+{% endblock %}
+{% block content %}
+        <div class="panel">
+            <h1>Market Trends {% call info("Market Trends") %}
+Daily trade history for one item at one hub -- average/high/low sell price and
+                units traded per day, going back up to the ~13 months ESI itself keeps. Pulled once
+                per day per item and stored locally, so reloading this page doesn't re-hit ESI every
+                time; a "Refresh now" link below the chart forces an early re-pull if you want the
+                very latest day sooner than that.
+{% endcall %}</h1>
+            
+
+            <div class="view-tabs">
+                <a class="view-tab {% if view == 'chart' %}active{% endif %}"
+                   href="/trends?view=chart&hub={{ selected_hub }}{% if type_id %}&type_id={{ type_id }}{% endif %}">Item Chart</a>
+                <a class="view-tab {% if view == 'movers' %}active{% endif %}"
+                   href="/trends?view=movers&hub={{ selected_hub }}">Top Movers</a>
+                <a class="view-tab {% if view == 'weekday' %}active{% endif %}"
+                   href="/trends?view=weekday&hub={{ selected_hub }}">Best Days</a>
+            </div>
+
+            {% if view == 'chart' %}
+            <form method="get" action="/trends" id="trends-form" onsubmit="return false;">
+                <input type="hidden" name="view" value="chart">
+                <div class="search-field">
+                    <input type="text" id="item-search-input" autocomplete="off"
+                           placeholder="Search for an item (e.g. Tritanium, Rifter)..."
+                           value="{{ item_name or '' }}">
+                    <div class="search-results" id="search-results"></div>
+                </div>
+                <select id="hub-select" name="hub" onchange="onHubChange()">
+                    {% for hub in hub_names %}
+                    <option value="{{ hub }}" {% if hub == selected_hub %}selected{% endif %}>{{ hub }}</option>
+                    {% endfor %}
+                </select>
+            </form>
+
+            {% if not catalog_warmed %}
+            <p class="muted" style="margin-top: 14px;">
+                Search only covers items you've personally traded, ordered, or scanned so far --
+                <button type="button" class="action-btn" id="trends-warm-cache-btn" onclick="warmTrendsCatalog()"
+                        style="padding: 4px 10px; font-size: 12px;">load the full item catalog</button>
+                to be able to search for anything tradeable in the game.
+                <span id="trends-warm-cache-message" class="muted" style="margin-left: 6px;"></span>
+            </p>
+            {% endif %}
+            {% endif %}
+        </div>
+
+        {% if view == 'chart' %}
+        {% if error %}
+        <div class="error-panel">{{ error }}</div>
+        {% endif %}
+
+        {% if type_id and stats %}
+        <div class="panel">
+            <div class="item-header">
+                <h2>{{ item_name }}</h2>
+                <span class="muted">at {{ selected_hub }}</span>
+            </div>
+
+            <div class="stat-cards">
+                <div class="stat-card">
+                    <div class="label">Days of history</div>
+                    <div class="value">{{ stats.days_covered }}</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Avg daily volume</div>
+                    <div class="value">{{ "{:,.0f}".format(stats.avg_daily_volume) }}</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Avg daily orders</div>
+                    <div class="value">{{ "{:,.1f}".format(stats.avg_daily_orders) }}</div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Period low / high</div>
+                    <div class="value">
+                        {% if stats.period_low is not none and stats.period_high is not none %}
+                        <span class="bad">{{ "{:,.2f}".format(stats.period_low) }}</span>
+                        /
+                        <span class="good">{{ "{:,.2f}".format(stats.period_high) }}</span>
+                        {% else %}
+                        --
+                        {% endif %}
+                    </div>
+                </div>
+                <div class="stat-card">
+                    <div class="label">Latest average ({{ stats.latest_date }})</div>
+                    <div class="value">{{ "{:,.2f}".format(stats.latest_average) if stats.latest_average is not none else "--" }}</div>
+                </div>
+            </div>
+
+            <div class="chart-wrap">
+                <div class="chart-section-label">Sell Price (ISK)</div>
+                <div class="chart-legend">
+                    <span><span class="swatch" style="background: var(--accent);"></span>Daily average</span>
+                    <span><span class="swatch" style="background: var(--accent); opacity: 0.35;"></span>Daily high/low range</span>
+                </div>
+                <div class="chart-svg-wrap" id="price-chart-wrap">
+                    <svg class="chart-svg" id="price-svg" viewBox="0 0 1000 260" preserveAspectRatio="none"></svg>
+                    <div class="chart-tooltip" id="chart-tooltip"></div>
+                </div>
+
+                <div class="chart-section-label">Volume (units/day)</div>
+                <div class="chart-svg-wrap" id="volume-chart-wrap">
+                    <svg class="chart-svg" id="volume-svg" viewBox="0 0 1000 110" preserveAspectRatio="none"></svg>
+                </div>
+            </div>
+
+            <p class="muted" style="margin-top: 16px;">
+                <a href="/trends?type_id={{ type_id }}&hub={{ selected_hub }}&refresh=1" style="color: var(--accent);">Refresh now</a>
+                -- pulls the newest day's history from ESI even if the local copy isn't stale yet.
+            </p>
+        </div>
+        {% elif type_id and not error %}
+        <div class="panel">
+            <div class="empty-state">No history to chart yet.</div>
+        </div>
+        {% elif not type_id %}
+        <div class="panel">
+            <div class="empty-state">Search for an item above to see its price and volume trend.</div>
+        </div>
+        {% endif %}
+        {% endif %}
+
+        {% if view == 'movers' %}
+        <div class="panel">
+            <h2>Upcoming EVE Events {% call info("Upcoming EVE Events") %}
+Recurring annual/seasonal events within the next {{ 14 }} days -- see event_calendar.py for the
+                full list and sourcing. Item keywords are how each event is matched to candidate items below.
+{% endcall %}</h2>
+            
+            {% if upcoming_events %}
+            <div class="event-cards">
+                {% for event in upcoming_events %}
+                <div class="event-card">
+                    <div class="event-name">
+                        {{ event.name }}
+                        {% for w in event.windows %}
+                        {% if w.is_active %}<span class="badge active">Active now</span>{% else %}<span class="badge soon">in {{ w.days_until_start }}d</span>{% endif %}
+                        {% endfor %}
+                    </div>
+                    <div class="event-window">
+                        {% for w in event.windows %}{{ w.start }} to {{ w.end }}{% if not loop.last %}, {% endif %}{% endfor %}
+                    </div>
+                    <div class="event-desc">{{ event.description }}</div>
+                    <div style="margin-top: 8px;">
+                        {% for kw in event.item_keywords %}<span class="event-tag">{{ kw }}</span>{% endfor %}
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+            {% else %}
+            <p class="muted">No curated events falling within the next 14 days right now.</p>
+            {% endif %}
+        </div>
+
+        <div class="panel">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 4px;">
+                <h2>Top 20 Movers {% call info("Top 20 Movers") %}
+Ranked by how big this item's price swing has historically gotten within any 7-day window,
+                boosted when a matched event (above) is active or starting soon. This is a HISTORICAL SCREENER,
+                not a prediction -- it says an item HAS moved a lot before under similar conditions, never that
+                it definitely will again. Scoped to a curated list of event-linked items (SKINs, boosters,
+                faction/officer modules, Alliance Tournament prize ships, and similar), not the full item
+                catalog -- see the Trends page's chart tab for any specific item.
+{% endcall %}</h2>
+                <div>
+                    <button type="button" class="action-btn" id="movers-scan-btn" onclick="scanMovers()"
+                            {% if movers_status.status == 'running' %}disabled{% endif %}>
+                        {% if movers_results %}Rescan{% else %}Scan for movers{% endif %}
+                    </button>
+                    <span id="movers-scan-message" class="muted" style="margin-left: 8px;">
+                        {% if movers_status.status == 'running' %}{{ movers_status.message }}{% endif %}
+                    </span>
+                </div>
+            </div>
+            
+
+            {% if movers_results %}
+            <p class="muted" style="margin-bottom: 16px;">
+                Scanned {{ movers_results.candidates_scored }} of {{ movers_results.candidates_found }} candidate items
+                across all 5 hubs ({{ movers_results.candidates_skipped_no_history }} had too little history to score).
+            </p>
+            {% if movers_results.movers %}
+            <div class="movers-table-wrap">
+                <table class="movers-table">
+                    <thead>
+                        <tr>
+                            <th>#</th>
+                            <th>Item</th>
+                            <th>Hub</th>
+                            <th>Score</th>
+                            <th>Max 7d move</th>
+                            <th>Recent volatility</th>
+                            <th>Avg daily volume</th>
+                            <th>Latest avg price</th>
+                            <th>Matched events</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for m in movers_results.movers %}
+                        <tr>
+                            <td>{{ loop.index }}</td>
+                            <td><a href="/trends?view=chart&type_id={{ m.type_id }}&hub={{ m.hub }}">{{ m.name }}</a></td>
+                            <td>{{ m.hub }}</td>
+                            <td>{{ "{:.1f}".format(m.score) }}</td>
+                            <td class="{% if m.max_7d_move_pct >= 50 %}bad{% endif %}">{{ "{:.1f}%".format(m.max_7d_move_pct) }}</td>
+                            <td>{{ "{:.1f}%".format(m.recent_volatility_pct) }}</td>
+                            <td>{{ "{:,.0f}".format(m.avg_daily_volume) }}</td>
+                            <td>{{ "{:,.2f}".format(m.latest_average) if m.latest_average is not none else "--" }}</td>
+                            <td>
+                                {% for ev_key in m.matched_events %}
+                                <span class="event-tag">
+                                    {{ ev_key }}
+                                    {% if m.upcoming_events and (m.upcoming_events | selectattr('key', 'equalto', ev_key) | list) %}<span class="badge soon">soon</span>{% endif %}
+                                </span>
+                                {% endfor %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+            <p class="empty-state">No candidate items had enough history to score yet.</p>
+            {% endif %}
+            {% else %}
+            <p class="empty-state">No scan has been run yet -- click "Scan for movers" above to build the list.</p>
+            {% endif %}
+
+            <p class="disclaimer">
+                This screener is informational only, built from EVE's own public market history plus a
+                hand-maintained calendar of recurring in-game events (see event_calendar.py) -- it is not
+                financial advice, and past price swings are not a guarantee of future ones. Always check an
+                item's own chart (the Item Chart tab) before acting on anything shown here.
+            </p>
+        </div>
+        {% endif %}
+
+        {% if view == 'weekday' %}
+        <div class="panel">
+            <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 16px; margin-bottom: 4px;">
+                <div style="flex: 1 1 420px; min-width: 280px;">
+                    <h2>Best Days to Buy &amp; Sell {% call info("Best Days to Buy &amp; Sell") %}
+Your top {{ (weekday_results.limit if weekday_results else weekday_default_limit) }}
+                        most-frequently-traded items (by transaction count, across your whole synced trade
+                        history), each broken down by day of the week. "Best day" is picked from the wider
+                        {{ (weekday_results.hub_name if weekday_results else selected_hub) }} market's own average
+                        price history over the trailing window below (bigger sample, same source as the Item
+                        Chart tab); your own buy/sell prices for that item are shown alongside it so you can see
+                        whether your trading has actually landed on the good days. Weekdays are read in
+                        this computer's own local time zone, currently <strong>{{ weekday_local_tz_label }}</strong>
+                        -- change it in Windows' own Date &amp; time settings if that's ever wrong, nothing to
+                        configure here.
+{% if weekday_results %}<br><br>
+Per-weekday detail for each item -- your average buy/sell price that day vs. the
+                {{ weekday_results.hub_name }} market average, plus how many days in the window actually priced
+                that weekday (a "thin" tag means fewer than {{ 4 }} -- treat that weekday's number as noisy).
+{% endif %}{% endcall %}</h2>
+                    
+                </div>
+                <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 6px;">
+                    <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+                        <select id="weekday-hub-select">
+                            {% for hub in hub_names %}
+                            <option value="{{ hub }}" {% if hub == selected_hub %}selected{% endif %}>{{ hub }}</option>
+                            {% endfor %}
+                        </select>
+                        <select id="weekday-limit-select">
+                            {% for n in [5, 10, 15, 20] %}
+                            <option value="{{ n }}" {% if (weekday_results.limit if weekday_results else weekday_default_limit) == n %}selected{% endif %}>Top {{ n }}</option>
+                            {% endfor %}
+                        </select>
+                        <select id="weekday-days-select">
+                            {% for d in weekday_market_days_choices %}
+                            <option value="{{ d }}" {% if (weekday_results.market_days if weekday_results else weekday_default_market_days) == d %}selected{% endif %}>{{ d }} days</option>
+                            {% endfor %}
+                        </select>
+                        <button type="button" class="action-btn" id="weekday-scan-btn" onclick="scanWeekday()"
+                                {% if weekday_status.status == 'running' %}disabled{% endif %}>
+                            {% if weekday_results %}Rescan{% else %}Scan{% endif %}
+                        </button>
+                    </div>
+                    <span id="weekday-scan-message" class="muted">
+                        {% if weekday_status.status == 'running' %}{{ weekday_status.message }}{% endif %}
+                    </span>
+                </div>
+            </div>
+
+            {% if weekday_results %}
+            {% if weekday_results.hub_name != selected_hub %}
+            <p class="muted" style="margin: 10px 0 0;">
+                Showing the last scan, run for {{ weekday_results.hub_name }} -- pick {{ weekday_results.hub_name }}
+                above to match it, or Rescan to build one for {{ selected_hub }}.
+            </p>
+            {% endif %}
+
+            {% if weekday_results.results %}
+            <div class="movers-table-wrap" style="margin-top: 14px;">
+                <table class="movers-table">
+                    <thead>
+                        <tr>
+                            <th>#</th>
+                            <th>Item</th>
+                            <th>Your trades</th>
+                            <th>Best day to buy</th>
+                            <th>Best day to sell</th>
+                            <th>Weekday spread</th>
+                            <th>Weekdays priced</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for it in weekday_results.results %}
+                        <tr>
+                            <td>{{ loop.index }}</td>
+                            <td><a href="/trends?view=chart&type_id={{ it.type_id }}&hub={{ weekday_results.hub_name }}">{{ it.name }}</a></td>
+                            <td>{{ it.trade_count }} ({{ it.buy_count }} buy / {{ it.sell_count }} sell)</td>
+                            <td class="{% if it.best_buy_weekday %}good{% endif %}">
+                                {% if it.best_buy_weekday %}{{ it.best_buy_weekday }} &mdash; {{ "{:,.2f}".format(it.best_buy_price) }}{% else %}--{% endif %}
+                            </td>
+                            <td class="{% if it.best_sell_weekday %}good{% endif %}">
+                                {% if it.best_sell_weekday %}{{ it.best_sell_weekday }} &mdash; {{ "{:,.2f}".format(it.best_sell_price) }}{% else %}--{% endif %}
+                            </td>
+                            <td>{% if it.weekday_spread_pct is not none %}{{ "{:.1f}%".format(it.weekday_spread_pct) }}{% else %}--{% endif %}</td>
+                            <td class="{% if it.priced_weekday_count < 7 %}bad{% endif %}">{{ it.priced_weekday_count }} / 7</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            
+            {% for it in weekday_results.results %}
+            <div class="panel" style="margin: 10px 0 0; background: rgba(var(--card-rgb), 0.6);">
+                <h3 style="margin: 0 0 10px;">{{ it.name }}</h3>
+                <div class="movers-table-wrap">
+                    <table class="movers-table">
+                        <thead>
+                            <tr>
+                                <th>Weekday</th>
+                                <th>Your avg buy</th>
+                                <th>Your buys</th>
+                                <th>Your avg sell</th>
+                                <th>Your sells</th>
+                                <th>{{ weekday_results.hub_name }} market avg</th>
+                                <th>Days sampled</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for row in it.weekday_rows %}
+                            <tr>
+                                <td>{{ row.weekday }}</td>
+                                <td>{{ "{:,.2f}".format(row.buy_avg_price) if row.buy_avg_price is not none else "--" }}</td>
+                                <td>{{ row.buy_count }}</td>
+                                <td>{{ "{:,.2f}".format(row.sell_avg_price) if row.sell_avg_price is not none else "--" }}</td>
+                                <td>{{ row.sell_count }}</td>
+                                <td class="{% if row.weekday == it.best_buy_weekday or row.weekday == it.best_sell_weekday %}good{% endif %}">
+                                    {{ "{:,.2f}".format(row.market_avg_price) if row.market_avg_price is not none else "--" }}
+                                </td>
+                                <td class="{% if row.is_thin_sample %}bad{% endif %}">
+                                    {{ row.market_sample_days }}{% if row.is_thin_sample %} <span class="muted">(thin)</span>{% endif %}
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            {% endfor %}
+            {% else %}
+            <p class="empty-state">No trade history found to build this from yet.</p>
+            {% endif %}
+            {% else %}
+            <p class="empty-state">No scan has been run yet -- pick a hub, limit and lookback window above and click "Scan".</p>
+            {% endif %}
+
+            <p class="disclaimer">
+                Informational only, built from your own synced wallet transactions plus EVE's public per-day
+                market history (same source as the Item Chart tab) -- not financial advice, and a weekday
+                that's been cheapest/richest historically is not a guarantee any given week repeats it. Gets
+                noisier the fewer days feed a given weekday (see "Days sampled" per item above).
+            </p>
+        </div>
+        {% endif %}
+{% endblock %}
+{% block extra_scripts %}
+    <script>
+        var HISTORY = {{ history | tojson }};
+        var SELECTED_HUB = {{ selected_hub | tojson }};
+
+        function onHubChange() {
+            var hub = document.getElementById('hub-select').value;
+            var params = new URLSearchParams(window.location.search);
+            params.set('hub', hub);
+            {% if type_id %}
+            params.set('type_id', '{{ type_id }}');
+            {% endif %}
+            window.location.search = params.toString();
+        }
+
+        // ---- Item search-as-you-type -------------------------------------
+        var searchTimer = null;
+        var searchInput = document.getElementById('item-search-input');
+        var searchResultsEl = document.getElementById('search-results');
+
+        if (searchInput) {
+            searchInput.addEventListener('input', function () {
+                var q = searchInput.value.trim();
+                if (searchTimer) { clearTimeout(searchTimer); }
+                if (q.length < 2) {
+                    hideSearchResults();
+                    return;
+                }
+                searchTimer = setTimeout(function () { runSearch(q); }, 200);
+            });
+            searchInput.addEventListener('focus', function () {
+                if (searchInput.value.trim().length >= 2 && searchResultsEl.childElementCount > 0) {
+                    searchResultsEl.classList.add('visible');
+                }
+            });
+            document.addEventListener('click', function (evt) {
+                if (!searchResultsEl.contains(evt.target) && evt.target !== searchInput) {
+                    hideSearchResults();
+                }
+            });
+        }
+
+        function hideSearchResults() {
+            searchResultsEl.classList.remove('visible');
+        }
+
+        function runSearch(q) {
+            fetch('/trends/search?q=' + encodeURIComponent(q))
+                .then(function (r) { return r.json(); })
+                .then(function (results) { renderSearchResults(results); })
+                .catch(function () { /* silent -- a failed lookup just means no dropdown */ });
+        }
+
+        function renderSearchResults(results) {
+            searchResultsEl.innerHTML = '';
+            if (!results || !results.length) {
+                var empty = document.createElement('div');
+                empty.className = 'search-empty';
+                empty.textContent = 'No matching items in the local cache.';
+                searchResultsEl.appendChild(empty);
+                searchResultsEl.classList.add('visible');
+                return;
+            }
+            results.forEach(function (item) {
+                var row = document.createElement('div');
+                row.className = 'search-result-row';
+                row.textContent = item.name;
+                row.addEventListener('click', function () {
+                    var hub = document.getElementById('hub-select').value || SELECTED_HUB;
+                    window.location.href = '/trends?type_id=' + item.type_id + '&hub=' + encodeURIComponent(hub);
+                });
+                searchResultsEl.appendChild(row);
+            });
+            searchResultsEl.classList.add('visible');
+        }
+
+        // ---- Catalog warm-cache widget ------------------------------------
+        function warmTrendsCatalog() {
+            var btn = document.getElementById('trends-warm-cache-btn');
+            var msg = document.getElementById('trends-warm-cache-message');
+            if (btn) { btn.disabled = true; }
+            if (msg) { msg.textContent = 'Loading...'; }
+
+            fetch('/trends/warm_cache', { method: 'POST' })
+                .then(function (r) { return r.json(); })
+                .then(function () { pollTrendsWarmStatus(); })
+                .catch(function () {
+                    if (msg) { msg.textContent = 'Failed to start -- is the app server reachable?'; }
+                    if (btn) { btn.disabled = false; }
+                });
+        }
+
+        function pollTrendsWarmStatus() {
+            var msg = document.getElementById('trends-warm-cache-message');
+            fetch('/trends/warm_status')
+                .then(function (r) { return r.json(); })
+                .then(function (status) {
+                    if (status.status === 'running') {
+                        if (msg) { msg.textContent = status.message || 'Loading...'; }
+                        setTimeout(pollTrendsWarmStatus, 3000);
+                    } else if (status.status === 'done') {
+                        if (msg) { msg.textContent = 'Done -- reloading...'; }
+                        window.location.reload();
+                    } else if (status.status === 'error') {
+                        if (msg) { msg.textContent = status.message || 'Catalog load failed.'; }
+                        var btn = document.getElementById('trends-warm-cache-btn');
+                        if (btn) { btn.disabled = false; }
+                    }
+                })
+                .catch(function () {
+                    if (msg) { msg.textContent = 'Lost contact while loading -- try again.'; }
+                    var btn = document.getElementById('trends-warm-cache-btn');
+                    if (btn) { btn.disabled = false; }
+                });
+        }
+
+        // ---- Chart ----------------------------------------------------------
+        // Two stacked single-axis SVG panels sharing one x (date) scale --
+        // price (ISK) and volume (units) are wildly different scales, so
+        // this deliberately never puts them on one dual-axis chart. Each
+        // panel is one hue: price is a single average-price line plus a
+        // shaded high/low band (all ONE series, not a category comparison,
+        // so no multi-hue palette is needed here); volume is plain muted
+        // bars. Hover shows a shared crosshair + tooltip across both panels.
+        function renderChart(history) {
+            var priceSvg = document.getElementById('price-svg');
+            var volSvg = document.getElementById('volume-svg');
+            if (!priceSvg || !volSvg || !history || !history.length) { return; }
+
+            var n = history.length;
+            var W = 1000;
+            var priceH = 260, volH = 110;
+            var padL = 64, padR = 16, padT = 12, padB = 24;
+            var plotW = W - padL - padR;
+            var priceInnerH = priceH - padT - padB;
+            var volInnerH = volH - padT - padB;
+
+            function xAt(i) {
+                return n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW;
+            }
+
+            var highs = [], lows = [], avgs = [];
+            history.forEach(function (h) {
+                if (h.highest != null) { highs.push(h.highest); }
+                if (h.lowest != null) { lows.push(h.lowest); }
+                if (h.average != null) { avgs.push(h.average); }
+            });
+            var priceMax = highs.length ? Math.max.apply(null, highs) : Math.max.apply(null, avgs.concat([1]));
+            var priceMin = lows.length ? Math.min.apply(null, lows) : Math.min.apply(null, avgs.concat([0]));
+            var pricePad = (priceMax - priceMin) * 0.08;
+            if (!pricePad) { pricePad = priceMax * 0.05 || 1; }
+            var pMax = priceMax + pricePad;
+            var pMin = Math.max(0, priceMin - pricePad);
+
+            function yPrice(v) {
+                if (pMax === pMin) { return padT + priceInnerH / 2; }
+                var t = (v - pMin) / (pMax - pMin);
+                return padT + (1 - t) * priceInnerH;
+            }
+
+            var volumes = history.map(function (h) { return h.volume || 0; });
+            var volMax = Math.max.apply(null, volumes.concat([1]));
+
+            function yVol(v) {
+                return padT + volInnerH - (v / volMax) * volInnerH;
+            }
+
+            // Gridlines + y-axis labels (price panel: 4 bands)
+            var priceGrid = '';
+            var tickCount = 4;
+            for (var g = 0; g <= tickCount; g++) {
+                var v = pMin + (pMax - pMin) * (g / tickCount);
+                var y = yPrice(v);
+                priceGrid += '<line x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y +
+                    '" style="stroke:var(--line);stroke-width:1;" />';
+                priceGrid += '<text x="' + (padL - 8) + '" y="' + (y + 4) + '" text-anchor="end" ' +
+                    'style="fill:var(--muted);font-size:10px;">' + formatIsk(v) + '</text>';
+            }
+
+            // x-axis date labels (sparse -- start, ~3 evenly spaced, end)
+            var dateLabels = '';
+            var labelCount = Math.min(6, n);
+            for (var d = 0; d < labelCount; d++) {
+                var idx = labelCount === 1 ? 0 : Math.round((d / (labelCount - 1)) * (n - 1));
+                var x = xAt(idx);
+                dateLabels += '<text x="' + x + '" y="' + (volH - 6) + '" text-anchor="middle" ' +
+                    'style="fill:var(--muted);font-size:10px;">' + history[idx].date.slice(5) + '</text>';
+            }
+
+            // Band (highest..lowest) + average line
+            var topPts = [], botPts = [];
+            for (var i = 0; i < n; i++) {
+                var h = history[i];
+                var hi = h.highest != null ? h.highest : h.average;
+                var lo = h.lowest != null ? h.lowest : h.average;
+                topPts.push(xAt(i) + ',' + yPrice(hi));
+                botPts.push(xAt(i) + ',' + yPrice(lo));
+            }
+            var bandPath = 'M' + topPts.join(' L') + ' L' + botPts.slice().reverse().join(' L') + ' Z';
+
+            var avgPath = '';
+            for (var i = 0; i < n; i++) {
+                var h = history[i];
+                var av = h.average != null ? h.average : (h.highest + h.lowest) / 2;
+                avgPath += (i === 0 ? 'M' : 'L') + xAt(i) + ',' + yPrice(av) + ' ';
+            }
+
+            priceSvg.innerHTML =
+                priceGrid +
+                '<path d="' + bandPath + '" style="fill:var(--accent);fill-opacity:0.16;stroke:none;" />' +
+                '<path d="' + avgPath + '" style="fill:none;stroke:var(--accent);stroke-width:2;' +
+                'stroke-linecap:round;stroke-linejoin:round;" />';
+
+            // Volume bars
+            var barW = Math.max(1, (plotW / n) * 0.7);
+            var bars = '';
+            for (var i = 0; i < n; i++) {
+                var v = volumes[i];
+                var y = yVol(v);
+                var barHeight = Math.max((padT + volInnerH) - y, 0.5);
+                bars += '<rect x="' + (xAt(i) - barW / 2) + '" y="' + y + '" width="' + barW + '" height="' +
+                    barHeight + '" style="fill:var(--muted);fill-opacity:0.55;" />';
+            }
+            volSvg.innerHTML = bars + dateLabels;
+
+            setupHover(history, xAt, yPrice, padL, W - padR);
+        }
+
+        function formatIsk(v) {
+            if (v >= 1e9) { return (v / 1e9).toFixed(2) + 'b'; }
+            if (v >= 1e6) { return (v / 1e6).toFixed(2) + 'm'; }
+            if (v >= 1e3) { return (v / 1e3).toFixed(1) + 'k'; }
+            return v.toFixed(2);
+        }
+
+        function setupHover(history, xAt, yPrice, plotXMin, plotXMax) {
+            var wrap = document.getElementById('price-chart-wrap');
+            var priceSvg = document.getElementById('price-svg');
+            var tooltip = document.getElementById('chart-tooltip');
+            if (!wrap || !priceSvg || !tooltip) { return; }
+
+            var n = history.length;
+            var crosshair = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+            crosshair.setAttribute('y1', '0');
+            crosshair.setAttribute('y2', '260');
+            crosshair.setAttribute('style', 'stroke:var(--muted);stroke-width:1;stroke-dasharray:3,3;display:none;');
+            priceSvg.appendChild(crosshair);
+
+            var dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+            dot.setAttribute('r', '4');
+            dot.setAttribute('style', 'fill:var(--accent);stroke:var(--panel);stroke-width:1.5;display:none;');
+            priceSvg.appendChild(dot);
+
+            function nearestIndex(mouseX) {
+                var clamped = Math.max(plotXMin, Math.min(plotXMax, mouseX));
+                var best = 0, bestDist = Infinity;
+                for (var i = 0; i < n; i++) {
+                    var dist = Math.abs(xAt(i) - clamped);
+                    if (dist < bestDist) { bestDist = dist; best = i; }
+                }
+                return best;
+            }
+
+            wrap.addEventListener('mousemove', function (evt) {
+                var rect = priceSvg.getBoundingClientRect();
+                var scaleX = 1000 / rect.width;
+                var mouseX = (evt.clientX - rect.left) * scaleX;
+                var idx = nearestIndex(mouseX);
+                var h = history[idx];
+                var x = xAt(idx);
+                var av = h.average != null ? h.average : (h.highest + h.lowest) / 2;
+                var y = yPrice(av);
+
+                crosshair.setAttribute('x1', x);
+                crosshair.setAttribute('x2', x);
+                crosshair.style.display = 'block';
+                dot.setAttribute('cx', x);
+                dot.setAttribute('cy', y);
+                dot.style.display = 'block';
+
+                tooltip.innerHTML =
+                    '<div class="tt-date">' + h.date + '</div>' +
+                    'Avg: ' + fmtIskFull(h.average) + '<br>' +
+                    'High: ' + fmtIskFull(h.highest) + '<br>' +
+                    'Low: ' + fmtIskFull(h.lowest) + '<br>' +
+                    'Volume: ' + (h.volume != null ? h.volume.toLocaleString() : '--') + '<br>' +
+                    'Orders: ' + (h.order_count != null ? h.order_count.toLocaleString() : '--');
+                tooltip.style.display = 'block';
+
+                var wrapRect = wrap.getBoundingClientRect();
+                var pxX = (x / 1000) * wrapRect.width;
+                var left = pxX + 14;
+                if (left + 160 > wrapRect.width) { left = pxX - 174; }
+                tooltip.style.left = left + 'px';
+                tooltip.style.top = '8px';
+            });
+
+            wrap.addEventListener('mouseleave', function () {
+                crosshair.style.display = 'none';
+                dot.style.display = 'none';
+                tooltip.style.display = 'none';
+            });
+        }
+
+        function fmtIskFull(v) {
+            return v != null ? v.toLocaleString(undefined, { maximumFractionDigits: 2 }) : '--';
+        }
+
+        if (HISTORY && HISTORY.length) {
+            renderChart(HISTORY);
+        }
+
+        // ---- Top Movers scan widget ---------------------------------------
+        function scanMovers() {
+            var btn = document.getElementById('movers-scan-btn');
+            var msg = document.getElementById('movers-scan-message');
+            if (btn) { btn.disabled = true; }
+            if (msg) { msg.textContent = 'Starting scan...'; }
+
+            fetch('/trends/movers/scan', { method: 'POST' })
+                .then(function (r) { return r.json(); })
+                .then(function () { pollMoversStatus(); })
+                .catch(function () {
+                    if (msg) { msg.textContent = 'Failed to start -- is the app server reachable?'; }
+                    if (btn) { btn.disabled = false; }
+                });
+        }
+
+        function pollMoversStatus() {
+            var msg = document.getElementById('movers-scan-message');
+            fetch('/trends/movers/status')
+                .then(function (r) { return r.json(); })
+                .then(function (status) {
+                    if (status.status === 'running') {
+                        if (msg) { msg.textContent = status.message || 'Scanning...'; }
+                        setTimeout(pollMoversStatus, 4000);
+                    } else if (status.status === 'done') {
+                        if (msg) { msg.textContent = 'Done -- reloading...'; }
+                        window.location.href = '/trends?view=movers&hub=' + encodeURIComponent(SELECTED_HUB);
+                    } else if (status.status === 'error') {
+                        if (msg) { msg.textContent = status.message || 'Scan failed.'; }
+                        var btn = document.getElementById('movers-scan-btn');
+                        if (btn) { btn.disabled = false; }
+                    }
+                })
+                .catch(function () {
+                    if (msg) { msg.textContent = 'Lost contact while scanning -- try again.'; }
+                    var btn = document.getElementById('movers-scan-btn');
+                    if (btn) { btn.disabled = false; }
+                });
+        }
+
+        // If a scan was already running when this page loaded (e.g. someone
+        // clicked "Scan for movers", then reloaded or came back later while
+        // it was still going), resume polling instead of leaving the button
+        // silently re-enabled with no feedback.
+        {% if movers_status.status == 'running' %}
+        pollMoversStatus();
+        {% endif %}
+
+        // ---- Best Days scan widget ------------------------------------------
+        function scanWeekday() {
+            var btn = document.getElementById('weekday-scan-btn');
+            var msg = document.getElementById('weekday-scan-message');
+            var hubSel = document.getElementById('weekday-hub-select');
+            var limitSel = document.getElementById('weekday-limit-select');
+            var daysSel = document.getElementById('weekday-days-select');
+            var hub = hubSel ? hubSel.value : SELECTED_HUB;
+            if (btn) { btn.disabled = true; }
+            if (msg) { msg.textContent = 'Starting scan...'; }
+
+            var body = new URLSearchParams();
+            body.set('hub', hub);
+            if (limitSel) { body.set('limit', limitSel.value); }
+            if (daysSel) { body.set('market_days', daysSel.value); }
+
+            fetch('/trends/weekday/scan', { method: 'POST', body: body })
+                .then(function (r) { return r.json(); })
+                .then(function () { pollWeekdayStatus(hub); })
+                .catch(function () {
+                    if (msg) { msg.textContent = 'Failed to start -- is the app server reachable?'; }
+                    if (btn) { btn.disabled = false; }
+                });
+        }
+
+        function pollWeekdayStatus(hub) {
+            var msg = document.getElementById('weekday-scan-message');
+            fetch('/trends/weekday/status')
+                .then(function (r) { return r.json(); })
+                .then(function (status) {
+                    if (status.status === 'running') {
+                        if (msg) { msg.textContent = status.message || 'Scanning...'; }
+                        setTimeout(function () { pollWeekdayStatus(hub); }, 4000);
+                    } else if (status.status === 'done') {
+                        if (msg) { msg.textContent = 'Done -- reloading...'; }
+                        window.location.href = '/trends?view=weekday&hub=' + encodeURIComponent(hub || SELECTED_HUB);
+                    } else if (status.status === 'error') {
+                        if (msg) { msg.textContent = status.message || 'Scan failed.'; }
+                        var btn = document.getElementById('weekday-scan-btn');
+                        if (btn) { btn.disabled = false; }
+                    }
+                })
+                .catch(function () {
+                    if (msg) { msg.textContent = 'Lost contact while scanning -- try again.'; }
+                    var btn = document.getElementById('weekday-scan-btn');
+                    if (btn) { btn.disabled = false; }
+                });
+        }
+
+        {% if weekday_status.status == 'running' %}
+        pollWeekdayStatus({{ selected_hub | tojson }});
+        {% endif %}
+    </script>
+{% endblock %}

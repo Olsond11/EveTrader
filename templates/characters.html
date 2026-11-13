@@ -1,0 +1,186 @@
+{% extends "base.html" %}
+{% block title %}EVE Trading Report - Characters{% endblock %}
+{% block extra_style %}
+        .action-btn {
+            display: inline-block;
+            padding: 10px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            text-decoration: none;
+            font-weight: 600;
+            cursor: pointer;
+            font-size: 1rem;
+        }
+        .btn-sm {
+            display: inline-block;
+            padding: 5px 10px;
+            border-radius: 6px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--muted);
+            font-size: 0.8em;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        .btn-sm:hover { color: var(--text); border-color: var(--accent); }
+        .btn-sm.danger:hover { color: var(--bad); border-color: var(--bad); }
+        .panel {
+            background: rgba(var(--panel-rgb), 0.95);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            padding: 18px;
+            margin-bottom: 28px;
+        }
+        h1, h2, h3 { margin-top: 0; }
+        p.subtitle { color: var(--muted); margin-top: -8px; }
+        .toolbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 16px;
+            flex-wrap: wrap;
+            margin-bottom: 18px;
+        }
+        table {
+            border-collapse: collapse;
+            width: 100%;
+            margin-bottom: 10px;
+            background: rgba(var(--bg-rgb), 0.4);
+        }
+        th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line); }
+        th:last-child, td:last-child { text-align: right; }
+        .muted { color: var(--muted); }
+        .badge {
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 999px;
+            font-size: 0.78em;
+            font-weight: 700;
+            border: 1px solid var(--line);
+        }
+        .badge.primary { background: rgba(84, 208, 255, 0.15); border-color: var(--accent); color: var(--accent); }
+        .badge.active { background: rgba(87, 217, 139, 0.12); border-color: var(--good); color: var(--good); }
+        .badge.inactive { background: rgba(158, 178, 209, 0.08); color: var(--muted); }
+        .row-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+        .error-banner {
+            background: rgba(255, 107, 107, 0.12);
+            border: 1px solid var(--bad);
+            color: var(--text);
+            border-radius: 10px;
+            padding: 12px 16px;
+            margin-bottom: 18px;
+        }
+        form.inline { display: inline; }
+        .empty-state { color: var(--muted); padding: 24px 0; text-align: center; }
+{% endblock %}
+{% block content %}
+        <div class="panel">
+            <div class="toolbar">
+                <div>
+                    <h1>Characters</h1>
+                    <p class="subtitle">
+                        One character drives trading (orders, wallet, market history) --
+                        skills, blueprints, industry jobs, and assets sync for every
+                        active character below.
+                    </p>
+                </div>
+                <form method="POST" action="/characters/add">
+                    <button type="submit" class="action-btn">+ Log In Another Character</button>
+                </form>
+            </div>
+
+            {% if error %}
+            <div class="error-banner">{{ error }}</div>
+            {% endif %}
+
+            {% if characters %}
+            <table>
+                <thead>
+                    <tr>
+                        <th>Character</th>
+                        <th>Role</th>
+                        <th>Status</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for character in characters %}
+                    <tr>
+                        <td>{{ character.name }}</td>
+                        <td>
+                            {% if character.is_primary %}
+                            <span class="badge primary">Primary (Trading)</span>
+                            {% else %}
+                            <span class="muted">Industry only</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            {% if character.is_active %}
+                            <span class="badge active">Active</span>
+                            {% else %}
+                            <span class="badge inactive">Deactivated</span>
+                            {% endif %}
+                        </td>
+                        <td>
+                            <div class="row-actions">
+                                {% if not character.is_primary %}
+                                <form class="inline" method="POST" action="/characters/{{ character.character_id }}/set_primary">
+                                    <button type="submit" class="btn-sm" {% if not character.is_active %}disabled title="Reactivate this character before making it primary"{% endif %}>Make Primary</button>
+                                </form>
+                                {% endif %}
+                                {% if character.is_active %}
+                                <form class="inline" method="POST" action="/characters/{{ character.character_id }}/set_active">
+                                    <input type="hidden" name="active" value="0">
+                                    <button type="submit" class="btn-sm danger" {% if character.is_primary %}disabled title="Make another character primary first"{% endif %}>Deactivate</button>
+                                </form>
+                                {% else %}
+                                <form class="inline" method="POST" action="/characters/{{ character.character_id }}/set_active">
+                                    <input type="hidden" name="active" value="1">
+                                    <button type="submit" class="btn-sm">Reactivate</button>
+                                </form>
+                                {% endif %}
+                                <form class="inline" method="POST" action="/characters/{{ character.character_id }}/remove"
+                                      data-character-name="{{ character.name }}"
+                                      onsubmit="return confirmRemoveCharacter(this)">
+                                    <button type="submit" class="btn-sm danger" {% if character.is_primary %}disabled title="Make another character primary first"{% endif %}>Remove</button>
+                                </form>
+                            </div>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            {% else %}
+            <div class="empty-state">
+                No characters logged in yet. Click "Log In Another Character" above to get started.
+            </div>
+            {% endif %}
+        </div>
+{% endblock %}
+{% block extra_scripts %}
+    <script>
+        // 2026-08-30: reads the character's name from a data-* attribute
+        // rather than embedding it as a literal inside this JS source.
+        // EVE character names can contain apostrophes (e.g. "D'Argent"),
+        // and Jinja's `tojson` filter -- the pattern used elsewhere in this
+        // codebase for embedding values into <script> blocks -- doesn't
+        // work here because its output is a double-quoted JSON string,
+        // which collides with this onsubmit attribute's own double quotes
+        // and truncates it. Reading it back off the DOM via .dataset
+        // avoids that entirely: the browser HTML-decodes the attribute
+        // value before handing it to JS, so the apostrophe is just a
+        // normal character in a string, never JS source code.
+        function confirmRemoveCharacter(form) {
+            var name = form.dataset.characterName;
+            return confirm(
+                "Permanently remove " + name + "? This deletes its locally-synced " +
+                "skills, blueprints, industry jobs, and assets, and its saved login. " +
+                "Trading history (transactions, lots, profit) is never affected. " +
+                "This cannot be undone from this page -- you would need to log " +
+                name + " back in and let it re-sync from scratch."
+            );
+        }
+    </script>
+{% endblock %}

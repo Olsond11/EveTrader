@@ -1,0 +1,534 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info with context %}
+{% block title %}Build Plan - EVE Trading Report{% endblock %}
+{% block extra_style %}
+        /* .panel is defined per-page across this app rather than in
+           base.html -- matched to settings.html's so this page sits in
+           the same card as every other. */
+        .panel {
+            background: rgba(var(--panel-rgb), 0.95);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            padding: 18px 22px;
+            margin-bottom: 24px;
+        }
+        h1, h2, h3 { margin-top: 0; }
+        .panel h2 { font-size: 1.05rem; margin-bottom: 10px; }
+        .muted { color: var(--muted); font-size: 13px; }
+        .action-btn {
+            display: inline-block;
+            padding: 8px 12px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            text-decoration: none;
+            cursor: pointer;
+            font-size: 13px;
+        }
+        .action-btn:hover { border-color: var(--accent); }
+        /* The default link blue is near-invisible on the dark panel. */
+        .panel a { color: var(--accent); }
+        .plan-row { border-bottom: 1px solid var(--line); padding: 14px 0; }
+        .restock { font-size: 13px; margin: 2px 0 10px; }
+        .restock.urgent { color: var(--bad); }
+        .restock.urgent strong { color: var(--bad); }
+        .suggest-row { display: flex; gap: 12px; align-items: baseline;
+                       flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--line); }
+        /* The "why isn't X in the list" footnote. Recessive on purpose:
+           it explains the panel, it isn't part of it. */
+        .held-out { margin-top: 10px; }
+        .held-out ul { margin: 4px 0 0; padding-left: 20px; }
+        .held-out li { margin: 2px 0; }
+        .held-out span[title] { border-bottom: 1px dotted var(--line); cursor: help; }
+        .plan-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+        .plan-head h3 { margin: 0; font-size: 16px; }
+        .bar { height: 8px; border-radius: 4px; background: var(--panel-alt);
+               overflow: hidden; margin: 8px 0 10px; max-width: 560px; }
+        .bar span { display: block; height: 100%; float: left; }
+        .bar .done { background: var(--good); }
+        .bar .flight { background: var(--accent); opacity: 0.55; }
+        .step { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap;
+                padding: 4px 0 4px 14px; border-left: 2px solid var(--line); margin-left: 4px; }
+        .step .who { font-weight: 600; }
+        .step .act { min-width: 190px; color: var(--accent); font-weight: 600; }
+        .inline-form { display: inline-flex; gap: 6px; align-items: center; }
+        .inline-form input[type="number"] { width: 90px; }
+        .add-row { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+{% endblock %}
+{# One rendering of "is this still worth building", used by the
+   suggestion rows and the plan lines alike so the two can never say
+   different things about the same product (BUILD_PROFITABILITY_PLAN.md).
+
+   `units` scales the per-unit figures to the batch in question: the
+   cached answer is always one run, because that is what makes products
+   comparable and the cache stable.
+
+   Absent is absent. A product that has never been priced renders a
+   plain "not priced yet", not a zero -- a missing number here would be
+   read as a pass. #}
+{% macro economics_note(e, units=1) %}
+{% if not e %}
+<span class="muted">not priced yet</span>
+{% elif not e.priced %}
+<span class="muted" title="Nothing is hidden when a price is missing -- an item that drops silently out of a profitability check reads exactly like one that passed it.">can't price this: {{ e.reason }}</span>
+{% else %}
+{% set margin = (e.per_unit_margin or 0) * units %}
+<span class="{{ 'bad' if e.underwater else 'good' }}"
+      title="Current build cost against what it sells for at {{ e.hub_name }}, after broker fee and sales tax. Materials priced at what they'd cost to REPLACE today, not what you paid -- every unit you build has to be replaced to keep selling.">
+    {{ "loses" if e.underwater else "makes" }}
+    {{ "{:,.0f}".format(margin | abs) }} ISK{% if units > 1 %} on {{ "{:,}".format(units) }}{% else %} each{% endif %}
+    ({{ "%.0f"|format(e.margin_pct) }}%)</span>
+{% if e.underwater and e.breakeven_price %}
+<span class="muted" title="What you would have to sell at to come out level after fees.">needs
+    {{ "{:,.0f}".format(e.breakeven_price) }}, selling at
+    {{ "{:,.0f}".format(e.sell_price) }}</span>
+{% endif %}
+{% if e.underwater and e.cost_driver %}
+{# WHICH material, not just how much. An underwater line is almost never
+   underwater across the board -- it is one input that ran away -- and
+   naming it is the difference between a decision and a mood. The "up X%"
+   half appears only when real price history backs it (see _cost_driver);
+   most materials have none, and inventing the comparison would invite him
+   to wait out a spike that isn't there. #}
+<span class="muted" title="The single material carrying this build's cost. Worth checking before you abandon a line -- one input that has spiked is often worth waiting out, where a broadly unprofitable line isn't.">&middot;
+    mostly {{ e.cost_driver.name }}
+    ({{ "%.0f"|format(e.cost_driver.share * 100) }}% of the build cost{%
+    if e.cost_driver.change_pct is not none %}, {{
+    "up" if e.cost_driver.change_pct >= 0 else "down" }}
+    {{ "%.0f"|format(e.cost_driver.change_pct | abs) }}% in
+    {{ e.cost_driver.change_days }} days{% endif %})</span>
+{% endif %}
+{% if e.basis_below_replacement %}
+<span class="muted" title="You hold this material cheaper than it now costs to replace, so building from stock looks better than the line really is. The figure above deliberately ignores that.">&middot; cheaper from stock:
+    {{ "{:,.0f}".format((e.margin_basis or 0) / (e.units or 1) * units) }} ISK</span>
+{% endif %}
+<span class="muted" title="When this was last worked out. The page never fetches prices by itself -- press Price now to pay for a fresh look.">&middot;
+    {% set mins = ((e.age_seconds or 0) / 60) | round | int %}
+    {{ "just now" if mins < 1 else (mins ~ "m old" if mins < 90 else ((mins / 60) | round | int) ~ "h old") }}</span>
+{% endif %}
+{% endmacro %}
+
+{% block content %}
+        <h1 class="page-title">Build Plan {% call info("the Build Plan") %}
+What you intend to build, and how far through it you are. Progress is counted from your own
+            DELIVERED industry jobs -- personal and corp alike -- not from a box you have to remember to
+            tick, so a batch you ran yesterday is already counted the next time you open this page. That
+            is the whole point: the number can't drift just because you delivered a job in-game without
+            telling the app.
+<br><br>
+Only jobs delivered AFTER a line was added count toward it, or a long manufacturing history would mark
+            every new plan instantly finished. Stock that exists for some other reason -- built before you
+            added the line, or bought -- is the "already have" box on each row.
+<br><br>
+"In flight" is units committed to jobs that are running or waiting to be delivered. Those materials are
+            already spent, so they're counted against what's left to start, but kept visually separate from
+            what's actually in your hangar.
+<br><br>
+Each remaining line is broken into the jobs it really takes. A Tech 2 item is not one job -- it's copy,
+            then invent, then manufacture -- and the two that come first are the ones easiest to lose track
+            of. Invention steps show expected ATTEMPTS at your real success chance, not one attempt per
+            copy, which is how a production run stalls halfway through.
+<br><br>
+Each line also says how fast it's actually SELLING and whether to start building more. Stock counts
+            three things, because leaving any out is wrong in a different direction: what's in the hangar,
+            what's LISTED on the market (a sell order isn't in your assets at all), and what's still in
+            jobs. "Start building now" means the stock left would run out before a rebuild could land --
+            the rebuild time is measured from how long your own jobs of that kind actually took, summed
+            across the whole chain, so a Tech 2 item is judged on copy plus invention plus manufacturing
+            rather than on the two-hour manufacturing job alone.
+<br><br>
+The suggested character is ranked on whether they can run the job at all (the blueprint's own skill
+            requirements), then whether they have a slot free right now, then how well they'd do it --
+            success chance for invention, skill-based speed for everything else. A character who can't do
+            it yet is still listed, last, with what they're missing.
+{% endcall %}</h1>
+
+        <div class="panel">
+            <h2>Add something to build</h2>
+            <form method="post" action="/plan/add" class="add-row">
+                <div>
+                    <label for="product_display">Item</label><br>
+                    <input list="{{ 'plan-products-all' if show_all_products else 'plan-products' }}"
+                           name="product_name_display" id="product_display"
+                           placeholder="start typing an item name" size="38" autocomplete="off">
+                    <input type="hidden" name="product_type_id" id="product_type_id">
+                    {# Two lists, switched by the checkbox below. The short one
+                       is what he can actually reach; the long one is every
+                       manufacturing recipe in the game, for planning something
+                       whose blueprint he intends to buy. #}
+                    <datalist id="plan-products">
+                        {% for p in products %}
+                        <option data-type-id="{{ p.type_id }}" value="{{ p.name }}"
+                                label="{{ p.reach }}"></option>
+                        {% endfor %}
+                    </datalist>
+                    <datalist id="plan-products-all">
+                        {% for p in all_products %}
+                        <option data-type-id="{{ p.type_id }}" value="{{ p.name }}"></option>
+                        {% endfor %}
+                    </datalist>
+                    <label class="muted" style="display: block; margin-top: 4px;"
+                           title="Products of a blueprint you or your corp own, plus Tech 2 items you could invent from a T1 original you own. Unticking offers every manufacturing recipe in the game -- useful for planning something whose blueprint you intend to buy, but most of it is structure modules, capital parts and faction gear nobody can make. It's a much bigger list, so it loads on request.">
+                        <input type="checkbox" id="only-buildable"
+                               {{ "" if show_all_products else "checked" }}>
+                        Only the {{ products | length }} items I can build
+                        {% if show_all_products %}(showing all {{ all_products_count }}){% endif %}
+                    </label>
+                </div>
+                <div>
+                    <label for="target_quantity">How many</label><br>
+                    <input type="number" name="target_quantity" id="target_quantity" min="1" value="1">
+                </div>
+                <div>
+                    <label for="note">Note (optional)</label><br>
+                    <input type="text" name="note" id="note" size="28" placeholder="e.g. for the Dodixie stock">
+                </div>
+                <button type="submit" class="action-btn">Add to plan</button>
+            </form>
+        </div>
+
+        {# The panel is ALWAYS rendered, even with no rows (the maintainer,
+           2026-10-25). It used to be wrapped in `{% if suggestions %}`,
+           so an empty one simply wasn't on the page -- and a panel that
+           isn't there cannot be told apart from one whose pool was
+           empty, one that held everything back, or one that never ran.
+           Four silent gates stand behind these rows; the empty state
+           below names whichever of them did the holding. #}
+        {% set scope = suggestion_scope %}
+        <div class="panel">
+            <h2>Running low among your top earners {% call info("the running-low list") %}
+Things you have manufactured before and are still selling, where the stock left would run out before a
+            new batch could be built -- but which aren't on the plan, so nothing above is watching them.
+<br><br>
+Only items you've actually BUILT appear here. Something you buy and resell has no business on a list of
+            things to go make. The list is also limited to items that need starting NOW, so it stays short
+            enough to act on rather than becoming an inventory report nobody reads.
+<br><br>
+Narrowed to your top {{ top_earners_limit | default(15) }} earners by realised profit over the last
+            {{ top_earners_window_days | default(90) }} days. Those are the candidates, not a quota -- if only
+            six of them are running low you see six, and if none are you see nothing. An item you have built
+            but not sold in that window has no earnings to rank, so it won't appear here yet.
+<br><br>
+Anything in that pool that didn't make the list is listed underneath with the reason, so a held-back
+            item explains itself rather than just being absent.
+{% endcall %}</h2>
+            <form method="post" action="/plan/price" class="inline-form"
+                  style="margin-bottom: 10px;">
+                {% if show_archived %}<input type="hidden" name="archived" value="1">{% endif %}
+                <label class="muted">Price at
+                    <select name="price_hub">
+                        {% for hub in price_hubs %}
+                        <option value="{{ hub }}" {{ "selected" if hub == price_hub else "" }}>{{ hub }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <button type="submit" class="action-btn"
+                        title="Fetches current prices and works out what each of these is worth building right now. This page never fetches prices on its own -- it shows the last answer and how old it is -- so this is the button that spends the calls. The hub you pick is remembered.">Price now</button>
+            </form>
+            {% for s in suggestions %}
+            <div class="suggest-row">
+                <strong>{{ s.name }}</strong>
+                <span class="muted">selling {{ "%.1f"|format(s.restock.rate.per_day) }}/day
+                    ({{ s.restock.rate.sales }} sales in {{ s.restock.rate.window_days }} days),
+                    {{ "{:,}".format(s.restock.position.total) }} left{% if s.net_profit %},
+                    <span title="Profit realised on this item over the last {{ top_earners_window_days | default(90) }} days -- what puts it among your top earners, and the order this list is in.">earned
+                    {{ "{:,.0f}".format(s.net_profit) }} ISK</span>{% endif %}</span>
+                {{ economics_note(economics.get(s.product_type_id),
+                                  s.restock.suggested_quantity or 1) }}
+                <form method="post" action="/plan/add" class="inline-form">
+                    <input type="hidden" name="product_type_id" value="{{ s.product_type_id }}">
+                    <input type="hidden" name="target_quantity" value="{{ s.restock.suggested_quantity }}">
+                    <button type="submit" class="action-btn">Plan
+                        {{ "{:,}".format(s.restock.suggested_quantity) }}</button>
+                </form>
+            </div>
+            {% endfor %}
+
+            {% if not suggestions %}
+            {# Each branch names the gate that emptied the panel, in the
+               order the gates run, so the message is about his data and
+               not a shrug. #}
+            <p class="muted">
+                {% if scope.funnel.built == 0 %}
+                Nothing to suggest yet &mdash; no finished manufacturing job has been synced, so the app
+                doesn't know what you build. This fills in once a job is delivered.
+                {% elif scope.funnel.unplanned == 0 %}
+                All {{ scope.funnel.built }} of the items you've built are already on the plan above, so
+                there's nothing left for this panel to watch.
+                {% elif scope.funnel.ranked == 0 %}
+                None of the {{ scope.funnel.unplanned }} items you've built and haven't planned turned a
+                profit over the last {{ scope.window_days }} days, so there's nothing to rank as a top
+                earner. A new product line shows up here once it has sold something.
+                {% else %}
+                <strong>Nothing to start.</strong> Your top {{ scope.funnel.pool }}
+                earner{{ '' if scope.funnel.pool == 1 else 's' }} of the {{ scope.funnel.unplanned }}
+                item{{ '' if scope.funnel.unplanned == 1 else 's' }} you build and haven't planned
+                {{ 'was' if scope.funnel.pool == 1 else 'were' }} all checked
+                &mdash; none of them needs a batch started right now.
+                {% endif %}
+            </p>
+            {% endif %}
+
+            {% if scope.held_out %}
+            {# Shown whether or not there are rows: "why isn't X in
+               here" is the question this panel kept provoking, and the
+               answer is per-item. The maintainer's Dominix Navy Issue at one sale
+               in thirty days is held out on purpose -- one sale can't
+               carry a sales rate -- and this is where it says so. #}
+            {% set fine = scope.held_out | selectattr("reason", "equalto", "stock_fine") | list %}
+            {% set thin = scope.held_out | selectattr("reason", "equalto", "too_thin") | list %}
+            {% set quiet = scope.held_out | selectattr("reason", "equalto", "not_selling") | list %}
+            {% set nochain = scope.held_out | selectattr("reason", "equalto", "no_chain") | list %}
+            <div class="held-out">
+                <span class="muted">Held back from this list
+                    ({{ scope.held_out | length }} of your top {{ scope.funnel.pool }}):</span>
+                <ul class="muted">
+                    {% if fine %}
+                    <li>{{ fine | length }} {{ 'has' if fine | length == 1 else 'have' }} enough stock for
+                        now &mdash; {% for h in fine %}<span title="{{ h.detail }}">{{ h.name }}</span>{%
+                        if not loop.last %}, {% endif %}{% endfor %}</li>
+                    {% endif %}
+                    {% if thin %}
+                    <li>{{ thin | length }} {{ 'sells' if thin | length == 1 else 'sell' }} too seldom to
+                        read a rate from, so there's no honest "days of cover" to act on &mdash;
+                        {% for h in thin %}<span title="{{ h.detail }}">{{ h.name }}</span>{%
+                        if not loop.last %}, {% endif %}{% endfor %}</li>
+                    {% endif %}
+                    {% if quiet %}
+                    <li>{{ quiet | length }} {{ 'has' if quiet | length == 1 else 'have' }} stopped selling
+                        &mdash; {% for h in quiet %}<span title="{{ h.detail }}">{{ h.name }}</span>{%
+                        if not loop.last %}, {% endif %}{% endfor %}</li>
+                    {% endif %}
+                    {% if nochain %}
+                    <li>{{ nochain | length }} {{ 'has' if nochain | length == 1 else 'have' }} no
+                        blueprint chain the app can follow, so it can't say what to start &mdash;
+                        {% for h in nochain %}<span title="{{ h.detail }}">{{ h.name }}</span>{%
+                        if not loop.last %}, {% endif %}{% endfor %}</li>
+                    {% endif %}
+                </ul>
+            </div>
+            {% endif %}
+        </div>
+
+        <div class="panel">
+            <h2>Planned {% if show_archived %}(including archived){% endif %}</h2>
+            {% if not items %}
+            <p class="muted">Nothing planned yet. Add an item above and this page will track it against
+            the jobs you actually run.</p>
+            {% else %}
+            {% for item in items %}
+            <div class="plan-row">
+                <div class="plan-head">
+                    <h3>{{ item.name }}</h3>
+                    <span class="{{ 'good' if item.complete else 'muted' }}">
+                        {{ "{:,}".format(item.done) }} of {{ "{:,}".format(item.target_quantity) }} done{%
+                        if item.in_flight %}, {{ "{:,}".format(item.in_flight) }} in flight{% endif %}{%
+                        if item.remaining %} &mdash; {{ "{:,}".format(item.remaining) }} still to start{%
+                        else %} &mdash; nothing left to start{% endif %}
+                    </span>
+                    {% if item.note %}<span class="muted">{{ item.note }}</span>{% endif %}
+                </div>
+
+                {% set done_pct = (100 * item.done / item.target_quantity) if item.target_quantity else 0 %}
+                {% set flight_pct = (100 * item.in_flight / item.target_quantity) if item.target_quantity else 0 %}
+                <div class="bar">
+                    <span class="done" style="width: {{ [done_pct, 100] | min }}%"></span>
+                    <span class="flight" style="width: {{ [flight_pct, 100 - [done_pct, 100] | min] | min }}%"></span>
+                </div>
+
+                {% set r = item.restock %}
+                <div class="restock {{ 'urgent' if r.should_start else '' }}">
+                    {% if r.days_of_cover is none %}
+                    <span class="muted">No sales in the last {{ r.rate.window_days }} days &mdash;
+                        nothing is draining this, so there's no restock signal.</span>
+                    {% else %}
+                    <strong>{{ "Start building now" if r.should_start else "Stock is fine" }}</strong>
+                    &mdash; selling {{ "%.1f"|format(r.rate.per_day) }}/day,
+                    {{ "{:,}".format(r.position.total) }} left
+                    ({{ "{:,}".format(r.position.on_hand) }} in hangar{%
+                      if r.position.listed %}, {{ "{:,}".format(r.position.listed) }} listed{% endif %}{%
+                      if r.position.in_flight %}, {{ "{:,}".format(r.position.in_flight) }} in jobs{% endif %})
+                    = <strong>{{ "%.1f"|format(r.days_of_cover) }} days</strong> of cover
+                    vs a {{ "%.1f"|format(r.lead_time.days) }}-day rebuild.
+                    {% if r.suggested_quantity %}
+                    Build <strong>{{ "{:,}".format(r.suggested_quantity) }}</strong> to get back to
+                    {{ r.target_cover_days | int }} days.
+                    {% endif %}
+                    {% endif %}
+                </div>
+
+                {# A line can go underwater AFTER it was planned, and nothing
+                   said so. Flagged with the size of the loss, never nagged --
+                   the maintainer, 2026-10-26: "just flag it with how unprofitable and I
+                   will make the final design." #}
+                <p class="muted" style="margin: 2px 0 6px;">
+                    {{ economics_note(economics.get(item.product_type_id),
+                                      item.remaining or 1) }}
+                </p>
+
+                {# Invented copies this target doesn't reach. Both halves
+                   deliberately: the idle copies each cost an invention attempt
+                   to make, and using them costs an install each -- so this is
+                   an opportunity AND a bill, and showing only the first would
+                   be nagging (the maintainer, 2026-10-26). The Target box below is how
+                   you act on it. #}
+                {% if item.idle_copies %}
+                {% set idle = item.idle_copies %}
+                <p class="muted" style="margin: 2px 0 8px;"
+                   title="Copies you already invented that this target won't use. A job can't span two copies, so each idle copy is one more install if you decide to build it out. Counted at the same material efficiency as the step above, and ignoring copies already sitting in a job.">
+                    {{ "{:,}".format(idle.copies) }} cop{{ "y" if idle.copies == 1 else "ies" }}
+                    in hand &mdash; {{ "{:,}".format(idle.surplus_runs) }}
+                    run{{ "" if idle.surplus_runs == 1 else "s" }} beyond this target,
+                    {{ "{:,}".format(idle.surplus_jobs) }} more
+                    install{{ "" if idle.surplus_jobs == 1 else "s" }} to use
+                    {{ "it" if idle.surplus_copies == 1 else "them" }}.
+                </p>
+                {% endif %}
+
+                {% if item.steps %}
+                {% for step in item.steps %}
+                <div class="step">
+                    <span class="act">{{ step.activity_label }}</span>
+                    <span>{{ step.detail }}</span>
+                    {# How many separate INSTALLS that really is. A job can't
+                       span two copies, so twelve 1-run copies is twelve trips
+                       to the industry window where one 12-run copy is one --
+                       and this line quoted runs for months as though they were
+                       free of that (the maintainer, 2026-10-25). Absent, not zero, when
+                       it can't be worked out. #}
+                    {% if step.job_count_detail %}
+                    <span class="{{ 'bad' if step.job_count.blocked or step.job_count.short_by
+                                    else 'muted' }}"
+                          title="A job runs on ONE blueprint copy and can't span two, so the number of installs depends on how your runs are spread across copies -- not just how many runs there are. Counted at the same material efficiency this step's materials are priced at, and ignoring copies already sitting in a job.">&middot;
+                        {{ step.job_count_detail }}</span>
+                    {% endif %}
+                    {# One click from a plan step to EVE's Multibuy (the maintainer,
+                       2026-10-25: "I want to be able to just click next to each
+                       section and paste it into eve to buy"). No table -- the
+                       quantities live in an inert JSON block and only the
+                       clipboard ever sees them.
+
+                       to_buy is net of stock already shared out across the
+                       WHOLE plan, in plan order, so two lines wanting the same
+                       mineral don't both claim it. See get_plan's docstring.
+
+                       Only rendered when there is something left to buy: a
+                       button that copies nothing is worse than no button. #}
+                    {% if step.to_buy_count %}
+                    <script type="application/json"
+                            id="plan-step-{{ item.id }}-{{ loop.index }}">{{ step.materials | tojson }}</script>
+                    <button type="button" class="action-btn"
+                            style="padding: 2px 8px; font-size: 0.8em;"
+                            onclick="copyShoppingList('plan-step-{{ item.id }}-{{ loop.index }}', this, 'plan')"
+                            title="Copies the {{ step.to_buy_count }} material(s) this {{ step.activity_label | lower }} step still needs, as Name&#9;Quantity -- paste straight into EVE's Multibuy. Already net of stock you hold, shared out across every line on this plan.">Copy to buy</button>
+                    {% endif %}
+                    {% if step.suggested %}
+                    <span class="who">&rarr; {{ step.suggested.name }}</span>
+                    <span class="muted">({{ step.suggested.reason }})</span>
+                    {% else %}
+                    <span class="bad">no character can run this yet</span>
+                    <span class="muted">{% if step.candidates %}{{ step.candidates[0].name }}
+                        {{ step.candidates[0].reason }}{% endif %}</span>
+                    {% endif %}
+                </div>
+                {% endfor %}
+                {% elif item.complete %}
+                {# Says what archiving is FOR, because it looks like it ought to matter
+                   more than it does: a finished line already reserves no material and
+                   no longer hides its product from the running-low panel (see
+                   build_plan.open_plan_products). The maintainer, 2026-10-26, asked exactly
+                   this -- save, archive or delete? -- and the page should answer it
+                   where the question comes up. #}
+                <p class="muted" style="margin: 4px 0 0;">Done &mdash; archive it to clear it off
+                    this list. Nothing else depends on it: a finished line already reserves no
+                    material, and its product can be suggested under "running low" again
+                    whether you archive it or not.</p>
+                {% endif %}
+
+                <form method="post" action="/plan/update" class="inline-form" style="margin-top: 10px;">
+                    <input type="hidden" name="item_id" value="{{ item.id }}">
+                    {% if show_archived %}<input type="hidden" name="archived" value="1">{% endif %}
+                    {# Where this gets built. Defaults to the last place this
+                       product was actually made; material is then counted only
+                       at that station, so the copy button doesn't credit
+                       minerals sitting in another region. "Wherever" keeps the
+                       old pooled behaviour and is the honest option for
+                       something never built. #}
+                    {% if build_locations %}
+                    <label class="muted">Station
+                        <select name="build_location_id"
+                                title="Material is counted only at this station, so what the copy button tells you to buy is what you'd actually be short of there. Defaults to the last place you built this.">
+                            <option value="">Wherever I own it</option>
+                            {% for loc in build_locations %}
+                            <option value="{{ loc.location_id }}"
+                                    {{ "selected" if loc.location_id == item.effective_location_id else "" }}>
+                                {{ loc.name }}{% if loc.built_here %} &middot; built here{% endif %}
+                            </option>
+                            {% endfor %}
+                        </select>
+                    </label>
+                    {% if item.location_is_default and item.effective_location_id %}
+                    <span class="muted" style="font-size: 0.85em;">(from where you last built it)</span>
+                    {% endif %}
+                    {% endif %}
+                    <label class="muted">Target
+                        <input type="number" name="target_quantity" min="1" value="{{ item.target_quantity }}">
+                    </label>
+                    <label class="muted" title="Units you already have that no job in the window explains -- built before you added this line, or bought.">Already have
+                        <input type="number" name="quantity_offset" value="{{ item.quantity_offset }}">
+                    </label>
+                    <button type="submit" class="action-btn">Save</button>
+                    <button type="submit" name="action" value="{{ 'unarchive' if item.archived_at else 'archive' }}"
+                            class="action-btn">{{ 'Restore' if item.archived_at else 'Archive' }}</button>
+                    <button type="submit" name="action" value="delete" class="action-btn">Delete</button>
+                </form>
+            </div>
+            {% endfor %}
+            {% endif %}
+
+            <p class="muted" style="margin-top: 14px;">
+                {% if show_archived %}<a href="/plan">Hide archived</a>
+                {% else %}<a href="/plan?archived=1">Show archived</a>{% endif %}
+            </p>
+            <form method="post" action="/plan/cover_days" class="inline-form">
+                <label class="muted" title="How many days of sales a restock aims to put back. Lower is safer in a volatile market -- you rebuild more often but hold less stock.">Restock back to
+                    <input type="number" name="target_cover_days" min="1" max="365"
+                           value="{{ target_cover_days | int }}"> days of stock
+                </label>
+                <button type="submit" class="action-btn">Save</button>
+            </form>
+        </div>
+
+        <script>
+        // The datalist gives names; the form needs the type_id behind the
+        // chosen name. Resolved on submit rather than on every keystroke so
+        // a half-typed name doesn't keep clearing the hidden field.
+        (function () {
+            const display = document.getElementById('product_display');
+            const hidden = document.getElementById('product_type_id');
+            const onlyBuildable = document.getElementById('only-buildable');
+            function activeList() {
+                return document.getElementById(display.getAttribute('list'));
+            }
+            // The full list is half a megabyte of options, so it is fetched
+            // rather than shipped on every page load.
+            onlyBuildable.addEventListener('change', function () {
+                window.location = onlyBuildable.checked ? '/plan' : '/plan?all=1';
+            });
+            function resolve() {
+                const match = Array.from(activeList().options).find(o => o.value === display.value);
+                hidden.value = match ? match.dataset.typeId : '';
+                return !!match;
+            }
+            display.form.addEventListener('submit', function (event) {
+                if (!resolve()) {
+                    event.preventDefault();
+                    display.setCustomValidity('Pick an item from the list');
+                    display.reportValidity();
+                    setTimeout(() => display.setCustomValidity(''), 1500);
+                }
+            });
+        })();
+        </script>
+{% endblock %}

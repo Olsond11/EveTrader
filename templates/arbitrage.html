@@ -1,0 +1,1184 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info with context %}
+{% block title %}Regional Arbitrage Scanner{% endblock %}
+{% block extra_style %}
+        .action-btn {
+            display: inline-block;
+            padding: 10px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            text-decoration: none;
+            font-weight: 600;
+        }
+        .row-action-btn {
+            padding: 5px 9px;
+            border-radius: 6px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            font-weight: 600;
+            font-size: 12px;
+            cursor: pointer;
+        }
+        .row-action-btn:disabled { opacity: 0.6; cursor: default; }
+        .station-link {
+            background: none;
+            border: none;
+            padding: 0;
+            color: var(--accent);
+            text-decoration: underline;
+            cursor: pointer;
+            font-size: 13px;
+            text-align: left;
+            white-space: normal;
+            word-break: break-word;
+        }
+        .station-link:disabled { opacity: 0.6; cursor: default; text-decoration: none; }
+        .panel {
+            background: rgba(var(--panel-rgb), 0.95);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            padding: 18px;
+            margin-bottom: 28px;
+        }
+        /* The outbound/inbound tables grew from 6 columns to 12 (m3/Unit,
+           Total m3, Buy At, Sell At, Jumps, Profit/Jump were added) once
+           station links, volumes, and jump distance were added. Two of
+           those side-by-side in a flex row (the old layout) no longer
+           have enough room -- each table was being crushed into
+           ~300-460px, forcing every numeric column and both action
+           buttons to wrap onto multiple lines inside cells that were
+           also shrinking, which is what read as "overlapping / garbled"
+           in the screenshot. Stacking outbound above inbound (full panel
+           width each) gives the wide table enough room; overflow-x + a
+           table min-width are kept as a fallback for narrow browser
+           windows so it scrolls instead of squeezing. */
+        .columns { display: flex; flex-direction: column; gap: 24px; }
+        .column { width: 100%; overflow-x: auto; }
+        table { border-collapse: collapse; width: 100%; min-width: 920px; }
+        th, td { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; vertical-align: top; }
+        th:first-child, td:first-child { text-align: left; white-space: normal; }
+        .hub-section {
+            margin-top: 28px;
+            border-top: 2px solid var(--line);
+            padding-top: 18px;
+        }
+        form {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 12px;
+        }
+        /* The scan form is a flex-wrap row of loose children, so a label and
+           the control it names are two independent flex items and a wrap can
+           land BETWEEN them -- which it started doing the moment the exit /
+           budget / days controls were added (2026-10-05), leaving "Min profit
+           margin (%)" stranded at the end of one line with its box on the
+           next. Pairing them in one inline-flex item makes that impossible
+           however many controls this row grows. */
+        .field {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+        }
+        select, input {
+            background: var(--panel-alt);
+            color: var(--text);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 9px 10px;
+        }
+        .note { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+        .muted { color: var(--muted); font-size: 13px; }
+        .good { color: var(--good); font-weight: bold; }
+        .bad { color: var(--bad); font-weight: bold; }
+        .sell { color: var(--bad); }
+        .cache-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 14px;
+            margin: -4px 0 18px;
+            border-radius: 999px;
+            font-size: 13px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--muted);
+        }
+        .cache-badge .cache-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--muted);
+            flex-shrink: 0;
+        }
+        .cache-badge strong { color: var(--text); }
+        .cache-badge.fresh {
+            border-color: var(--accent);
+            background: rgba(84, 208, 255, 0.12);
+            color: var(--text);
+        }
+        .cache-badge.fresh .cache-dot { background: var(--good); box-shadow: 0 0 6px var(--good); }
+        .cache-badge.expired {
+            border-color: var(--bad);
+            background: rgba(255, 107, 107, 0.1);
+            color: var(--text);
+        }
+        .cache-badge.expired .cache-dot { background: var(--bad); }
+        .buy { color: var(--good); }
+        .sec-badge {
+            display: inline-block;
+            min-width: 26px;
+            padding: 1px 5px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: 700;
+            text-align: center;
+            margin-right: 6px;
+        }
+        .sec-high { background: rgba(87, 217, 139, 0.18); color: var(--good); }
+        .sec-low { background: rgba(255, 184, 92, 0.18); color: var(--warn); }
+        .sec-null { background: rgba(255, 107, 107, 0.18); color: var(--bad); }
+        .sec-unknown { background: rgba(158, 178, 209, 0.18); color: var(--muted); }
+        /* Click-to-expand "compare all hubs" sub-row on a scanner result --
+           same idea as the Market tab's best-price-by-hub table, folded
+           into the scanner so you don't have to leave the page to see it. */
+        .hub-compare-row { display: none; }
+        .hub-compare-row.visible { display: table-row; }
+        .hub-compare-row td { background: rgba(var(--bg-rgb), 0.5); white-space: normal; }
+        .hub-compare-wrap { padding: 4px 0; }
+        .hub-compare-wrap table { min-width: 0; width: auto; max-width: 640px; }
+        .hub-compare-wrap th, .hub-compare-wrap td { padding: 6px 10px; font-size: 13px; }
+        /* Click-to-sort column headers (see makeSortable() below) -- the
+           cursor/title are set inline by JS per-header (so the
+           non-sortable "Actions" column stays a plain default cursor),
+           this just styles the little direction arrow appended to
+           whichever header is currently the active sort column. */
+        th.sort-asc::after { content: " \25B2"; font-size: 10px; }
+        th.sort-desc::after { content: " \25BC"; font-size: 10px; }
+        .progress-wrap {
+            margin: 18px 0 12px;
+            display: none;
+        }
+        .progress-wrap.visible { display: block; }
+        .progress-bar {
+            width: 100%;
+            height: 10px;
+            background: rgba(var(--track-rgb), 0.08);
+            border-radius: 999px;
+            overflow: hidden;
+            border: 1px solid var(--line);
+        }
+        .progress-fill {
+            width: 0%;
+            height: 100%;
+            background: linear-gradient(90deg, var(--accent), var(--good));
+            transition: width 0.35s ease;
+        }
+        .progress-meta {
+            margin-top: 8px;
+            display: flex;
+            justify-content: space-between;
+            gap: 12px;
+            color: var(--muted);
+            font-size: 13px;
+        }
+        /* Route alerts -- docked to the side of the main content instead of
+           sitting at the top of it, so a growing alert list doesn't keep
+           pushing the scan form and results further down the page.
+           page-layout is a real flex row (sidebar as a flex item, main
+           .panel as the flex:1 remainder), NOT a position:fixed overlay
+           measured against .wrap's width -- that earlier approach required
+           .route-alerts-sidebar's "right" offset to be kept in sync with
+           .wrap's max-width by hand, and the two would silently drift out
+           of sync (and the sidebar could overlap the main content) on any
+           viewport width where the margin math didn't work out. A flex
+           layout can't overlap its own columns by construction, so
+           widening .wrap above needs no matching change here. */
+        .page-layout {
+            display: flex;
+            align-items: flex-start;
+            gap: 20px;
+        }
+        .page-layout > .panel { flex: 1 1 auto; min-width: 0; }
+        .route-alerts-sidebar {
+            flex: 0 0 300px;
+            width: 300px;
+            position: sticky;
+            top: 20px;
+            max-height: calc(100vh - 40px);
+            overflow-y: auto;
+            /* Collapsed by default -- shown (via JS) only once it actually
+               has alert cards in it, so an empty sidebar doesn't reserve a
+               300px-wide gap next to the main content. */
+            display: none;
+        }
+        .route-alerts-sidebar.visible { display: block; }
+        .route-alerts-sidebar h2 { margin-top: 0; font-size: 1rem; }
+        .route-alerts-sidebar .alert-card {
+            margin-bottom: 10px;
+            padding: 10px 14px;
+            font-size: 13px;
+        }
+        @media (max-width: 1100px) {
+            .page-layout { flex-direction: column; }
+            .route-alerts-sidebar {
+                position: static;
+                width: 100%;
+                max-height: none;
+                margin-bottom: 20px;
+            }
+        }
+{% endblock %}
+{% block content %}
+        <div class="page-layout">
+        {% if alerts %}
+        <div class="panel route-alerts-sidebar visible" id="static-route-alerts">
+            <h2>Route alerts</h2>
+            {% for alert in alerts %}
+            <div class="panel alert-card">
+                <strong>{{ alert.item_name }}</strong>
+                <div>{{ alert.origin_hub }} → {{ alert.destination_hub }} ({{ alert.direction }})</div>
+                <div>{{ "{:,.2f}".format(alert.net_profit) }} ISK net · {{ "{:,.2f}".format(alert.profit_per_m3) }} ISK/m³</div>
+            </div>
+            {% endfor %}
+        </div>
+        {% endif %}
+
+        <div id="alert-container" class="route-alerts-sidebar"></div>
+
+        <div class="panel">
+            <h1>Trade Hub Arbitrage Scanner</h1>
+
+            <form method="POST" action="/arbitrage/scan" id="arbitrage-scan-form">
+                <label for="origin_hub">Starting hub:</label>
+                <select id="origin_hub" name="origin_hub">
+                    {% for hub in hub_names %}
+                    <option value="{{ hub }}" {% if hub == origin_hub %}selected{% endif %}>{{ hub }}</option>
+                    {% endfor %}
+                </select>
+
+                <span class="field">
+                <label for="cargo_m3">Cargo space (m&sup3;):</label>
+                    <input type="number" id="cargo_m3" name="cargo_m3" value="{{ cargo_m3 }}" min="1" step="1">
+                </span>
+
+                <label for="cargo_profile" title="Cargo capacity varies a lot by what you're actually flying. Pick a saved ship or a hull preset to fill in the number above, or Custom to type it by hand. Preset numbers use your synced skills when known (falling back to the stock hull number otherwise) -- adjust the number after picking one if your actual fit carries more (expanders/rigs aren't accounted for). Specialized-hold ships (Kryos/Epithal/Miasmos) also restrict the scan to just what that hold can carry. Manage your saved ships below.">Ship:</label>
+                <select id="cargo_profile">
+                    <option value="custom" {% if selected_cargo_profile_id is none and not selected_hold_key %}selected{% endif %}>Custom...</option>
+                    {% if cargo_profiles %}
+                    <optgroup label="Your ships">
+                        {% for profile in cargo_profiles %}
+                        <option value="{{ profile.id }}" data-m3="{{ profile.cargo_m3 }}" {% if selected_cargo_profile_id == profile.id %}selected{% endif %}>{{ profile.name }} ({{ "{:,.0f}".format(profile.cargo_m3) }} m&sup3;)</option>
+                        {% endfor %}
+                    </optgroup>
+                    {% endif %}
+                    {% for faction, ships in ship_cargo_presets.items() %}
+                    <optgroup label="{{ faction }} haulers">
+                        {% for ship_name, info in ships.items() %}
+                        <option value="preset:{{ faction }}:{{ ship_name }}" data-m3="{{ info.m3 }}"
+                            {% if selected_cargo_profile_id is none and not selected_hold_key and cargo_m3 == info.m3 %}selected{% endif %}>
+                            {{ ship_name }} ({{ "{:,.0f}".format(info.m3) }} m&sup3;{% if not info.skill_name %}, no skill bonus{% elif info.skill_level is none %}, stock -- sync skills for your real capacity{% else %}, {{ info.skill_name }} {{ info.skill_level }}{% endif %})
+                        </option>
+                        {% endfor %}
+                    </optgroup>
+                    {% endfor %}
+                    {% for faction, holds in hold_presets.items() %}
+                    <optgroup label="{{ faction }} specialized haulers (restricts scan to matching cargo)">
+                        {% for hold in holds %}
+                        <option value="hold:{{ hold.key }}" data-m3="{{ hold.m3 }}" data-categories="{{ hold.category_names | join(',') }}"
+                            {% if selected_hold_key == hold.key %}selected{% endif %}>
+                            {{ hold.ship }} -- {{ hold.hold_name }} ({{ "{:,.0f}".format(hold.m3) }} m&sup3;{% if hold.skill_level is none %}, stock{% else %}, {{ hold.skill_name }} {{ hold.skill_level }}{% endif %})
+                        </option>
+                        {% endfor %}
+                    </optgroup>
+                    {% endfor %}
+                </select>
+                <input type="hidden" id="hold_category_names" name="hold_category_names" value="{{ selected_hold_category_names_csv }}">
+                <span id="hold-restriction-note" class="note" style="display: {% if selected_hold_key %}inline{% else %}none{% endif %};">Scan will be restricted to this hold's cargo category.</span>
+
+                <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;"
+                    title="Pay a third-party courier/freight service to move this trade instead of hauling it yourself. Removes the cargo-space cap above entirely -- trade size is then limited only by how deep the order books actually go on both ends -- and charges a flat freight fee (same base-fee + %-of-cargo-value model already used for Production's material hauling) against each route's profit instead. Results also show recent average daily trade volume at both hubs, since a bulk freight run isn't capped by what fits in a hold, only by whether the market can realistically absorb/resupply that much.">
+                    <input type="checkbox" id="freight_mode" name="freight_mode" {% if freight_mode %}checked{% endif %} style="cursor: pointer;">
+                    <span>Use freight service (pay to haul, no cargo cap)</span>
+                </label>
+                <span id="freight-mode-note" class="note" style="display: {% if freight_mode %}inline{% else %}none{% endif %};">Cargo space above is ignored -- routes are capped only by order-book depth, and a freight fee is subtracted from profit instead.</span>
+
+                <span class="field">
+                <label for="exit_mode" title="How the cargo turns back into ISK at the far end. &quot;Sell order&quot; assumes you LIST it just under the destination's best ask and wait -- the regional premium is the whole point of hauling, and it's what a sell order captures. &quot;Instant&quot; assumes you dump straight into whatever buy orders already rest there: faster, no waiting, and always the worse price, because you're buying at the ask and selling at the bid.">Exit at destination:</label>
+                <select id="exit_mode" name="exit_mode">
+                    <option value="sell_order" {% if exit_mode != "instant" %}selected{% endif %}>Sell order (list it, undercut the best ask)</option>
+                    <option value="instant" {% if exit_mode == "instant" %}selected{% endif %}>Instant (dump into existing buy orders)</option>
+                </select>
+                </span>
+
+                <span class="field">
+                <label for="isk_budget" title="The most ISK a single route may tie up. Each trade is sized down to what this buys, walking the origin's sell book cheapest-first -- so the units, profit and margin shown all describe a trade you could actually pay for. 0 means no limit.">Budget (ISK, 0 = no limit):</label>
+                    <input type="number" id="isk_budget" name="isk_budget" value="{{ "%.0f"|format(isk_budget or 0) }}" min="0" step="1000000">
+                </span>
+
+                <span class="field">
+                <label for="max_units_days_of_volume" title="Caps how much a single route may buy: this many days of what the DESTINATION actually trades of that item. The trade is then priced at that smaller size rather than scaled down from a bigger one, and an item the hub doesn't trade at all drops out instead of appearing as a huge, slow position. Optimistic on purpose -- it assumes you capture the hub's whole daily turnover, when you're really sharing it with every other seller. 0 removes the cap and sizes purely by cargo and budget. Only applies to a sell-order exit.">Size to days of sales:</label>
+                    <input type="number" id="max_units_days_of_volume" name="max_units_days_of_volume" value="{{ "%.0f"|format(max_units_days_of_volume or 0) }}" min="0" step="1">
+                </span>
+
+                <span class="field">
+                <label for="min_profit_margin_pct">Min profit margin (%):</label>
+                    <input type="number" id="min_profit_margin_pct" name="min_profit_margin_pct" value="{{ min_profit_margin_pct }}" min="0" step="0.1">
+                </span>
+
+                <button type="submit" class="action-btn">Run Scan</button>
+            </form>
+
+            <div id="cache-countdown" class="cache-badge"
+                data-has-data="{{ 'true' if hub_cache_status.has_data else 'false' }}"
+                data-seconds-remaining="{{ hub_cache_status.seconds_remaining }}"
+                data-ttl-seconds="{{ hub_cache_status.ttl_seconds }}"><span class="cache-dot"></span><span class="cache-badge-text"></span></div>
+
+            {% if skill_characters %}
+            <form method="POST" action="/settings/character" style="margin: 8px 0; display: flex; align-items: center; gap: 8px;">
+                <label for="skill_character_id" title="Ship presets in the dropdown above (Gallente Hauler / Transport Ships / Freighter cargo bonuses) are computed from this character's trained skills. Only matters once you've got more than one character synced -- each can have a different trained level for the same skill.">Skills from:</label>
+                <select id="skill_character_id" name="character_id" onchange="this.form.submit()">
+                    {% for character in skill_characters %}
+                    <option value="{{ character.character_id }}" {% if character.character_id == selected_skill_character_id %}selected{% endif %}>{{ character.name }}{% if character.is_primary %} (primary){% endif %}</option>
+                    {% endfor %}
+                </select>
+            </form>
+            {% endif %}
+
+            <details style="margin: 8px 0 16px;" {% if not cargo_profiles %}open{% endif %}>
+                <summary style="cursor: pointer; color: var(--accent); font-weight: 600;">{% if not cargo_profiles %}Manage ships -- add your first one below{% else %}Manage ships{% endif %}</summary>
+                <div style="margin-top: 8px; padding: 12px; background: rgba(84, 208, 255, 0.1); border: 1px solid var(--accent); border-radius: 8px;">
+                    <p class="note" style="margin: 0 0 8px;">Save a cargo capacity under a name (e.g. your hauler's fit, or "Freighter") so it shows up in the Ship dropdown above instead of retyping the number every time you switch ships.</p>
+                    
+                    {% if cargo_profiles %}
+                    <ul style="list-style: none; padding: 0; margin: 0 0 12px; display: flex; flex-direction: column; gap: 4px;">
+                        {% for profile in cargo_profiles %}
+                        <li style="display: flex; align-items: center; gap: 8px;">
+                            <span>{{ profile.name }} -- {{ "{:,.0f}".format(profile.cargo_m3) }} m&sup3;</span>
+                            <form method="POST" action="/cargo-profiles/delete/{{ profile.id }}" style="display: inline;">
+                                <button type="submit" style="background: none; border: none; color: var(--accent); cursor: pointer; text-decoration: underline; padding: 0; font-size: inherit;">remove</button>
+                            </form>
+                        </li>
+                        {% endfor %}
+                    </ul>
+                    {% endif %}
+                    <form method="POST" action="/cargo-profiles/add" style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center;">
+                        <input type="text" name="name" placeholder="Name (e.g. Badger)" required maxlength="60">
+                        <input type="number" name="cargo_m3" placeholder="Cargo m&sup3;" min="1" step="1" required>
+                        <button type="submit" class="action-btn">Save ship</button>
+                    </form>
+                </div>
+            </details>
+
+            <div style="margin: 16px 0; padding: 12px; background: rgba(84, 208, 255, 0.1); border: 1px solid var(--accent); border-radius: 8px;">
+                <p style="margin: 0 0 8px; font-weight: 600; color: var(--accent);">Liquidity thresholds (advanced): {% call info("the liquidity thresholds") %}
+"Market liquidity" runs BEFORE the margin filter above and decides which items are even considered -- Loose lets thinner-traded items (like modules, which typically have fewer standing orders than bulk goods) show up; Strict cuts down to results you can more safely fill. "Min trade size to show" runs AFTER a route is found, and hides any result too small to be worth the trip regardless of how liquid the item's market is in general.
+{% endcall %}</p>
+                
+                <form id="liquidity-select-form" style="display: flex; flex-wrap: wrap; gap: 16px; align-items: center;">
+                    <span style="display: flex; align-items: center; gap: 8px;">
+                        <label for="liquidity_preset" title="How deep an item's order book has to be (order count + ISK value resting on it) before it's even considered a candidate, at a glance instead of as raw numbers. Loose shows more, including thinner markets typical of modules; Strict shows fewer, only the safely-fillable ones. Pick Custom to set the raw order-count/ISK-depth numbers by hand.">Market liquidity:</label>
+                        <select id="liquidity_preset" name="liquidity_preset">
+                            {% for preset_name, preset in liquidity_presets.items() %}
+                            <option value="{{ preset_name }}" {% if preset_name == selected_liquidity_preset %}selected{% endif %}>{{ preset.label }}</option>
+                            {% endfor %}
+                            <option value="custom" {% if selected_liquidity_preset == 'custom' %}selected{% endif %}>Custom...</option>
+                        </select>
+                    </span>
+                    <span id="liquidity-custom-fields" style="display: none; flex-wrap: wrap; gap: 16px; align-items: center;">
+                        <span style="display: flex; align-items: center; gap: 8px;">
+                            <label for="min_order_count" title="How many standing orders (on whichever side matters for that leg -- sell orders when buying, buy orders when selling) must be resting on an item's book at a hub before it's even considered a candidate. Screens out items propped up by a single stale order that's sat untouched for weeks.">Min orders/side:</label>
+                            <input type="number" id="min_order_count" name="min_order_count" value="{{ min_order_count }}" min="0" step="1">
+                        </span>
+                        <span style="display: flex; align-items: center; gap: 8px;">
+                            <label for="min_isk_depth" title="The combined ISK value resting on that relevant side at a hub (price x remaining volume, summed across every order on that side) before an item is considered liquid enough to scan at all. This measures how much money is sitting on the book -- not how much of it YOU could actually trade -- so it's a first, cheap screen for &quot;is this item worth looking at&quot;, applied per hub before any specific route or cargo size is even considered.">Min ISK depth/side:</label>
+                            <input type="number" id="min_isk_depth" name="min_isk_depth" value="{{ min_isk_depth }}" min="0" step="50000">
+                        </span>
+                    </span>
+                    <span style="display: flex; align-items: center; gap: 8px;">
+                        <label for="min_fill_value_isk" title="After a candidate route is scored, this is the minimum ISK value YOUR OWN run would actually buy and sell -- capped by your cargo space and by both hubs' real order-book depth, not just the item's resting total. This is the one that scales with what you can personally move: a deep, liquid item can still get filtered out here if your cargo hold is too small to carry enough of it to clear this bar.">Min trade size to show (ISK):</label>
+                        <input type="number" id="min_fill_value_isk" name="min_fill_value_isk" value="{{ min_fill_value_isk }}" min="0" step="50000">
+                    </span>
+                </form>
+            </div>
+
+            <div style="margin: 16px 0; padding: 12px; background: rgba(84, 208, 255, 0.1); border: 1px solid var(--accent); border-radius: 8px;">
+                <p style="margin: 0 0 8px; font-weight: 600; color: var(--accent);">Select destination hubs:</p>
+                <form id="hub-select-form" style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center;">
+                    {% for hub in all_hubs %}
+                    <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+                        <input type="checkbox" name="target_hubs" value="{{ hub }}"
+                            {% if hub in selected_target_hubs %}checked{% endif %}
+                            style="cursor: pointer;">
+                        <span>{{ hub }}</span>
+                    </label>
+                    {% endfor %}
+                </form>
+            </div>
+
+            <div style="margin: 16px 0; padding: 12px; background: rgba(84, 208, 255, 0.1); border: 1px solid var(--accent); border-radius: 8px;">
+                <p style="margin: 0 0 8px; font-weight: 600; color: var(--accent);">Allowed route security: {% call info("the route security filter") %}
+A route is only shown if BOTH its buy and sell station are in one of the checked security levels. Stations we couldn't resolve (mostly player structures) are always shown, since we can't tell which bucket they'd belong in.
+{% endcall %}</p>
+                
+                <form id="security-select-form" style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center;">
+                    {% for level in all_security_levels %}
+                    <label style="display: flex; align-items: center; gap: 6px; cursor: pointer;">
+                        <input type="checkbox" name="security_levels" value="{{ level }}"
+                            {% if level in selected_security_levels %}checked{% endif %}
+                            style="cursor: pointer;">
+                        <span class="sec-badge sec-{{ level }}">{{ level|capitalize }}-sec</span>
+                    </label>
+                    {% endfor %}
+                </form>
+            </div>
+
+            <div id="scan-progress" class="progress-wrap {% if scan_progress.status == 'running' or scan_progress.status == 'done' %}visible{% endif %}">
+                <div class="progress-bar">
+                    <div id="scan-progress-fill" class="progress-fill" style="width: 0%;"></div>
+                </div>
+                <div class="progress-meta">
+                    <span>
+                        <span id="scan-progress-message">{{ scan_progress.message }}</span>
+                        <!-- Always rendered (never conditionally, unlike the two
+                             mutually-exclusive id="scan-progress-work" spans this used to
+                             be split into. The live poll loop below captures this element
+                             ONCE via getElementById at script load and keeps writing into
+                             that same reference for the rest of the page's life -- when
+                             this only existed conditionally (rendered only if the page
+                             happened to load mid-scan with hub_total/total_steps already
+                             set), a page loaded from a fresh/idle state (the common case:
+                             nothing has scanned yet this session) got neither span, so the
+                             cached reference was null FOREVER, and a scan started from that
+                             page could never show its "X/Y hubs" or "N/M steps" detail even
+                             once the live poll data had it. Keeping one always-present span
+                             and letting JS own both its visibility (empty string when there's
+                             nothing to show) and content fixes that for every case, not just
+                             the one this page happened to render for first.
+                        -->
+                        <span id="scan-progress-work">{% if scan_progress.hub_total %} · {{ scan_progress.hub_done }}/{{ scan_progress.hub_total }} hubs{% elif scan_progress.total_steps %} · {{ scan_progress.completed_steps }}/{{ scan_progress.total_steps }}{% endif %}</span>
+                    </span>
+                    <span>
+                        <span id="scan-progress-percent">{{ scan_progress.percent }}%</span>
+                        <span> · ETA </span>
+                        <span id="scan-progress-eta">{{ scan_progress.eta_seconds }}s</span>
+                    </span>
+                </div>
+            </div>
+
+            <div id="live-results"></div>
+
+            {% if results_by_hub is none %}
+                <p class="note">Pick a starting hub and run the scanner to compare each route against the major trade hubs.</p>
+            {% else %}
+                {% for hub_name, data in results_by_hub.items() %}
+                <div class="hub-section">
+                    <h2>{{ origin_hub }} &harr; {{ hub_name }}</h2>
+                    <div class="columns">
+                        <div class="column">
+                            <h3>Best: {{ origin_hub }} &rarr; {{ hub_name }}</h3>
+                            {% if data.outbound_total and data.outbound_total > data.outbound|length %}
+                            <p class="note" style="margin: 0 0 8px;">Showing top {{ data.outbound|length }} of {{ data.outbound_total }} found</p>
+                            {% endif %}
+                            <table>
+                                <tr><th>Item</th><th>Units</th><th title="What this trade ties up: the ISK you'd spend buying the cargo at the origin, walking its sell book.">ISK In</th><th>Net Profit</th><th>Margin</th>{% if freight_mode %}<th>Freight Fee</th>{% endif %}{% if exit_mode != "instant" %}<th title="How long the whole position would take to clear at the destination's recent daily traded volume. &quot;--&quot; means that item has no trade history there, not that it sells instantly.">Days to Sell</th>{% endif %}<th>Profit/m&sup3;</th><th>Jumps</th><th>Profit/Jump</th><th>m&sup3;/Unit</th><th>Total m&sup3;</th>{% if freight_mode %}<th>Buy Hub Vol/day</th><th>Sell Hub Vol/day</th>{% endif %}<th>Buy At</th><th>Sell At</th><th>Actions</th></tr>
+                                {% for r in data.outbound %}
+                                {% set row_id = hub_name ~ '-outbound-' ~ loop.index0 %}
+                                <tr>
+                                    <td>{{ r.name }}</td>
+                                    <td>{{ r.max_units }}</td>
+                                    <td>{{ "{:,.0f}".format(r.capital_required) if r.capital_required is not none else "--" }}</td>
+                                    <td>{{ "{:,.2f}".format(r.net_profit) }}</td>
+                                    <td>{{ "{:.1f}%".format(r.profit_margin * 100) }}</td>
+                                    {% if freight_mode %}<td>{{ "{:,.2f}".format(r.freight_fee) if r.freight_fee is not none else "--" }}</td>{% endif %}
+                                    {% if exit_mode != "instant" %}<td>{{ "{:,.1f}".format(r.days_to_sell) if r.days_to_sell is not none else "--" }}</td>{% endif %}
+                                    <td>{{ "{:,.2f}".format(r.profit_per_m3) }}</td>
+                                    <td>{{ r.jumps if r.jumps is not none else "--" }}</td>
+                                    <td>{{ "{:,.2f}".format(r.profit_per_jump) if r.profit_per_jump is not none else "--" }}</td>
+                                    <td>{{ "{:,.2f}".format(r.volume_per_unit) }}</td>
+                                    <td>{{ "{:,.0f}".format(r.total_m3) }}</td>
+                                    {% if freight_mode %}
+                                    <td>{{ "{:,.1f}".format(r.buy_hub_daily_volume) if r.buy_hub_daily_volume is not none else "--" }}</td>
+                                    <td>{{ "{:,.1f}".format(r.sell_hub_daily_volume) if r.sell_hub_daily_volume is not none else "--" }}</td>
+                                    {% endif %}
+                                    <td class="muted">
+                                        <span class="sec-badge sec-{{ r.buy_security_label }}">{{ "%.1f"|format(r.buy_security) if r.buy_security is not none else "?" }}</span>
+                                        {% if r.buy_location_id %}<button type="button" class="station-link" onclick="setWaypoint({{ r.buy_location_id }}, this)">{{ r.buy_station }}</button>{% else %}{{ r.buy_station }}{% endif %}
+                                    </td>
+                                    <td class="muted">
+                                        <span class="sec-badge sec-{{ r.sell_security_label }}">{{ "%.1f"|format(r.sell_security) if r.sell_security is not none else "?" }}</span>
+                                        {% if r.sell_location_id %}<button type="button" class="station-link" onclick="setWaypoint({{ r.sell_location_id }}, this)">{{ r.sell_station }}</button>{% else %}{{ r.sell_station }}{% endif %}
+                                    </td>
+                                    <td>
+                                        <button type="button" class="row-action-btn" onclick="openInGame({{ r.type_id }}, this)">Open in EVE</button>
+                                        <button type="button" class="row-action-btn" onclick="setRoute({{ r.buy_location_id or 'null' }}, {{ r.sell_location_id or 'null' }}, this)">Set Route</button>
+                                        <button type="button" class="row-action-btn" onclick="toggleHubPrices({{ r.type_id }}, '{{ row_id }}', this)">Hub Prices</button>
+                                    </td>
+                                </tr>
+                                <tr class="hub-compare-row" id="hub-compare-{{ row_id }}">
+                                    <td colspan="{{ 13 + (3 if freight_mode else 0) + (0 if exit_mode == "instant" else 1) }}"><div class="hub-compare-wrap"></div></td>
+                                </tr>
+                                {% endfor %}
+                            </table>
+                        </div>
+                        <div class="column">
+                            <h3>Best: {{ hub_name }} &rarr; {{ origin_hub }}</h3>
+                            {% if data.inbound_total and data.inbound_total > data.inbound|length %}
+                            <p class="note" style="margin: 0 0 8px;">Showing top {{ data.inbound|length }} of {{ data.inbound_total }} found</p>
+                            {% endif %}
+                            <table>
+                                <tr><th>Item</th><th>Units</th><th title="What this trade ties up: the ISK you'd spend buying the cargo at the origin, walking its sell book.">ISK In</th><th>Net Profit</th><th>Margin</th>{% if freight_mode %}<th>Freight Fee</th>{% endif %}{% if exit_mode != "instant" %}<th title="How long the whole position would take to clear at the destination's recent daily traded volume. &quot;--&quot; means that item has no trade history there, not that it sells instantly.">Days to Sell</th>{% endif %}<th>Profit/m&sup3;</th><th>Jumps</th><th>Profit/Jump</th><th>m&sup3;/Unit</th><th>Total m&sup3;</th>{% if freight_mode %}<th>Buy Hub Vol/day</th><th>Sell Hub Vol/day</th>{% endif %}<th>Buy At</th><th>Sell At</th><th>Actions</th></tr>
+                                {% for r in data.inbound %}
+                                {% set row_id = hub_name ~ '-inbound-' ~ loop.index0 %}
+                                <tr>
+                                    <td>{{ r.name }}</td>
+                                    <td>{{ r.max_units }}</td>
+                                    <td>{{ "{:,.0f}".format(r.capital_required) if r.capital_required is not none else "--" }}</td>
+                                    <td>{{ "{:,.2f}".format(r.net_profit) }}</td>
+                                    <td>{{ "{:.1f}%".format(r.profit_margin * 100) }}</td>
+                                    {% if freight_mode %}<td>{{ "{:,.2f}".format(r.freight_fee) if r.freight_fee is not none else "--" }}</td>{% endif %}
+                                    {% if exit_mode != "instant" %}<td>{{ "{:,.1f}".format(r.days_to_sell) if r.days_to_sell is not none else "--" }}</td>{% endif %}
+                                    <td>{{ "{:,.2f}".format(r.profit_per_m3) }}</td>
+                                    <td>{{ r.jumps if r.jumps is not none else "--" }}</td>
+                                    <td>{{ "{:,.2f}".format(r.profit_per_jump) if r.profit_per_jump is not none else "--" }}</td>
+                                    <td>{{ "{:,.2f}".format(r.volume_per_unit) }}</td>
+                                    <td>{{ "{:,.0f}".format(r.total_m3) }}</td>
+                                    {% if freight_mode %}
+                                    <td>{{ "{:,.1f}".format(r.buy_hub_daily_volume) if r.buy_hub_daily_volume is not none else "--" }}</td>
+                                    <td>{{ "{:,.1f}".format(r.sell_hub_daily_volume) if r.sell_hub_daily_volume is not none else "--" }}</td>
+                                    {% endif %}
+                                    <td class="muted">
+                                        <span class="sec-badge sec-{{ r.buy_security_label }}">{{ "%.1f"|format(r.buy_security) if r.buy_security is not none else "?" }}</span>
+                                        {% if r.buy_location_id %}<button type="button" class="station-link" onclick="setWaypoint({{ r.buy_location_id }}, this)">{{ r.buy_station }}</button>{% else %}{{ r.buy_station }}{% endif %}
+                                    </td>
+                                    <td class="muted">
+                                        <span class="sec-badge sec-{{ r.sell_security_label }}">{{ "%.1f"|format(r.sell_security) if r.sell_security is not none else "?" }}</span>
+                                        {% if r.sell_location_id %}<button type="button" class="station-link" onclick="setWaypoint({{ r.sell_location_id }}, this)">{{ r.sell_station }}</button>{% else %}{{ r.sell_station }}{% endif %}
+                                    </td>
+                                    <td>
+                                        <button type="button" class="row-action-btn" onclick="openInGame({{ r.type_id }}, this)">Open in EVE</button>
+                                        <button type="button" class="row-action-btn" onclick="setRoute({{ r.buy_location_id or 'null' }}, {{ r.sell_location_id or 'null' }}, this)">Set Route</button>
+                                        <button type="button" class="row-action-btn" onclick="toggleHubPrices({{ r.type_id }}, '{{ row_id }}', this)">Hub Prices</button>
+                                    </td>
+                                </tr>
+                                <tr class="hub-compare-row" id="hub-compare-{{ row_id }}">
+                                    <td colspan="{{ 13 + (3 if freight_mode else 0) + (0 if exit_mode == "instant" else 1) }}"><div class="hub-compare-wrap"></div></td>
+                                </tr>
+                                {% endfor %}
+                            </table>
+                        </div>
+                    </div>
+                </div>
+                {% endfor %}
+            {% endif %}
+        </div>
+        </div>
+{% endblock %}
+{% block extra_scripts %}
+<script>
+    // ---- HTML-escaping for text built into innerHTML below -----------
+    // Item names come from ESI/SDE (CCP's own catalog, effectively
+    // trusted), but station/structure names do NOT -- a player-owned
+    // Upwell structure's name is set by its owning corp to whatever they
+    // want, and this app's live scan results render buy/sell station
+    // names straight from ESI order data. Building those into innerHTML
+    // via plain string concatenation (as renderResultsByHub's buildRow/
+    // stationCell/secBadge and renderAlerts did) means a structure named
+    // e.g. "<img src=x onerror=...>" would execute as real HTML/JS in
+    // this page the moment a scan surfaced an order sitting there --
+    // escape every piece of dynamic text before it goes into innerHTML,
+    // not just the ones known today to come from player-controlled data.
+    function escapeHtml(value) {
+        return String(value).replace(/[&<>"']/g, function (ch) {
+            switch (ch) {
+                case '&': return '&amp;';
+                case '<': return '&lt;';
+                case '>': return '&gt;';
+                case '"': return '&quot;';
+                case "'": return '&#39;';
+            }
+        });
+    }
+
+    // ---- Market liquidity preset dropdown ----------------------------
+    // Loose/Balanced/Strict/Custom replaces having to pick raw
+    // min_order_count/min_isk_depth numbers out of thin air -- see
+    // market_universe.LIQUIDITY_PRESETS (this object is that same Python
+    // dict, serialized once here so there's one source of truth instead
+    // of hand-duplicated numbers in two languages). Selecting a named
+    // preset writes its values into the (now-hidden) raw inputs and hides
+    // them; selecting "Custom" reveals the raw inputs again so they can
+    // still be hand-tuned exactly as before this dropdown existed. Either
+    // way, the raw inputs are what actually gets submitted -- the
+    // existing liquidity-select-form submit-building code (further down)
+    // reads min_order_count/min_isk_depth by id and doesn't need to know
+    // this dropdown exists at all.
+    const LIQUIDITY_PRESETS = {{ liquidity_presets | tojson }};
+
+    (function () {
+        const presetSelect = document.getElementById('liquidity_preset');
+        const customFields = document.getElementById('liquidity-custom-fields');
+        const orderCountInput = document.getElementById('min_order_count');
+        const iskDepthInput = document.getElementById('min_isk_depth');
+        if (!presetSelect || !customFields || !orderCountInput || !iskDepthInput) return;
+
+        function applyPreset(name) {
+            if (name === 'custom' || !LIQUIDITY_PRESETS[name]) {
+                customFields.style.display = 'flex';
+                return;
+            }
+            customFields.style.display = 'none';
+            orderCountInput.value = LIQUIDITY_PRESETS[name].min_order_count;
+            iskDepthInput.value = LIQUIDITY_PRESETS[name].min_isk_depth;
+        }
+
+        presetSelect.addEventListener('change', function () { applyPreset(this.value); });
+        applyPreset(presetSelect.value);  // set correct initial visibility/values on page load
+    })();
+
+    // ---- Cargo profile ("Ship") dropdown ------------------------------
+    // Fills in the existing cargo_m3 number field. Picking "Custom..." or
+    // a plain (non-hold-restricted) ship/saved profile also CLEARS the
+    // hidden hold_category_names field -- important so that switching
+    // away from a specialized-hold ship after a hold-restricted scan
+    // doesn't leave a stale category restriction silently applied to the
+    // next, supposedly-unrestricted scan. Only options with a
+    // data-categories attribute (the specialized-hold optgroup) set it.
+    // Profiles themselves are managed via the plain POST forms in the
+    // "Manage ships" panel above (add/remove), not through this dropdown.
+    (function () {
+        const shipSelect = document.getElementById('cargo_profile');
+        const cargoInput = document.getElementById('cargo_m3');
+        const categoriesInput = document.getElementById('hold_category_names');
+        const restrictionNote = document.getElementById('hold-restriction-note');
+        if (!shipSelect || !cargoInput || !categoriesInput) return;
+
+        shipSelect.addEventListener('change', function () {
+            const option = shipSelect.options[shipSelect.selectedIndex];
+            const m3 = option && option.dataset ? option.dataset.m3 : null;
+            if (m3) {
+                cargoInput.value = m3;
+            }
+
+            const categories = option && option.dataset ? option.dataset.categories : null;
+            categoriesInput.value = categories || '';
+            if (restrictionNote) {
+                restrictionNote.style.display = categories ? 'inline' : 'none';
+            }
+        });
+    })();
+
+    // ---- Freight service toggle ---------------------------------------
+    // Checking "Use freight service" pays a courier instead of hauling
+    // yourself (see calculate_arbitrage_from_cache's freight_mode) --
+    // cargo space stops being a real constraint at that point, so the
+    // cargo_m3 field and Ship dropdown are just grayed out (not removed:
+    // switching the checkbox back off should restore whatever was
+    // already typed/selected, not lose it) and a short note explains why.
+    // freight_mode itself is a plain checkbox inside the main scan form,
+    // so it's already picked up by `new FormData(form)` on submit with no
+    // extra JS needed for that part.
+    (function () {
+        const freightCheckbox = document.getElementById('freight_mode');
+        const cargoInput = document.getElementById('cargo_m3');
+        const shipSelect = document.getElementById('cargo_profile');
+        const freightNote = document.getElementById('freight-mode-note');
+        if (!freightCheckbox) return;
+
+        function applyFreightState() {
+            const on = freightCheckbox.checked;
+            if (cargoInput) cargoInput.disabled = on;
+            if (shipSelect) shipSelect.disabled = on;
+            if (freightNote) freightNote.style.display = on ? 'inline' : 'none';
+        }
+
+        freightCheckbox.addEventListener('change', applyFreightState);
+        applyFreightState();  // correct initial state on page load/reload
+    })();
+
+    function postRemoteAction(url, btn, successText, failMessage) {
+        const originalText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '...';
+        fetch(url, { method: 'POST' })
+            .then((response) => response.json().then((data) => ({ ok: response.ok, data: data })))
+            .then(({ ok, data }) => {
+                if (ok && data.ok) {
+                    btn.textContent = successText;
+                } else {
+                    btn.textContent = 'Failed';
+                    alert((data && data.message) || failMessage);
+                }
+            })
+            .catch(() => {
+                btn.textContent = 'Failed';
+                alert('Request failed -- is the app server reachable?');
+            })
+            .finally(() => {
+                setTimeout(function () {
+                    btn.disabled = false;
+                    btn.textContent = originalText;
+                }, 1500);
+            });
+    }
+
+    function openInGame(typeId, btn) {
+        postRemoteAction('/open_in_game/market/' + typeId, btn, 'Opened ✓', 'Could not open the market window in-game.');
+    }
+
+    function setRoute(buyLocationId, sellLocationId, btn) {
+        if (!buyLocationId || !sellLocationId) {
+            alert('Missing station data for this row -- try re-running the scan.');
+            return;
+        }
+        postRemoteAction('/open_in_game/route/' + buyLocationId + '/' + sellLocationId, btn, 'Set ✓', 'Could not set the route in-game.');
+    }
+
+    function setWaypoint(locationId, btn) {
+        postRemoteAction('/open_in_game/waypoint/' + locationId, btn, 'Set ✓', 'Could not set the waypoint in-game.');
+    }
+
+    // ---- "Hub Prices" click-to-expand -- same best-price-per-hub
+    // comparison as the Market tab, fetched only when a row is actually
+    // expanded (not eagerly for every visible result) and cached in the
+    // DOM after the first load so re-toggling doesn't re-fetch. ----
+    function renderHubPriceTable(hubSummary) {
+        if (!hubSummary || !hubSummary.length) {
+            return '<p class="note" style="margin:0;">No hub data available.</p>';
+        }
+        const fmt = (v) => (v === null || v === undefined) ? '--' : Number(v).toLocaleString(undefined, {maximumFractionDigits: 2});
+        const fmtPct = (v) => (v === null || v === undefined) ? '--' : Number(v).toFixed(1) + '%';
+        const rows = hubSummary.map(function (h) {
+            if (h.unavailable) {
+                return '<tr><td>' + h.hub + '</td><td colspan="4" class="note">Couldn\'t reach ESI for this hub</td></tr>';
+            }
+            return '<tr><td>' + h.hub + '</td><td class="sell">' + fmt(h.best_sell) + '</td><td class="buy">' + fmt(h.best_buy) + '</td><td>' + fmt(h.spread) + '</td><td>' + fmtPct(h.spread_pct) + '</td></tr>';
+        }).join('');
+        return '<table><tr><th>Hub</th><th>Best Sell</th><th>Best Buy</th><th>Spread</th><th>Spread %</th></tr>' + rows + '</table>';
+    }
+
+    function toggleHubPrices(typeId, rowId, btn) {
+        const row = document.getElementById('hub-compare-' + rowId);
+        if (!row) return;
+        const wrap = row.querySelector('.hub-compare-wrap');
+
+        if (row.classList.contains('visible')) {
+            row.classList.remove('visible');
+            btn.textContent = 'Hub Prices';
+            return;
+        }
+
+        row.classList.add('visible');
+        btn.textContent = 'Hide Hub Prices';
+
+        if (wrap.dataset.loaded === 'true') {
+            return;
+        }
+        wrap.innerHTML = '<p class="note" style="margin:0;">Loading...</p>';
+        fetch('/arbitrage/hub_prices/' + typeId)
+            .then((r) => r.json())
+            .then((data) => {
+                if (data.ok) {
+                    wrap.innerHTML = renderHubPriceTable(data.hub_summary);
+                    wrap.dataset.loaded = 'true';
+                } else {
+                    wrap.innerHTML = '<p class="note" style="margin:0;">' + (data.message || 'Failed to load.') + '</p>';
+                }
+            })
+            .catch(() => {
+                wrap.innerHTML = '<p class="note" style="margin:0;">Request failed -- is the app server reachable?</p>';
+            });
+    }
+
+    // ---- Click-to-sort table headers --------------------------------
+    // Generic: works on any results table on this page (outbound/inbound,
+    // both the static server-rendered ones and the live in-progress ones
+    // renderResultsByHub() builds). Handles this app's cell formats --
+    // plain and comma-grouped numbers, percentages, and "--" placeholders
+    // (always sorted to the bottom, regardless of direction, so flipping
+    // direction doesn't shuffle missing values around confusingly).
+    const SORT_DISABLED_HEADERS = new Set(['Actions']);
+    // "Buy At"/"Sell At" cells render a security badge glued directly in
+    // front of the station name with no separator (e.g. "0.9Jita IV -
+    // Moon 4", or "?Some Structure" when security couldn't be resolved) --
+    // strip that prefix for these columns so they sort by station name,
+    // not by whatever number happens to be stuck on the front of it.
+    const SORT_STRIP_LEADING_BADGE_HEADERS = new Set(['Buy At', 'Sell At']);
+    // Columns whose cells mix a leading number into other text (e.g. a
+    // "12 buy / 40 sell"-style cell) -- ONLY these get the "extract the
+    // first number" fallback below. Applying that fallback to every
+    // non-numeric column was matching stray digits inside plain text (an
+    // item name like "50MN Quad LiF..." or a station name like "...Moon
+    // 4" would get sorted by that embedded number instead of its text).
+
+    function getDirectRows(table) {
+        // HTMLTableElement.rows is the right tool here -- it returns
+        // exactly the rows that belong to THIS table, including ones the
+        // browser silently wraps in an implicit <tbody> (every plain
+        // <table><tr>...</table> markup gets one -- this file used to
+        // filter table.children for tagName==='TR' directly, which found
+        // NOTHING in a real browser, since table.children is just
+        // [tbody], not the <tr>s themselves. That silently broke sorting
+        // on every table on this page: makeSortable() below saw zero rows
+        // and returned before attaching a single click handler, so nothing
+        // ever appeared clickable -- caught by testing in an actual
+        // browser instead of just the underlying sort-comparison functions
+        // in isolation), while still correctly EXCLUDING rows that belong
+        // to a nested sub-table inside one of this table's own cells (the
+        // "Hub Prices" comparison table nested inside a hub-compare-row's
+        // <td>, in this file's case) -- table.rows never reaches into a
+        // nested table no matter how that nested table was created.
+        return Array.from(table.rows);
+    }
+
+    function sortCellValue(cell, headerText) {
+        let text = cell.textContent.trim();
+        if (SORT_STRIP_LEADING_BADGE_HEADERS.has(headerText)) {
+            text = text.replace(/^(\?|-?\d+(\.\d+)?)/, '').trim();
+        }
+        if (text === '' || text === '--') {
+            return { isNull: true, num: null, str: '' };
+        }
+        const cleaned = text.replace(/,/g, '').replace(/%$/, '');
+        if (/^-?\d+(\.\d+)?$/.test(cleaned)) {
+            return { isNull: false, num: parseFloat(cleaned), str: text.toLowerCase() };
+        }
+        return { isNull: false, num: null, str: text.toLowerCase() };
+    }
+
+    function compareSortValues(a, b, ascending) {
+        if (a.isNull && b.isNull) return 0;
+        if (a.isNull) return 1;
+        if (b.isNull) return -1;
+        const result = (a.num !== null && b.num !== null) ? (a.num - b.num) : (a.str < b.str ? -1 : (a.str > b.str ? 1 : 0));
+        return ascending ? result : -result;
+    }
+
+    function getRowGroup(row) {
+        // Bundles a data row with an immediately-following hub-compare-row
+        // (the click-to-expand hub comparison sub-row), if any, so that
+        // detail row travels with its parent when the table is re-sorted
+        // instead of staying behind under whatever row ends up above it.
+        const group = [row];
+        if (row.nextElementSibling && row.nextElementSibling.classList.contains('hub-compare-row')) {
+            group.push(row.nextElementSibling);
+        }
+        return group;
+    }
+
+    function makeSortable(table) {
+        const rows = getDirectRows(table);
+        const headerRow = rows[0];
+        if (!headerRow) return;
+        const headers = Array.from(headerRow.querySelectorAll('th'));
+        if (!headers.length) return;
+
+        let sortState = { columnIndex: -1, ascending: true };
+
+        headers.forEach((th, columnIndex) => {
+            const headerText = th.textContent.trim();
+            if (SORT_DISABLED_HEADERS.has(headerText)) return;
+
+            th.style.cursor = 'pointer';
+            th.title = 'Click to sort';
+            th.addEventListener('click', function () {
+                const dataRows = getDirectRows(table).slice(1).filter((r) => !r.classList.contains('hub-compare-row'));
+                if (dataRows.length < 2) return;
+
+                const ascending = (sortState.columnIndex === columnIndex) ? !sortState.ascending : true;
+                sortState = { columnIndex, ascending };
+
+                headers.forEach((h) => h.classList.remove('sort-asc', 'sort-desc'));
+                th.classList.add(ascending ? 'sort-asc' : 'sort-desc');
+
+                const scored = dataRows.map((row) => ({
+                    group: getRowGroup(row),
+                    value: sortCellValue(row.children[columnIndex], headerText),
+                }));
+                scored.sort((a, b) => compareSortValues(a.value, b.value, ascending));
+
+                const frag = document.createDocumentFragment();
+                scored.forEach(({ group }) => group.forEach((r) => frag.appendChild(r)));
+                table.appendChild(frag);
+            });
+        });
+    }
+
+    function makeAllTablesSortable(root) {
+        (root || document).querySelectorAll('table').forEach(function (table) {
+            // Skip the small "Hub Prices" comparison table injected inside
+            // a hub-compare-row -- only the page's main results tables get
+            // sort headers.
+            if (table.closest('.hub-compare-wrap')) return;
+            makeSortable(table);
+        });
+    }
+
+    makeAllTablesSortable(document);
+
+    (function () {
+        const form = document.querySelector('form[action="/arbitrage/scan"]');
+        const progressWrap = document.getElementById('scan-progress');
+        const progressFill = document.getElementById('scan-progress-fill');
+        const progressMessage = document.getElementById('scan-progress-message');
+        const progressPercent = document.getElementById('scan-progress-percent');
+        const progressEta = document.getElementById('scan-progress-eta');
+        const progressWork = document.getElementById('scan-progress-work');
+        const liveResults = document.getElementById('live-results');
+        const originHub = document.getElementById('origin_hub');
+        const freightCheckbox = document.getElementById('freight_mode');
+        const alertContainer = document.getElementById('alert-container');
+
+        function renderAlerts(alerts) {
+            if (!alertContainer) {
+                return;
+            }
+            if (!alerts || !alerts.length) {
+                // Nothing to show -- keep it collapsed (see the .visible
+                // CSS rule) so it doesn't reserve an empty 300px-wide
+                // column in the flex layout next to the results.
+                alertContainer.classList.remove('visible');
+                return;
+            }
+            const cards = alerts.map(function (alert) {
+                return '<div class="panel alert-card"><strong>' + escapeHtml(alert.item_name || 'Unknown') + '</strong><div>' + escapeHtml(alert.origin_hub || 'Origin') + ' → ' + escapeHtml(alert.destination_hub || 'Dest') + ' (' + escapeHtml(alert.direction || 'outbound') + ')</div><div>' + Number(alert.net_profit || 0).toLocaleString(undefined, {maximumFractionDigits: 2}) + ' ISK net · ' + Number(alert.profit_per_m3 || 0).toLocaleString(undefined, {maximumFractionDigits: 2}) + ' ISK/m³</div></div>';
+            }).join('');
+            alertContainer.innerHTML = '<h2>Route alerts</h2>' + cards;
+            alertContainer.classList.add('visible');
+        }
+
+        function renderResultsByHub(resultsByHub) {
+            if (!resultsByHub || !liveResults) {
+                return;
+            }
+
+            const entries = Object.entries(resultsByHub);
+            if (!entries.length) {
+                liveResults.innerHTML = '';
+                return;
+            }
+
+            function secBadge(status, label) {
+                const safeLabel = escapeHtml(label || 'unknown');
+                const text = (status === null || status === undefined) ? '?' : Number(status).toFixed(1);
+                return '<span class="sec-badge sec-' + safeLabel + '">' + text + '</span>';
+            }
+
+            function stationCell(name, locationId, securityStatus, securityLabel) {
+                // name is a station/structure name from ESI order data --
+                // for a player-owned Upwell structure this is fully
+                // player-controlled free text, so it MUST be escaped
+                // before going into innerHTML (see the escapeHtml comment
+                // near the top of this script block).
+                const label = escapeHtml(name || '');
+                const badge = secBadge(securityStatus, securityLabel);
+                if (!locationId) {
+                    return '<td class="muted">' + badge + label + '</td>';
+                }
+                return '<td class="muted">' + badge + '<button type="button" class="station-link" onclick="setWaypoint(' + locationId + ', this)">' + label + '</button></td>';
+            }
+
+            function buildRow(row, rowId, freightOn, sellOrderOn) {
+                const buyLoc = row.buy_location_id || 'null';
+                const sellLoc = row.sell_location_id || 'null';
+                const jumpsText = (row.jumps === null || row.jumps === undefined) ? '--' : row.jumps;
+                const profitPerJumpText = (row.profit_per_jump === null || row.profit_per_jump === undefined)
+                    ? '--'
+                    : Number(row.profit_per_jump).toLocaleString(undefined, {maximumFractionDigits: 2});
+                const freightFeeCell = freightOn
+                    ? '<td>' + ((row.freight_fee === null || row.freight_fee === undefined) ? '--' : Number(row.freight_fee).toLocaleString(undefined, {maximumFractionDigits: 2})) + '</td>'
+                    : '';
+                const dailyVolumeCells = freightOn
+                    ? '<td>' + ((row.buy_hub_daily_volume === null || row.buy_hub_daily_volume === undefined) ? '--' : Number(row.buy_hub_daily_volume).toLocaleString(undefined, {maximumFractionDigits: 1})) + '</td>' +
+                      '<td>' + ((row.sell_hub_daily_volume === null || row.sell_hub_daily_volume === undefined) ? '--' : Number(row.sell_hub_daily_volume).toLocaleString(undefined, {maximumFractionDigits: 1})) + '</td>'
+                    : '';
+                // Mirrors the server-rendered table's own columns exactly --
+                // these two views have to agree, since the live one is
+                // replaced by the other the moment the scan finishes.
+                const daysCell = sellOrderOn
+                    ? '<td>' + ((row.days_to_sell === null || row.days_to_sell === undefined) ? '--' : Number(row.days_to_sell).toLocaleString(undefined, {maximumFractionDigits: 1})) + '</td>'
+                    : '';
+                const colspan = 13 + (freightOn ? 3 : 0) + (sellOrderOn ? 1 : 0);
+                return '<tr><td>' + escapeHtml(row.name || 'Unknown') + '</td><td>' + (row.max_units || 0) + '</td><td>' +
+                    Number(row.capital_required || 0).toLocaleString(undefined, {maximumFractionDigits: 0}) + '</td><td>' +
+                    Number(row.net_profit || 0).toLocaleString(undefined, {maximumFractionDigits: 2}) + '</td><td>' +
+                    (Number(row.profit_margin || 0) * 100).toFixed(1) + '%</td>' +
+                    freightFeeCell + daysCell + '<td>' +
+                    Number(row.profit_per_m3 || 0).toLocaleString(undefined, {maximumFractionDigits: 2}) + '</td><td>' +
+                    jumpsText + '</td><td>' +
+                    profitPerJumpText + '</td><td>' +
+                    Number(row.volume_per_unit || 0).toLocaleString(undefined, {maximumFractionDigits: 2}) + '</td><td>' +
+                    Number(row.total_m3 || 0).toLocaleString(undefined, {maximumFractionDigits: 0}) + '</td>' +
+                    dailyVolumeCells +
+                    stationCell(row.buy_station, row.buy_location_id, row.buy_security, row.buy_security_label) +
+                    stationCell(row.sell_station, row.sell_location_id, row.sell_security, row.sell_security_label) + '<td>' +
+                    '<button type="button" class="row-action-btn" onclick="openInGame(' + row.type_id + ', this)">Open in EVE</button> ' +
+                    '<button type="button" class="row-action-btn" onclick="setRoute(' + buyLoc + ', ' + sellLoc + ', this)">Set Route</button> ' +
+                    '<button type="button" class="row-action-btn" onclick="toggleHubPrices(' + row.type_id + ', \'' + rowId + '\', this)">Hub Prices</button>' +
+                    '</td></tr>' +
+                    '<tr class="hub-compare-row" id="hub-compare-' + rowId + '"><td colspan="' + colspan + '"><div class="hub-compare-wrap"></div></td></tr>';
+            }
+
+            const freightOn = !!(freightCheckbox && freightCheckbox.checked);
+            const exitModeSelect = document.getElementById('exit_mode');
+            const sellOrderOn = !exitModeSelect || exitModeSelect.value !== 'instant';
+            const html = entries.map(([hubName, data]) => {
+                const outboundRows = (data.outbound || []).slice(0, 5).map((row, idx) => buildRow(row, 'live-' + hubName + '-outbound-' + idx, freightOn, sellOrderOn)).join('');
+                const inboundRows = (data.inbound || []).slice(0, 5).map((row, idx) => buildRow(row, 'live-' + hubName + '-inbound-' + idx, freightOn, sellOrderOn)).join('');
+                const headerRow = '<tr><th>Item</th><th>Units</th><th>ISK In</th><th>Net Profit</th><th>Margin</th>' +
+                    (freightOn ? '<th>Freight Fee</th>' : '') +
+                    (sellOrderOn ? '<th>Days to Sell</th>' : '') +
+                    '<th>Profit/m³</th><th>Jumps</th><th>Profit/Jump</th><th>m³/Unit</th><th>Total m³</th>' +
+                    (freightOn ? '<th>Buy Hub Vol/day</th><th>Sell Hub Vol/day</th>' : '') +
+                    '<th>Buy At</th><th>Sell At</th><th>Actions</th></tr>';
+
+                return '<div class="hub-section"><h2>' + (originHub ? originHub.value : 'Origin') + ' &harr; ' + hubName + '</h2><div class="columns"><div class="column"><h3>Best outbound</h3><table>' + headerRow + outboundRows + '</table></div><div class="column"><h3>Best inbound</h3><table>' + headerRow + inboundRows + '</table></div></div></div>';
+            }).join('');
+
+            liveResults.innerHTML = html;
+            // Headers stay clickable during an active scan too, though a
+            // chosen sort won't persist across the next poll tick -- each
+            // tick replaces these rows wholesale with freshly-ranked
+            // top-5-per-direction results, not just reorders the existing
+            // ones, so there's nothing stable to keep sorted against.
+            makeAllTablesSortable(liveResults);
+        }
+
+        form.addEventListener('submit', function (event) {
+            event.preventDefault();
+            const formData = new FormData(form);
+            
+            // Add selected target hubs from the hub selection form
+            const hubCheckboxes = document.querySelectorAll('input[name="target_hubs"]:checked');
+            hubCheckboxes.forEach(checkbox => {
+                formData.append('target_hubs', checkbox.value);
+            });
+
+            // Add selected security levels from the security filter form
+            const securityCheckboxes = document.querySelectorAll('input[name="security_levels"]:checked');
+            securityCheckboxes.forEach(checkbox => {
+                formData.append('security_levels', checkbox.value);
+            });
+
+            // Add the liquidity threshold fields from their own form (same
+            // reason as target_hubs/security_levels above -- they live
+            // outside the main <form> so a plain `new FormData(form)`
+            // wouldn't pick them up on its own).
+            ['min_order_count', 'min_isk_depth', 'min_fill_value_isk'].forEach(function (fieldId) {
+                const field = document.getElementById(fieldId);
+                if (field) formData.set(fieldId, field.value);
+            });
+
+            progressWrap.classList.add('visible');
+            progressFill.style.width = '4%';
+            progressPercent.textContent = '4%';
+            progressMessage.textContent = 'Starting scan...';
+            if (progressEta) progressEta.textContent = '0s';
+            if (progressWork) progressWork.textContent = '';
+
+            // Hide the server-rendered alerts from the previous scan once a
+            // new scan starts -- the live alert-container (same sidebar
+            // spot) takes over from here, so keeping both visible would
+            // show two separate alert lists side by side in the flex
+            // layout.
+            const staticAlerts = document.getElementById('static-route-alerts');
+            if (staticAlerts) staticAlerts.classList.remove('visible');
+
+            fetch('/arbitrage/scan', { method: 'POST', body: formData })
+                .then((response) => response.json())
+                .then((data) => {
+                    const poll = setInterval(function () {
+                        fetch('/arbitrage/status')
+                            .then((statusResponse) => statusResponse.json())
+                            .then((statusData) => {
+                                renderResultsByHub(statusData.results_by_hub);
+                                renderAlerts(statusData.alerts);
+                                const pct = Math.max(0, Math.min(100, Number(statusData.percent) || 0));
+                                const eta = Number(statusData.eta_seconds || 0);
+                                const completed = Number(statusData.completed_steps || 0);
+                                const total = Number(statusData.total_steps || 0);
+                                const hubTotal = Number(statusData.hub_total || 0);
+                                const hubDone = Number(statusData.hub_done || 0);
+                                progressFill.style.width = pct + '%';
+                                progressPercent.textContent = pct + '%';
+                                progressMessage.textContent = statusData.message || 'Working...';
+                                if (progressWork) {
+                                    if (hubTotal > 0) {
+                                        progressWork.textContent = ' · ' + hubDone + '/' + hubTotal + ' hubs';
+                                    } else if (total > 0) {
+                                        progressWork.textContent = ' · ' + completed + '/' + total;
+                                    } else {
+                                        progressWork.textContent = '';
+                                    }
+                                }
+                                if (progressEta) progressEta.textContent = eta + 's';
+                                if (statusData.status === 'done' || statusData.status === 'error') {
+                                    clearInterval(poll);
+                                    setTimeout(function () {
+                                        window.location.href = '/arbitrage';
+                                    }, 600);
+                                }
+                            })
+                            .catch(() => {});
+                    }, 400);
+                })
+                .catch(() => {});
+        });
+    })();
+
+    // Countdown to when the shared order-book cache expires (see
+    // arbitrage_calculator.HUB_CACHE_TTL_SECONDS / get_hub_cache_status).
+    // Purely informational -- doesn't trigger anything itself, just tells
+    // you whether switching hubs/re-scanning right now will be instant
+    // (served from the cache) or will pull fresh prices from ESI. Ticks
+    // down from the value rendered server-side on page load; the next
+    // full page load (every scan redirects to /arbitrage when done --
+    // see the polling code above) picks up a fresh value automatically,
+    // so this never needs to re-sync with the server mid-countdown.
+    (function () {
+        const el = document.getElementById('cache-countdown');
+        if (!el) {
+            return;
+        }
+        const textEl = el.querySelector('.cache-badge-text');
+        const hasData = el.dataset.hasData === 'true';
+        let secondsRemaining = Math.round(Number(el.dataset.secondsRemaining) || 0);
+
+        function formatMMSS(totalSeconds) {
+            const clamped = Math.max(0, totalSeconds);
+            const m = Math.floor(clamped / 60);
+            const s = clamped % 60;
+            return m + ':' + String(s).padStart(2, '0');
+        }
+
+        function render() {
+            if (!hasData) {
+                el.classList.remove('fresh', 'expired');
+                textEl.textContent = 'No market data fetched yet -- the first scan will pull fresh prices from ESI.';
+            } else if (secondsRemaining <= 0) {
+                el.classList.remove('fresh');
+                el.classList.add('expired');
+                textEl.textContent = 'Cached prices have expired -- the next scan will pull fresh data from ESI.';
+            } else {
+                el.classList.remove('expired');
+                el.classList.add('fresh');
+                textEl.innerHTML = 'Switching hubs or targets reuses cached prices instantly -- refreshes from ESI in <strong>' + formatMMSS(secondsRemaining) + '</strong>';
+            }
+        }
+
+        render();
+        if (hasData && secondsRemaining > 0) {
+            const tick = setInterval(function () {
+                secondsRemaining -= 1;
+                render();
+                if (secondsRemaining <= 0) {
+                    clearInterval(tick);
+                }
+            }, 1000);
+        }
+    })();
+</script>
+{% endblock %}

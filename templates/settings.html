@@ -1,0 +1,295 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info with context %}
+{% block title %}Settings - EVE Trading Report{% endblock %}
+{% block extra_style %}
+        .action-btn {
+            display: inline-block;
+            padding: 10px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            text-decoration: none;
+            font-weight: 600;
+        }
+        .action-btn { cursor: pointer; font-size: 1em; }
+        .panel {
+            background: rgba(var(--panel-rgb), 0.95);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            padding: 18px 22px;
+            margin-bottom: 24px;
+        }
+        h1, h2, h3 { margin-top: 0; }
+        .panel h2 { font-size: 1.05rem; margin-bottom: 4px; }
+        .panel .section-note { color: var(--muted); font-size: 13px; margin: 0 0 18px; max-width: 800px; }
+        .field-row {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            margin-bottom: 14px;
+            flex-wrap: wrap;
+        }
+        .field-row label {
+            width: 280px;
+            flex-shrink: 0;
+            font-weight: 600;
+        }
+        .field-row .hint { color: var(--muted); font-size: 12px; margin-top: 3px; }
+        .field-input { display: flex; flex-direction: column; }
+        select, input {
+            background: var(--panel-alt);
+            color: var(--text);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 9px 10px;
+            width: 220px;
+        }
+        .error-banner {
+            background: rgba(255, 107, 107, 0.12);
+            border: 1px solid var(--bad);
+            color: var(--text);
+            border-radius: 10px;
+            padding: 12px 16px;
+            margin-bottom: 18px;
+        }
+        .success-banner {
+            background: rgba(87, 217, 139, 0.12);
+            border: 1px solid var(--good);
+            color: var(--text);
+            border-radius: 10px;
+            padding: 12px 16px;
+            margin-bottom: 18px;
+        }
+        .muted { color: var(--muted); font-size: 13px; }
+        .save-row { display: flex; justify-content: flex-end; }
+{% endblock %}
+{% block content %}
+        <h1 class="page-title">Settings {% call info("Settings") %}
+Everything below is a real-world assumption this app can't compute for you (a freight quote, your own station's tax rate, a last-resort fee estimate, which hub you default to) -- change any of it here, no source edit needed. Rates are entered as plain percentages (e.g. "0.25" for 0.25%); this app converts and stores them the same way it always has internally.
+        {% endcall %}</h1>
+
+        {% if saved %}
+        <div class="success-banner">Settings saved.</div>
+        {% endif %}
+        {% if error %}
+        <div class="error-banner">{{ error }}</div>
+        {% endif %}
+
+        <form method="POST" action="/settings">
+            <div class="panel">
+                <h2>Hauling / Freight</h2>
+                <p class="section-note">Used for the Production shopping list's "cheapest hub, hauled in" sourcing option and Arbitrage's freight-mode scans. There's no ESI endpoint for third-party courier pricing (Red Frog Freight, Push Industries, your own contract) -- set these from a real quote, and re-check periodically since a stale rate quietly skews which sourcing option looks cheapest.</p>
+
+                <div class="field-row">
+                    <label for="hauler_base_fee">Base fee (ISK per contract):</label>
+                    <div class="field-input">
+                        <input type="number" id="hauler_base_fee" name="hauler_base_fee" value="{{ values.hauler_base_fee }}" min="0" step="1000">
+                    </div>
+                </div>
+                <div class="field-row">
+                    <label for="hauler_collateral_pct">Collateral rate (%):</label>
+                    <div class="field-input">
+                        <input type="number" id="hauler_collateral_pct" name="hauler_collateral_pct" value="{{ values.hauler_collateral_pct }}" min="0" step="0.01">
+                        <span class="hint">% of the cargo's ISK value, charged as collateral</span>
+                    </div>
+                </div>
+                <div class="field-row">
+                    <label for="hauler_max_cargo_m3">Max cargo per contract (m&sup3;):</label>
+                    <div class="field-input">
+                        <input type="number" id="hauler_max_cargo_m3" name="hauler_max_cargo_m3" value="{{ values.hauler_max_cargo_m3 }}" min="1" step="1000">
+                        <span class="hint">Size cap for the service tier you actually use</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel">
+                <h2>Manufacturing install cost</h2>
+                <p class="section-note">Facility tax is CCP's fixed 0.25% at any NPC station, but player structures range 0%-10% depending on the owner. SCC surcharge is a flat 4% game-wide addition. Only change these if you actually build at a player structure with a non-default tax rate.</p>
+
+                <div class="field-row">
+                    <label for="facility_tax_rate_pct">Facility tax rate (%):</label>
+                    <div class="field-input">
+                        <input type="number" id="facility_tax_rate_pct" name="facility_tax_rate_pct" value="{{ values.facility_tax_rate_pct }}" min="0" step="0.01">
+                        <span class="hint">0.25 = CCP's NPC-station default</span>
+                    </div>
+                </div>
+                <div class="field-row">
+                    <label for="scc_surcharge_rate_pct">SCC surcharge rate (%):</label>
+                    <div class="field-input">
+                        <input type="number" id="scc_surcharge_rate_pct" name="scc_surcharge_rate_pct" value="{{ values.scc_surcharge_rate_pct }}" min="0" step="0.01">
+                        <span class="hint">4 = the game-wide default since the 2023 industry rework</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel">
+                <h2>Base fee rates</h2>
+                <p class="section-note"><strong>These affect every margin in the app, always.</strong> They are EVE's
+                pre-skill base rates, and your synced Accounting and Broker Relations levels are applied as
+                REDUCTIONS to them -- so the number here sets the ceiling your real rate is computed down from. Set
+                the sales tax to 0 and the app will believe selling costs you nothing in tax, and show losses as
+                profits. Journal history is used instead only when skills haven't been synced; these values still
+                back the whole model either way.</p>
+                <p class="section-note muted">Corrected 2026-10-03: this panel previously said "last resort only...
+                they rarely matter in practice", which was simply wrong -- get_skill_based_fee_components reads both
+                values on every call. Zeroing them (an entirely reasonable thing to do given that old wording) turned
+                a -1.1% loss into a displayed +4.2% profit, still labelled as coming from your character's trained
+                skills.</p>
+
+                <div class="field-row">
+                    <label for="sales_tax_rate_pct">Fallback sales tax rate (%):</label>
+                    <div class="field-input">
+                        <input type="number" id="sales_tax_rate_pct" name="sales_tax_rate_pct" value="{{ values.sales_tax_rate_pct }}" min="0" max="15" step="0.01">
+                        <span class="hint">7.5 = EVE's current base rate, before skills. Capped at 15% -- anything
+                        higher is treated as a typo (150 for 1.50) rather than a preference.</span>
+                    </div>
+                </div>
+                <div class="field-row">
+                    <label for="broker_fee_rate_pct">Fallback broker fee rate (%):</label>
+                    <div class="field-input">
+                        <input type="number" id="broker_fee_rate_pct" name="broker_fee_rate_pct" value="{{ values.broker_fee_rate_pct }}" min="0" max="6" step="0.01">
+                        <span class="hint">3 = EVE's current base rate, before skills. Capped at 6%.</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel">
+                <h2>Default trade hub</h2>
+                <p class="section-note">Used to pre-fill Arbitrage, Station Trading, Production, and Trends whenever a page loads with no hub already chosen (e.g. before you've run a scan).</p>
+
+                <div class="field-row">
+                    <label for="default_hub">Default hub:</label>
+                    <div class="field-input">
+                        <select id="default_hub" name="default_hub">
+                            {% for h in hub_names %}
+                            <option value="{{ h }}" {{ "selected" if h == values.default_hub else "" }}>{{ h }}</option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                </div>
+            </div>
+
+            <div class="panel">
+                <h2>Undercut alerts</h2>
+                <p class="section-note">What the Discord undercut alert is allowed to wake you up for. Both are about the same thing: answering an undercut costs a relist fee, so an alert you shouldn't act on is worse than no alert. Whatever these suppress is counted and reported at the bottom of the alert, so a quiet channel can be told apart from a broken one.</p>
+
+                <input type="hidden" name="alerts_submitted" value="1">
+                <div class="field-row">
+                    <label for="undercut_tolerance_pct">Ignore undercuts smaller than %:</label>
+                    <div class="field-input">
+                        <input type="number" id="undercut_tolerance_pct" name="undercut_tolerance_pct"
+                               value="{{ values.undercut_tolerance_pct }}" min="0" max="50" step="0.1">
+                        <span class="field-note">A percentage of your own price, not an ISK amount &mdash; 0.01 ISK off a stack of Tritanium and 0.01 ISK off a battleship are not the same event. 0 alerts on every undercut, as it used to.</span>
+                    </div>
+                </div>
+
+                <div class="field-row">
+                    <label for="alert_respect_floor">Stay quiet when you can't follow:</label>
+                    <div class="field-input">
+                        <input type="checkbox" id="alert_respect_floor" name="alert_respect_floor"
+                               value="1" {{ "checked" if values.alert_respect_floor else "" }}>
+                        <span class="field-note">Don't alert when beating the competitor would put your price under your own breakeven. Following someone below your floor isn't a response, it's a slower loss &mdash; and it isn't urgent. The undercut stays flagged on My Orders either way, and isn't marked as handled, so it alerts later if your floor moves.</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="save-row">
+                <button type="submit" class="action-btn">Save settings</button>
+            </div>
+        </form>
+
+        <h2 style="margin-top: 28px;">Market venues {% call info("structure broker fees") %}
+EVE charges the broker fee two different ways, and only one of them can be worked out from your
+            skills.
+<br><br>
+At an <strong>NPC station</strong> it's 3% less 0.3 percentage points per level of Broker Relations
+            (yours currently works out to {{ skill_broker_pct }}%), less standings. Nothing to configure --
+            that's computed for you, which is why NPC stations don't appear in this list.
+<br><br>
+In a <strong>player structure</strong> Broker Relations has no effect at all. The owner posts a rate and
+            a fixed {{ scc_surcharge_pct }}% SCC surcharge is added on top. None of that is in ESI, so the
+            owner's rate is the one thing the app has to be told. Enter what the structure advertises --
+            0.3 for a market advertising "0.3%" -- and the surcharge is added for you.
+<br><br>
+Structures you currently have orders in are listed automatically. Leaving a rate blank falls back to
+            your NPC-station rate, which overstates the cost in a cheap structure and so hides trades that
+            are actually worth doing.
+{% endcall %}</h2>
+
+        <table style="margin-bottom: 8px;">
+            <thead>
+                <tr>
+                    <th>Structure</th>
+                    <th>Owner's rate %</th>
+                    <th>Effective (with SCC)</th>
+                    <th>Note</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for venue in market_venues %}
+                <tr>
+                    <td>{{ venue.name }}{% if not venue.configured %}
+                        <span class="muted">(using your NPC rate)</span>{% endif %}</td>
+                    <form method="post" action="/settings/market_venue">
+                    <input type="hidden" name="location_id" value="{{ venue.location_id }}">
+                    <td><input type="text" name="broker_fee_pct" value="{{ venue.owner_rate_pct }}"
+                               size="6" placeholder="e.g. 0.3"></td>
+                    <td>{{ venue.effective_pct }}%</td>
+                    <td><input type="text" name="note" value="{{ venue.note }}" size="20"></td>
+                    <td><button type="submit" class="action-btn">Save</button></td>
+                    </form>
+                </tr>
+                {% else %}
+                <tr><td colspan="5" class="muted">No player structures with orders yet. They appear here
+                    once you have an order in one.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+
+        <h2 style="margin-top: 28px;">Refining {% call info("the refining setup") %}
+Used by the Production page's "buy compressed ore and refine it here instead" comparison. Your
+            reprocessing SKILLS come from ESI and need nothing here; this is the station half, which ESI
+            can't tell us: the owner's equipment rate, the tax they take, and any Zainou 'Beancounter'
+            implant you have plugged in.
+<br><br>
+A plain NPC station or an un-rigged Upwell is 50%, which is what an unconfigured station is assumed to
+            be. An Athanor is 51% and a Tatara 52% before rigs, and reprocessing rigs add a lot more again
+            (more still in low or null sec) -- so if you refine somewhere rigged, setting the real number
+            here can flip whether buying ore is worth it at all.
+<br><br>
+Stations you hold blueprints at are listed automatically. Clearing a rate removes that station's entry
+            and puts it back on the default.
+{% endcall %}</h2>
+
+        <table style="margin-bottom: 8px;">
+            <thead>
+                <tr>
+                    <th>Station</th>
+                    <th>Base rate %</th>
+                    <th>Tax %</th>
+                    <th>Implant %</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for station in refining_stations %}
+                <tr>
+                    <td>{{ station.name }}{% if not station.configured %}
+                        <span class="muted">(default)</span>{% endif %}</td>
+                    <form method="post" action="/settings/refining_station">
+                    <input type="hidden" name="location_id" value="{{ station.location_id }}">
+                    <td><input type="text" name="base_rate_pct" value="{{ station.base_rate_pct }}" size="6"></td>
+                    <td><input type="text" name="tax_rate_pct" value="{{ station.tax_rate_pct }}" size="6"></td>
+                    <td><input type="text" name="implant_bonus_pct" value="{{ station.implant_bonus_pct }}" size="6"></td>
+                    <td><button type="submit" class="action-btn">Save</button></td>
+                    </form>
+                </tr>
+                {% else %}
+                <tr><td colspan="5" class="muted">No stations yet &mdash; they appear here once you own
+                    blueprints somewhere, or you can add one from the Production page's ore comparison.</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+{% endblock %}

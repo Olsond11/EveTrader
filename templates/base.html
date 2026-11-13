@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>{% block title %}EVE Trading Report{% endblock %}</title>
+    <style>
+        /* the maintainer, 2026-09-15: "add a feature that selects a light or dark
+           theme based on what is selected in Windows" -- every color in
+           this app (base.html and all 9 page templates) already went
+           through these :root variables or the two --*-rgb ones added
+           alongside them here, so the only thing that actually needs to
+           change per-theme lives in this one block. The dark palette
+           below is unchanged from before (same hex values throughout --
+           this is a pure refactor for the app's default/no-preference
+           look, zero visual difference), and the @media block right
+           after it is the ENTIRE new feature: `prefers-color-scheme` is
+           what Chrome/Edge set from Windows Settings -> Personalization
+           -> Colors -> "Choose your mode" (or the light/dark toggle on
+           older Windows builds), and it re-evaluates live if that
+           setting changes while the page is open -- no JS, no reload,
+           no manual toggle needed. Dark stays the default/fallback for
+           any browser or OS that doesn't report a preference at all.
+           --accent/--good/--bad/--warn deliberately have DIFFERENT hex
+           values between the two themes, not just --bg/--panel/--text --
+           colors picked to pop against a near-black background (bright,
+           high-luminance) read as low-contrast, washed-out text on a
+           near-white one, and vice versa, so each theme needs its own
+           tuned set to stay legible as actual text/label color, not just
+           as decoration. --accent-text is the color for text drawn ON TOP
+           of an --accent-colored background (e.g. the active nav tab) --
+           kept as its own variable because which text color contrasts
+           well there flips along with --accent, independent of --text.
+           --panel-rgb/--bg-rgb/--card-rgb/--track-rgb are the "comma
+           components" form (e.g. "16, 27, 45") of --panel/--bg/--card and
+           a neutral track-highlight tone, respectively -- for the handful
+           of places (every page's .panel, two tables' translucent
+           backgrounds, the topbar, one progress bar) that build their own
+           rgba(...) with a specific alpha rather than using the solid
+           variable directly; rgba() has always accepted a var() standing
+           in for its r,g,b components exactly like this. --bg-grad-end is
+           just the body background gradient's second stop. The various
+           low-opacity accent/good/bad/warn TINTS scattered across the
+           other templates (row highlights, badge backgrounds) are left as
+           literal rgba(...) values on purpose -- at 8-18% opacity a pale
+           color wash reads fine as "a little of that hue" against either
+           a light or dark surface without needing its own theme-aware
+           variable, unlike the solid, near-full-opacity surface colors
+           above that must actually flip. */
+        :root {
+            --bg: #0b1220;
+            --panel: #101b2d;
+            --panel-alt: #16263d;
+            --card: #13253d;
+            --line: #274469;
+            --text: #e8eef9;
+            --muted: #9eb2d1;
+            --accent: #54d0ff;
+            --accent-2: #7ef2b5;
+            --good: #57d98b;
+            --bad: #ff6b6b;
+            --warn: #f0b429;
+            --accent-text: #0b1220;
+            /* Sparkline stroke (2026-10-04). A DIFFERENT step from --accent
+               on purpose: --accent (#54d0ff) sits at L 0.807, well above the
+               0.43-0.77 lightness band a chart mark wants, and reads glary as
+               a 2px line across a card. #2e9ec9 passes the lightness band,
+               the chroma floor and 3:1 contrast against --card. Light mode's
+               --accent already passes all three, so it reuses it. */
+            --spark: #2e9ec9;
+            --panel-rgb: 16, 27, 45;
+            --bg-rgb: 11, 18, 32;
+            --card-rgb: 19, 37, 61;
+            --track-rgb: 255, 255, 255;
+            --bg-grad-end: #101827;
+        }
+        @media (prefers-color-scheme: light) {
+            :root {
+                --bg: #f4f6fb;
+                --panel: #ffffff;
+                --panel-alt: #eef2f8;
+                --card: #ffffff;
+                --line: #d7deea;
+                --text: #16202e;
+                --muted: #57647a;
+                --accent: #0969da;
+                --accent-2: #1f8a56;
+                --good: #1f8a56;
+                --bad: #c62828;
+                --warn: #a15c00;
+                --accent-text: #ffffff;
+                --spark: #0969da;
+                --panel-rgb: 255, 255, 255;
+                --bg-rgb: 215, 222, 234;
+                --card-rgb: 255, 255, 255;
+                --track-rgb: 0, 0, 0;
+                --bg-grad-end: #e9edf5;
+            }
+        }
+        * { box-sizing: border-box; }
+        body {
+            font-family: Arial, sans-serif;
+            margin: 0;
+            background: linear-gradient(180deg, var(--bg) 0%, var(--bg-grad-end) 100%);
+            color: var(--text);
+        }
+        /* Was a flat 1400px regardless of window size -- several of these
+           pages' tables have 6-11 columns each, so on any monitor wider
+           than ~1450px that left a large unused margin on both sides while
+           the tables themselves still had to horizontally scroll within
+           their own narrower column. Scaling up to most of the viewport
+           (capped so lines don't get absurdly long on an ultrawide) gives
+           the tables the room they actually need instead. (Formerly
+           duplicated verbatim across every page that needed it --
+           arbitrage.html, orders.html, report.html, station_trading.html --
+           now here once.) */
+        .wrap { max-width: min(96vw, 2000px); margin: 0 auto; padding: 32px 24px 64px; }
+        .topbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 16px;
+            padding: 14px 18px;
+            margin-bottom: 24px;
+            background: rgba(var(--card-rgb), 0.9);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+        }
+        .brand { font-size: 1.1rem; font-weight: bold; }
+        .nav { display: flex; gap: 10px; flex-wrap: wrap; }
+        .nav a {
+            display: inline-block;
+            padding: 10px 14px;
+            border-radius: 8px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            text-decoration: none;
+            font-weight: 600;
+        }
+        .nav a.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+
+        /* ------------------------------------------------------------------
+           Hover-explainer icon (the maintainer, 2026-10-07). See the `info` macro in
+           _macros.html for what it replaces and why it takes a call block.
+
+           The PANEL IS position:fixed, not absolute, and placed by JS. That
+           is the one non-obvious decision here: several of these icons sit
+           inside `.column`/table wrappers that set overflow-x: auto for
+           horizontal scrolling, and an absolutely-positioned child of a
+           scroll container gets clipped by it -- the panel would be cut off
+           at the table's edge exactly where the widest tables are. Fixed
+           positioning escapes every ancestor's overflow; the cost is that
+           the position has to be recomputed on open, scroll and resize,
+           which is what the script at the bottom of this file does.
+           ------------------------------------------------------------------ */
+        /* A page-level title carrying the page's own explainer icon --
+           introduced where a page previously opened with a paragraph of
+           prose and no heading at all (Settings, Production). */
+        .page-title { font-size: 1.45rem; margin: 0 0 18px; }
+        /* Nothing should reserve a line for an icon on its own -- these sit
+           beside the thing they explain, never above it. */
+        h1 > .info-wrap, h2 > .info-wrap, h3 > .info-wrap { vertical-align: middle; }
+        .info-wrap { display: inline-block; }
+        .info-dot {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 17px;
+            height: 17px;
+            padding: 0;
+            margin-left: 6px;
+            vertical-align: middle;
+            border-radius: 50%;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--muted);
+            font: italic 700 11px/1 Georgia, serif;
+            cursor: help;
+        }
+        .info-dot:hover,
+        .info-dot[aria-expanded="true"] {
+            color: var(--accent-text);
+            background: var(--accent);
+            border-color: var(--accent);
+        }
+        .info-dot:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        .info-panel {
+            position: fixed;
+            z-index: 60;
+            max-width: 460px;
+            /* Some of these notes are genuinely long (the Production page
+               has a 4,600-character one). Capped and scrollable beats
+               either truncating real information or a panel taller than
+               the window. */
+            max-height: min(60vh, 520px);
+            overflow-y: auto;
+            padding: 12px 14px;
+            border-radius: 10px;
+            border: 1px solid var(--line);
+            background: var(--card);
+            color: var(--text);
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+            font-size: 0.86rem;
+            font-weight: normal;
+            line-height: 1.5;
+            text-align: left;
+            white-space: normal;
+            /* Headings set these; a panel hanging off one shouldn't inherit
+               them. Same for the right-aligned numeric cells in tables. */
+            letter-spacing: normal;
+            text-transform: none;
+        }
+        .info-panel[hidden] { display: none; }
+        .info-panel p { margin: 0 0 8px; }
+        .info-panel p:last-child { margin-bottom: 0; }
+        /* Shared good/bad utilities (2026-10-21). These lived only in the
+           four pages that happened to define them, so a `class="bad"`
+           written on any OTHER page rendered as ordinary body text -- the
+           flag was in the HTML and invisible on screen. Orders and Build
+           Plan were both doing exactly that. Defining them here means a
+           page can't use the class without getting the colour. The pages
+           that still define them locally are harmless duplicates. */
+        .good { color: var(--good); font-weight: bold; }
+        .bad { color: var(--bad); font-weight: bold; }
+        {% block extra_style %}{% endblock %}
+    </style>
+    {% block extra_head %}{% endblock %}
+</head>
+<body>
+    <div class="wrap">
+        <div class="topbar">
+            <div class="brand">EVE Trade Dashboard</div>
+            <nav class="nav">
+                {% for href, label, key in [
+                    ('/', 'Overview', 'overview'),
+                    ('/orders', 'My Orders', 'orders'),
+                    ('/arbitrage', 'Arbitrage', 'arbitrage'),
+                    ('/station-trading', 'Station Trading', 'station_trading'),
+                    ('/production', 'Production', 'production'),
+                    ('/plan', 'Build Plan', 'plan'),
+                    ('/trends', 'Trends', 'trends'),
+                    ('/characters', 'Characters', 'characters'),
+                    ('/settings', 'Settings', 'settings'),
+                ] %}
+                <a href="{{ href }}"{% if active_page == key %} class="active"{% endif %}>{{ label }}</a>
+                {% endfor %}
+            </nav>
+        </div>
+
+        {% block content %}{% endblock %}
+    </div>
+    <script>
+    // Hover-explainer icons (the maintainer, 2026-10-07). See the .info-panel CSS
+    // above for why the panel is position:fixed and therefore has to be
+    // placed from here.
+    //
+    // Hover opens after a beat; CLICK PINS IT. Pinning is not a flourish:
+    // these panels run to several hundred words, and a hover-only panel
+    // closes the moment you move the mouse to scroll it or select a line
+    // out of it. Pinned, it stays until Escape, an outside click, or the
+    // icon again.
+    (function () {
+        const OPEN_DELAY_MS = 120;
+        const GAP = 8;
+        let open = null;        // the .info-wrap currently showing
+        let pinned = false;
+        let openTimer = null;
+
+        function panelOf(wrap) { return wrap.querySelector('.info-panel'); }
+        function dotOf(wrap) { return wrap.querySelector('.info-dot'); }
+
+        function place(wrap) {
+            const panel = panelOf(wrap);
+            const anchor = dotOf(wrap).getBoundingClientRect();
+            // Measure first, then decide: the panel's height depends on how
+            // its text wraps at the width it actually gets.
+            panel.style.left = '0px';
+            panel.style.top = '0px';
+            const box = panel.getBoundingClientRect();
+
+            let left = anchor.left;
+            if (left + box.width > window.innerWidth - GAP) {
+                left = Math.max(GAP, window.innerWidth - box.width - GAP);
+            }
+            // Below the icon normally; above it when that would run off the
+            // bottom and there's more room up top.
+            let top = anchor.bottom + GAP;
+            const below = window.innerHeight - anchor.bottom - GAP * 2;
+            if (box.height > below && anchor.top > below) {
+                top = Math.max(GAP, anchor.top - box.height - GAP);
+            }
+            // Clamp regardless of which side we chose. The flip above is a
+            // preference; this is the guarantee. Without it a panel opened
+            // from an icon near the bottom of a long page could still hang
+            // off the viewport -- which it did, because focusing the button
+            // scrolls it into view and moves the anchor out from under a
+            // position already computed.
+            if (top + box.height > window.innerHeight - GAP) {
+                top = Math.max(GAP, window.innerHeight - box.height - GAP);
+            }
+            panel.style.left = Math.round(left) + 'px';
+            panel.style.top = Math.round(top) + 'px';
+        }
+
+        function show(wrap) {
+            if (open === wrap) return;
+            hide();
+            open = wrap;
+            panelOf(wrap).hidden = false;
+            dotOf(wrap).setAttribute('aria-expanded', 'true');
+            place(wrap);
+            // Focusing the button can scroll it into view, which happens
+            // after this frame -- re-place once the page has settled.
+            requestAnimationFrame(function () { if (open === wrap) place(wrap); });
+        }
+
+        function hide() {
+            if (!open) return;
+            panelOf(open).hidden = true;
+            dotOf(open).setAttribute('aria-expanded', 'false');
+            open = null;
+            pinned = false;
+        }
+
+        document.querySelectorAll('.info-wrap').forEach(function (wrap) {
+            const dot = dotOf(wrap);
+
+            wrap.addEventListener('mouseenter', function () {
+                if (pinned) return;
+                clearTimeout(openTimer);
+                openTimer = setTimeout(function () { show(wrap); }, OPEN_DELAY_MS);
+            });
+            wrap.addEventListener('mouseleave', function () {
+                clearTimeout(openTimer);
+                if (!pinned && open === wrap) hide();
+            });
+            // Keyboard: the icon is a real button, so focus opens it and
+            // blur closes it, unless it's been pinned.
+            dot.addEventListener('focus', function () { if (!pinned) show(wrap); });
+            dot.addEventListener('blur', function () { if (!pinned && open === wrap) hide(); });
+            dot.addEventListener('click', function (event) {
+                event.preventDefault();
+                event.stopPropagation();
+                if (open === wrap && pinned) {
+                    hide();
+                } else {
+                    show(wrap);
+                    pinned = true;
+                }
+            });
+            // A click inside a pinned panel (selecting text, following a
+            // link) must not count as "clicked away".
+            panelOf(wrap).addEventListener('click', function (event) { event.stopPropagation(); });
+        });
+
+        document.addEventListener('click', function () { if (pinned) hide(); });
+        document.addEventListener('keydown', function (event) {
+            if (event.key === 'Escape') hide();
+        });
+        // Fixed positioning doesn't follow the page, so a panel left open
+        // across a scroll would detach from its icon. Re-place it instead
+        // of closing: closing on scroll makes a long panel unreadable,
+        // since reading one often means scrolling the page behind it.
+        window.addEventListener('scroll', function () { if (open) place(open); }, true);
+        window.addEventListener('resize', function () { if (open) place(open); });
+    })();
+
+    // ------------------------------------------------------------------
+    // Clipboard helpers, shared by every page that offers a "copy this
+    // list" button. Moved here from production.html on 2026-10-25, when
+    // the Build Plan grew its own copy buttons: a second definition in a
+    // second template is two behaviours waiting to diverge, and this
+    // one has real subtleties in it (the Multibuy tab format, skipping
+    // zero-quantity lines, the fallback for browsers without
+    // navigator.clipboard).
+    // ------------------------------------------------------------------
+    // "Copy list (name + qty)" on a shopping list -- the maintainer, 2026-09-14:
+    // wants to copy the material names/quantities out rather than
+    // retype them. One line per material as "Name<TAB>Quantity", which
+    // is also exactly the format EVE's own in-game Multibuy window
+    // accepts when pasted straight in -- so this doubles as a one-click
+    // "shop for this" button, not just a plain text copy. `items` is the
+    // shopping list's own line_items passed through Jinja's `tojson`
+    // filter, so the quantities copied are the real integers, not the
+    // comma-formatted ("1,234") display text in the table cells.
+    function copyTextToClipboard(text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            return navigator.clipboard.writeText(text);
+        }
+        // Fallback for a non-secure-context browser without the
+        // Clipboard API (shouldn't happen on localhost, but cheap to
+        // cover): a hidden, off-screen textarea + document.execCommand.
+        return new Promise(function (resolve, reject) {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.left = '-9999px';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            try {
+                if (document.execCommand('copy')) {
+                    resolve();
+                } else {
+                    reject(new Error('execCommand copy failed'));
+                }
+            } catch (err) {
+                reject(err);
+            } finally {
+                document.body.removeChild(ta);
+            }
+        });
+    }
+
+    function copyShoppingList(dataElementId, btn, mode) {
+        // the maintainer, 2026-09-15: "add another copy shopping list, that just
+        // copies what I need to buy and not the entire build" -- keep the
+        // original "copy everything" button (mode 'all', or omitted --
+        // same behavior as before this changed) and add a second one
+        // (mode 'buy') that copies only the qty_from_market portion of
+        // each line -- the part price_materials() (industry_calculator/
+        // pricing.py) determined ISN'T already covered by cost-basis
+        // holdings or untracked assets, i.e. what actually still needs to
+        // be bought. Materials fully covered already (qty_from_market ==
+        // 0) are left out of the 'buy' list entirely rather than copied
+        // as a zero-quantity line, since a "Name<TAB>0" line would just
+        // be noise (or worse, actually get interpreted by EVE's Multibuy
+        // paste as "buy zero").
+        mode = mode || 'all';
+        const originalText = btn.textContent;
+        let items;
+        try {
+            // The data lives in a sibling <script type="application/json">
+            // element (see production.html's own comment on this pattern)
+            // rather than being passed in directly -- a Jinja `tojson`
+            // JSON blob can't safely sit inside a double-quoted onclick
+            // attribute, since JSON's own required double-quotes would
+            // close that attribute early.
+            items = JSON.parse(document.getElementById(dataElementId).textContent);
+        } catch (err) {
+            btn.textContent = 'Copy failed';
+            setTimeout(function () {
+                btn.textContent = originalText;
+            }, 1500);
+            return;
+        }
+        let lines;
+        if (mode === 'plan') {
+            // Build Plan steps carry `to_buy` -- already net of stock
+            // shared out across the whole plan server-side (see
+            // build_plan.get_plan). Zero-quantity lines are dropped for
+            // the same reason as 'buy' below: EVE's Multibuy reads
+            // "Name<TAB>0" as an order for none.
+            lines = items
+                .filter(function (m) { return m.to_buy > 0; })
+                .map(function (m) { return m.name + '\t' + m.to_buy; });
+        } else if (mode === 'buy') {
+            lines = items
+                .filter(function (m) { return m.qty_from_market > 0; })
+                .map(function (m) { return m.name + '\t' + m.qty_from_market; });
+        } else {
+            lines = items.map(function (m) { return m.name + '\t' + m.quantity; });
+        }
+        if (lines.length === 0) {
+            // Everything on this list is already covered by cost basis /
+            // untracked assets -- nothing to buy, so there's nothing
+            // meaningful to put on the clipboard. Say so rather than
+            // silently copying an empty string (which would look
+            // identical to a real failure once pasted).
+            btn.textContent = 'Nothing to buy';
+            setTimeout(function () {
+                btn.textContent = originalText;
+            }, 1500);
+            return;
+        }
+        const text = lines.join('\n');
+        copyTextToClipboard(text)
+            .then(function () {
+                btn.textContent = 'Copied ✓';
+            })
+            .catch(function () {
+                btn.textContent = 'Copy failed';
+            })
+            .finally(function () {
+                setTimeout(function () {
+                    btn.textContent = originalText;
+                }, 1500);
+            });
+    }
+    </script>
+    {% block extra_scripts %}{% endblock %}
+</body>
+</html>

@@ -1,0 +1,47 @@
+# Secrets / tokens -- never commit these
+.env
+*.env
+!.env.example
+esi_client_id.txt
+token.json
+tokens/
+
+# Local database and per-user data
+*.db
+*.sqlite
+*.sqlite3
+eve_trader.sqbpro
+
+# Generated caches (rebuilt automatically; etag_cache.json gets large)
+category_cache.json
+etag_cache.json
+market_prices_cache.json
+market_group_tree_cache.json
+
+# Debug logs written next to the database
+*_debug.log
+
+# Screenshots and scratch output -- these can contain real account figures
+Claude outputs/
+*.png
+*.jpg
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Packaging outputs
+build/
+dist/
+*.manifest
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

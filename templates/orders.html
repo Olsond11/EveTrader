@@ -1,0 +1,503 @@
+{% extends "base.html" %}
+{% block title %}My Orders{% endblock %}
+{% block extra_style %}
+        html, body { max-width: 100%; overflow-x: hidden; }
+        /* Side-by-side (flex, then grid auto-fit) both still squeezed each
+           table into ~650-660px. That's fine most of the time, but the
+           table's real minimum width shifts row to row -- a 7-digit ISK
+           price (very common in EVE, e.g. the 1,980,000.00 buy order)
+           widens the price columns just enough to push the table a bit
+           past the card's width. The card itself didn't overflow the
+           page, but the table INSIDE it did, so the last column or two
+           (Actions) silently scrolled out of view via overflow-x:auto --
+           easy to miss since Chrome's overlay scrollbar is faint on a
+           dark background, which is exactly what the last screenshot
+           showed (blank space to the right of "My Buy Orders" with no
+           visible content or scrollbar hint). Simplest fix: stop trying
+           to fit two 6-column tables side by side at all. Stack Sell
+           Orders above Buy Orders, each getting the full page width, so
+           there's always enough room regardless of price length. */
+        .columns { display: flex; flex-direction: column; gap: 24px; }
+        .column {
+            width: 100%;
+            background: rgba(var(--panel-rgb), 0.95);
+            border: 1px solid var(--line);
+            border-radius: 12px;
+            padding: 18px;
+            /* Fallback for very narrow browser windows only. */
+            overflow-x: auto;
+        }
+        h1 { margin-top: 0; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--line); vertical-align: top; }
+        th:first-child, td:first-child { text-align: left; }
+        /* Hub comparison toggles (2026-10-05). Its own row above the two
+           tables rather than inline with them: it governs BOTH, and a
+           control that changes two things shouldn't look like it belongs
+           to whichever one it happens to sit next to. */
+        .compare-hubs-form {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 14px;
+            margin: 0 0 18px;
+        }
+        .compare-hubs-form label {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            cursor: pointer;
+        }
+        .best { color: var(--good); font-weight: bold; }
+        .undercut { color: var(--bad); font-weight: bold; }
+        .muted { color: var(--muted); }
+        /* The shortfall sits under the floor rather than beside it --
+           run together on one line ("58,100.56 -4,100.56") the two
+           numbers read as one mangled figure. */
+        .be-gap { display: block; font-size: 0.82rem; font-weight: normal; }
+        .action-btn {
+            padding: 6px 10px;
+            border-radius: 6px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--text);
+            font-weight: 600;
+            font-size: 12px;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .action-btn:disabled { opacity: 0.6; cursor: default; }
+        .station-link {
+            background: none;
+            border: none;
+            padding: 0;
+            color: var(--accent);
+            text-decoration: underline;
+            cursor: pointer;
+            font-size: 13px;
+            text-align: left;
+            white-space: normal;
+            word-break: break-word;
+        }
+        .station-link:disabled { opacity: 0.6; cursor: default; text-decoration: none; }
+        .sec-badge {
+            display: inline-block;
+            min-width: 26px;
+            padding: 1px 5px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: 700;
+            text-align: center;
+            margin-right: 6px;
+        }
+        .sec-high { background: rgba(87, 217, 139, 0.18); color: var(--good); }
+        .sec-low { background: rgba(255, 184, 92, 0.18); color: var(--warn); }
+        .sec-null { background: rgba(255, 107, 107, 0.18); color: var(--bad); }
+        .sec-unknown { background: rgba(158, 178, 209, 0.18); color: var(--muted); }
+        .cache-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 14px;
+            margin: 0 0 18px;
+            border-radius: 999px;
+            font-size: 13px;
+            border: 1px solid var(--line);
+            background: var(--panel-alt);
+            color: var(--muted);
+        }
+        .cache-badge .cache-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--muted);
+            flex-shrink: 0;
+        }
+        .cache-badge strong { color: var(--text); }
+        .cache-badge.fresh {
+            border-color: var(--accent);
+            background: rgba(84, 208, 255, 0.12);
+            color: var(--text);
+        }
+        .cache-badge.fresh .cache-dot { background: var(--good); box-shadow: 0 0 6px var(--good); }
+        .cache-badge.expired {
+            border-color: var(--bad);
+            background: rgba(255, 107, 107, 0.1);
+            color: var(--text);
+        }
+        .cache-badge.expired .cache-dot { background: var(--bad); }
+{% endblock %}
+{# The slow-order view: what this order earns per DAY on the capital it
+   is holding, rather than what it earns per trade. The maintainer, 2026-10-30:
+   "a 20% margin that takes 30 days to fill can be worse than a 4% margin
+   that cycles weekly."
+
+   Every missing input says which one is missing. This number decides
+   what he keeps and what he cancels, so a blank with no cause invites
+   him to assume the worst about the order rather than about the data. #}
+{% macro standing_view(s) %}
+{% set st = s.standing %}
+{% if not st %}
+<span class="muted">&mdash;</span>
+{% elif st.return_per_day is not none %}
+<span class="{{ 'bad' if st.return_per_day < 0 else 'good' }}"
+      title="Margin after fees, across the whole order, divided by the capital it ties up and the days it should take to fill. Comparable across items of any price -- which is the point, since a fat margin that sits for a month can be worth less than a thin one that turns over weekly.{% if st.reprice_drag %} Relist fees for about {{ "%.0f"|format(st.reprice_drag.expected) }} reprices ({{ "{:,.0f}".format(st.reprice_drag.total) }} ISK) are already deducted, at the rate this app has actually recorded you repricing{{ ' this item' if st.reprice_drag.source == 'item' else ' your orders overall' }}.{% else %} This EXCLUDES the cost of repricing -- there isn't enough recorded change history yet to estimate how often this order would need moving.{% endif %}">{{
+    "%.2f"|format(st.return_per_day * 100) }}%/day</span>
+{% if st.reprice_drag %}
+<span class="muted" title="Repricing is charged a relist fee each time, and it comes out of this trade. {{ "{:,.0f}".format(st.reprice_drag.fee_each) }} ISK a move, about {{ "%.2f"|format(st.reprice_drag.rate_per_day) }} moves a day.">&middot;
+    after ~{{ "%.0f"|format(st.reprice_drag.expected) }} reprice{{ "" if st.reprice_drag.expected|round|int == 1 else "s" }}</span>
+{% endif %}
+<span class="muted" title="Estimated at {{ "%.0f"|format(st.daily_volume) }} units traded a day in this region, of which a conservative share is assumed to be yours.">&middot;
+    fills in ~{{ "%.0f"|format(st.fill_days) }}d</span>
+{% if st.capital_locked %}
+<span class="muted" title="What this order is holding: for a sell order, what the stock cost you; for a buy order, the ISK committed.">&middot;
+    {{ "{:,.0f}".format(st.capital_locked) }} ISK tied up</span>
+{% endif %}
+{% else %}
+<span class="muted" title="Return per day needs a margin, a capital figure and an expected fill time. This says which one is missing rather than leaving a blank you'd have to interpret.">{{ st.reason or "not enough data" }}</span>
+{% if st.fill_days is not none %}
+<span class="muted">&middot; fills in ~{{ "%.0f"|format(st.fill_days) }}d</span>
+{% endif %}
+{% endif %}
+{% endmacro %}
+
+{# The buy side of the same question. A buy order cannot have a return per
+   day -- there is no sell price in it to measure one against -- but the
+   two things it DOES know are the two that matter for slow capital: how
+   much ISK is committed, and how long before that ISK turns back into
+   stock. A 90M buy order that takes six weeks to fill is the exact
+   problem the maintainer's step 2 is about, and leaving the buy table blank would
+   hide it on the side where the money is actually parked. #}
+{% macro standing_buy_view(s) %}
+{% set st = s.standing %}
+{% if not st %}
+<span class="muted">&mdash;</span>
+{% else %}
+{% if st.capital_locked %}
+<span title="The ISK committed to this order: your bid times the volume still outstanding. Exact, unlike a sell order's capital, which depends on what the stock cost you.">{{
+    "{:,.0f}".format(st.capital_locked) }} ISK</span>
+{% else %}
+<span class="muted">&mdash;</span>
+{% endif %}
+{% if st.fill_days is not none %}
+<span class="muted" title="Estimated at {{ "%.0f"|format(st.daily_volume) }} units traded a day in this region, of which a conservative share is assumed to be yours.">&middot;
+    fills in ~{{ "%.0f"|format(st.fill_days) }}d</span>
+{% elif st.reason %}
+<span class="muted">&middot; {{ st.reason if "history" in st.reason else "fill time unknown" }}</span>
+{% endif %}
+{% endif %}
+{% endmacro %}
+
+{# Three different dates, and they are not interchangeable.
+
+   `issued` is NOT when an order was created -- ESI resets it every time
+   you modify the order (998 of 998 observed reprices moved it, on the maintainer's
+   own change log). The first version of this column printed exactly that
+   as "age", which on an actively repriced order reported days where the
+   truth was weeks.
+
+   So: how long it has really been up (a lower bound, since it may predate
+   anything this app saw), how long the current PRICE has stood, and how
+   long until it lapses. A dash where the expiry should be is honest --
+   orders synced before `duration` was captured have no knowable end. #}
+{% macro order_age(s) %}
+{% if s.on_market_days is not none %}
+<span class="muted" title="How long this order has been on the market, from the earliest issue date this app ever recorded for it. 'At least', because the order may have existed before the app started watching -- and because ESI resets the issue date every time an order is modified, so the raw value only tells you when you last touched it.">on market &ge;{{
+    "%.0f"|format(s.on_market_days) }}d</span>
+{% if s.repriced_days_ago is not none and s.repriced_days_ago < s.on_market_days - 0.5 %}
+<span class="muted" title="Time since you last modified this order. Repricing resets the order's clock -- including its expiry -- so this is how long the current price has stood.">&middot;
+    repriced {{ "%.0f"|format(s.repriced_days_ago) }}d ago</span>
+{% endif %}
+{% if s.days_left is not none %}
+<span class="{{ 'bad' if s.expiring_soon else 'muted' }}"
+      title="Expires {{ s.expires_at[:16] | replace('T', ' ') }} ({{ s.duration }}-day order, counted from the last time it was modified). An order that lapses stops working without anything looking wrong.">&middot;
+    {% if s.days_left <= 0 %}expired{% else %}{{ "%.0f"|format(s.days_left) }}d left{% endif %}</span>
+{% else %}
+<span class="muted" title="This order was synced before the app recorded order duration. Its expiry will appear after the next refresh.">&middot; expiry unknown</span>
+{% endif %}
+{% endif %}
+{% endmacro %}
+
+{% block content %}
+        <div id="cache-countdown" class="cache-badge"
+            data-has-data="{{ 'true' if hub_cache_status.has_data else 'false' }}"
+            data-seconds-remaining="{{ hub_cache_status.seconds_remaining }}"
+            data-ttl-seconds="{{ hub_cache_status.ttl_seconds }}"><span class="cache-dot"></span><span class="cache-badge-text"></span></div>
+
+{# WHY A REPRICE CAN TAKE A WHILE TO SHOW (the maintainer, 2026-10-28).
+   The badge above is about MARKET prices. This one is about HIS OWN
+   orders, and it answers a different question: the app polls ESI every
+   five minutes, but ESI serves this endpoint from CCP's own cache, and
+   nothing the app does can make it hand back something newer. Read off
+   the response's Expires/Last-Modified rather than assumed, so the
+   number is CCP's, not ours. #}
+{% if orders_cache and orders_cache.cache_window_seconds %}
+<p class="muted" id="orders-cache-note" style="margin: 0 0 12px;"
+   data-expires-epoch="{{ orders_cache.expires_epoch or '' }}"
+   data-window-minutes="{{ (orders_cache.cache_window_seconds / 60) | round | int }}"
+   title="ESI serves your orders from its own cache and refreshes it on this timer. The app polls every 5 minutes, but a reprice you make in game can't appear here until CCP's cache turns over -- polling faster changes nothing.">
+    ESI caches your orders for
+    {{ (orders_cache.cache_window_seconds / 60) | round | int }} minutes.
+</p>
+{% endif %}
+
+{#
+   One definition of the three columns both tables share, so a buy row and
+   a sell row can never drift into saying different things about the same
+   numbers -- which is how the buy side quietly went months showing a
+   price that was really just a copy of the maintainer's own (2026-10-05).
+#}
+{% macro price_and_status(s) %}
+                        <td class="{{ 'muted' if s.best_price is none else '' }}">{% if s.best_price is none %}&mdash;{% else %}{{ "{:,.2f}".format(s.best_price) }}{% endif %}</td>
+                        <td class="{{ 'muted' if s.status_unknown or not s.has_competition else ('best' if s.is_best else 'undercut') }}"
+                            {% if not s.status_unknown and not s.has_competition %}title="Nobody else has an order of this type at this exact location, so there is nothing here to be better or worse than. That is not the same as winning -- check the hub columns for where you are actually competing."{% endif %}>
+                            {% if s.status_unknown %}Unknown
+                            {% elif not s.has_competition %}No competition here
+                            {% else %}{{ "Best" if s.is_best else "Undercut" }}{% endif %}
+                        </td>
+{% endmacro %}
+{% macro hub_cells(s) %}
+                        {% for c in s.hub_comparisons %}
+                        <td class="{{ 'muted' if c.unknown or c.best_price is none else ('undercut' if c.beats_you else 'best') }}"
+                            {% if c.unknown %}title="Couldn't read that hub's order book just now."
+                            {% elif c.is_own_location %}title="This order is already here -- the Best Price column beside it IS this hub."
+                            {% elif c.best_price is none %}title="No order of this type at that hub's main station."{% endif %}>
+                            {% if c.unknown %}?
+                            {% elif c.is_own_location %}<span title="already here">&#8226;</span>
+                            {% elif c.best_price is none %}&mdash;
+                            {% else %}{{ "{:,.2f}".format(c.best_price) }}{% endif %}
+                        </td>
+                        {% endfor %}
+{% endmacro %}
+
+            <form method="POST" action="/settings/order_compare_hubs" class="compare-hubs-form">
+                <span class="muted">Also compare against:</span>
+                {% for hub in all_hub_names %}
+                <label title="Shows the best competing price for each order at {{ hub }}'s main station. Useful when you buy somewhere cheap and sell somewhere else -- an order's own location only tells you about the people standing next to it.">
+                    <input type="checkbox" name="compare_hubs" value="{{ hub }}"
+                           {% if hub in compare_hubs %}checked{% endif %} onchange="this.form.submit()">
+                    <span>{{ hub }}</span>
+                </label>
+                {% endfor %}
+                <noscript><button type="submit" class="action-btn">Apply</button></noscript>
+            </form>
+
+        <div class="columns">
+            <div class="column">
+                <h1>My Sell Orders</h1>
+                <table>
+                    <tr><th>Item</th><th title="How long this order has been up, and how long it has left before it lapses. A lapsed order is capital sitting idle with nothing to flag it.">Age</th><th>Station</th><th>My Price</th><th title="What this has to sell above to not lose money from here forward: your cost basis for the stock you still hold, plus the buy-side broker fee already sunk into it, grossed up for the sales tax and broker fee you'll pay on the sale. A dash means there's no cost basis on record for it.">Breakeven</th><th title="The best competing price at this order's OWN station. A dash means nobody else has one there.">Best Price</th><th>Status</th><th title="What this order earns per day on the capital it ties up, with how long it should take to fill. The number to rank slow orders by: a fat margin that sits for a month can be worth less than a thin one that turns over weekly.">Return/day</th>{% for hub in compare_hubs %}<th title="Best competing price at {{ hub }}'s main station.">{{ hub }}</th>{% endfor %}<th>Building</th><th>Actions</th></tr>
+                    {% for s in statuses if not s.is_buy_order %}
+                    <tr>
+                        <td>{{ s.name }}</td>
+                        <td>{{ order_age(s) }}</td>
+                        <td class="muted">
+                            <span class="sec-badge sec-{{ s.security_label }}">{{ "%.1f"|format(s.security_status) if s.security_status is not none else "?" }}</span>
+                            {% if s.location_id %}<button type="button" class="station-link" onclick="setWaypoint({{ s.location_id }}, this)">{{ s.station_name }}</button>{% else %}{{ s.station_name }}{% endif %}
+                        </td>
+                        <td class="{{ 'bad' if s.under_breakeven else '' }}">{{ "{:,.2f}".format(s.my_price) }}</td>
+                        <td class="{{ 'bad' if s.under_breakeven else 'muted' }}">
+                            {% if s.breakeven is not none %}
+                            {{ "{:,.2f}".format(s.breakeven) }}
+                            {% if s.under_breakeven %}
+                            <span class="be-gap" title="This order is priced below what the stock cost you. Selling here loses {{ '{:,.2f}'.format(s.breakeven_gap) }} a unit.">&minus;{{ "{:,.2f}".format(s.breakeven_gap) }} a unit</span>
+                            {% endif %}
+                            {% if s.reprice_fee is not none %}
+                            <span class="be-gap{{ ' bad' if s.reprice_clears_floor is false else '' }}"
+                                  title="Undercutting to {{ '{:,.2f}'.format(s.reprice_to) }} costs {{ '{:,.2f}'.format(s.reprice_fee) }} ISK in broker fees right away, charged on this order's whole remaining value. That money is spent whether or not it sells, so it lands on this stock and lifts the floor to {{ '{:,.2f}'.format(s.reprice_breakeven) }}{% if s.reprice_clears_floor is false %} -- which the new price would be under{% endif %}.">
+                                reprice &rarr; {{ "{:,.2f}".format(s.reprice_breakeven) }}
+                            </span>
+                            {% endif %}
+                            {% else %}&mdash;{% endif %}
+                        </td>
+{{ price_and_status(s) }}
+                        <td>{{ standing_view(s) }}</td>
+{{ hub_cells(s) }}
+                        <td class="{{ 'muted' if s.type_id not in jobs_by_product_type_id else 'best' }}"
+                            {% if s.type_id in jobs_by_product_type_id %}
+                            title="{% for j in jobs_by_product_type_id[s.type_id] %}{{ j.character_name }}: {{ j.runs }} run{{ 's' if j.runs != 1 else '' }}, done {{ j.end_date }}{% if not loop.last %}; {% endif %}{% endfor %}"
+                            {% endif %}>
+                            {% if s.type_id in jobs_by_product_type_id %}
+                                {{ jobs_by_product_type_id[s.type_id] | length }} job{{ 's' if jobs_by_product_type_id[s.type_id] | length != 1 else '' }}
+                            {% else %}
+                                &mdash;
+                            {% endif %}
+                        </td>
+                        <td>
+                            <button type="button" class="action-btn" onclick="openInGame({{ s.type_id }}, this)">Open in EVE</button>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </table>
+            </div>
+
+            <div class="column">
+                <h1>My Buy Orders</h1>
+                <table>
+                    <tr><th>Item</th><th title="How long this order has been up, and how long it has left before it lapses.">Age</th><th>Station</th><th>My Price</th><th title="The best competing price at this order's OWN station. A dash means nobody else has one there.">Best Price</th><th>Status</th><th title="ISK committed to this order and how long it should take to fill. A buy order has no return per day of its own -- it has no sell price in it -- but this is the capital it is holding meanwhile.">Tied up</th>{% for hub in compare_hubs %}<th title="Best competing price at {{ hub }}'s main station.">{{ hub }}</th>{% endfor %}<th>Actions</th></tr>
+                    {% for s in statuses if s.is_buy_order %}
+                    <tr>
+                        <td>{{ s.name }}</td>
+                        <td>{{ order_age(s) }}</td>
+                        <td class="muted">
+                            <span class="sec-badge sec-{{ s.security_label }}">{{ "%.1f"|format(s.security_status) if s.security_status is not none else "?" }}</span>
+                            {% if s.location_id %}<button type="button" class="station-link" onclick="setWaypoint({{ s.location_id }}, this)">{{ s.station_name }}</button>{% else %}{{ s.station_name }}{% endif %}
+                        </td>
+                        <td>{{ "{:,.2f}".format(s.my_price) }}</td>
+{{ price_and_status(s) }}
+                        <td>{{ standing_buy_view(s) }}</td>
+{{ hub_cells(s) }}
+                        <td>
+                            <button type="button" class="action-btn" onclick="openInGame({{ s.type_id }}, this)">Open in EVE</button>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </table>
+            </div>
+        </div>
+{% endblock %}
+{% block extra_scripts %}
+<script>
+    function postRemoteAction(url, btn, successText, failMessage) {
+        const originalText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '...';
+        fetch(url, { method: 'POST' })
+            .then((response) => response.json().then((data) => ({ ok: response.ok, data: data })))
+            .then(({ ok, data }) => {
+                if (ok && data.ok) {
+                    btn.textContent = successText;
+                } else {
+                    btn.textContent = 'Failed';
+                    alert((data && data.message) || failMessage);
+                }
+            })
+            .catch(() => {
+                btn.textContent = 'Failed';
+                alert('Request failed -- is the app server reachable?');
+            })
+            .finally(() => {
+                setTimeout(function () {
+                    btn.disabled = false;
+                    btn.textContent = originalText;
+                }, 1500);
+            });
+    }
+
+    function openInGame(typeId, btn) {
+        postRemoteAction('/open_in_game/market/' + typeId, btn, 'Opened ✓', 'Could not open the market window in-game.');
+    }
+
+    function setWaypoint(locationId, btn) {
+        postRemoteAction('/open_in_game/waypoint/' + locationId, btn, 'Set ✓', 'Could not set the waypoint in-game.');
+    }
+
+    // Countdown to when the shared hub order-book cache expires (see
+    // station_trading.get_hub_cache_status). This page's undercut checks
+    // for orders sitting in a major hub read from that same cache (see
+    // undercut_check.get_order_book_for_check) rather than hitting ESI
+    // live per order, so this tells you whether reloading this page right
+    // now will reuse cached prices or pull fresh ones. Orders outside the
+    // 5 tracked hubs use their own short 60s cache instead, which isn't
+    // reflected here. Purely informational either way -- doesn't trigger
+    // anything itself.
+    (function () {
+        const el = document.getElementById('cache-countdown');
+        if (!el) {
+            return;
+        }
+        const textEl = el.querySelector('.cache-badge-text');
+        const hasData = el.dataset.hasData === 'true';
+        let secondsRemaining = Math.round(Number(el.dataset.secondsRemaining) || 0);
+
+        function formatMMSS(totalSeconds) {
+            const clamped = Math.max(0, totalSeconds);
+            const m = Math.floor(clamped / 60);
+            const s = clamped % 60;
+            return m + ':' + String(s).padStart(2, '0');
+        }
+
+        function render() {
+            if (!hasData) {
+                el.classList.remove('fresh', 'expired');
+                textEl.textContent = 'No market data fetched yet -- the next check will pull fresh prices from ESI.';
+            } else if (secondsRemaining <= 0) {
+                el.classList.remove('fresh');
+                el.classList.add('expired');
+                textEl.textContent = 'Cached prices have expired -- reloading this page will pull fresh data from ESI.';
+            } else {
+                el.classList.remove('expired');
+                el.classList.add('fresh');
+                textEl.innerHTML = 'Undercut checks for hub orders are using cached prices -- refreshes from ESI in <strong>' + formatMMSS(secondsRemaining) + '</strong>';
+            }
+        }
+
+        render();
+        if (hasData && secondsRemaining > 0) {
+            const tick = setInterval(function () {
+                secondsRemaining -= 1;
+                render();
+                if (secondsRemaining <= 0) {
+                    clearInterval(tick);
+                }
+            }, 1000);
+        }
+    })();
+
+    // ESI's cache on YOUR OWN orders, counting down live (the maintainer,
+    // 2026-10-30). Different question from the badge above, which is
+    // about market prices: this one is why a reprice you just made in
+    // game hasn't appeared yet.
+    //
+    // Counts against an ABSOLUTE expiry rather than decrementing a
+    // number once a second. A decrementing counter drifts whenever the
+    // tab is backgrounded (browsers throttle timers), and is simply
+    // wrong after the machine sleeps -- on a page whose entire subject
+    // is how stale the data is, a clock that lies about staleness is
+    // worse than no clock. Date.now() against a fixed target can't
+    // drift.
+    (function () {
+        const note = document.getElementById('orders-cache-note');
+        if (!note) {
+            return;
+        }
+        const expiresEpoch = Number(note.dataset.expiresEpoch);
+        const windowMinutes = note.dataset.windowMinutes;
+        if (!expiresEpoch) {
+            return;   // no Expires header on record -- the static line stands
+        }
+
+        function formatMMSS(totalSeconds) {
+            const clamped = Math.max(0, Math.round(totalSeconds));
+            const m = Math.floor(clamped / 60);
+            const s = clamped % 60;
+            return m + ':' + String(s).padStart(2, '0');
+        }
+
+        function render() {
+            const remaining = expiresEpoch - (Date.now() / 1000);
+            if (remaining > 0) {
+                note.innerHTML = 'ESI caches your orders for ' + windowMinutes +
+                    ' minutes &mdash; this copy is good for another <strong>' +
+                    formatMMSS(remaining) + '</strong>';
+                return true;
+            }
+            // Expired is not "refreshed": the app picks the new copy up
+            // on its own next sync, so say that rather than implying the
+            // page is already showing something newer.
+            note.innerHTML = 'ESI caches your orders for ' + windowMinutes +
+                ' minutes &mdash; <strong>this copy has expired</strong>, so the ' +
+                'next sync will pull new data.';
+            return false;
+        }
+
+        if (render()) {
+            const tick = setInterval(function () {
+                if (!render()) {
+                    clearInterval(tick);
+                }
+            }, 1000);
+        }
+    })();
+</script>
+{% endblock %}
