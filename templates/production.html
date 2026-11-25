@@ -66,6 +66,18 @@
             color: var(--text);
             font-size: 13px;
         }
+        /* Informational sibling of .warn-box -- accent rather than warn,
+           because "here is what this was priced as" is context, not a
+           problem. Same token-based colours so both themes follow. */
+        .note-box {
+            background: rgba(84, 208, 255, 0.08);
+            border: 1px solid var(--accent);
+            border-radius: 8px;
+            padding: 10px 14px;
+            margin-bottom: 18px;
+            color: var(--text);
+            font-size: 13px;
+        }
         .activity-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
         .activity-tabs label {
             padding: 8px 14px;
@@ -727,6 +739,20 @@ Combined materials for the requested runs of each blueprint above, priced live a
                silently -- the whole problem was that nothing on the page could tell
                him. #}
             {{ stock_notices(shopping_list) }}
+            {# Materials are costed PER JOB, because CCP rounds each job up on
+               its own -- so the same runs split across more jobs need MORE
+               material. This figure is the MINIMUM number of jobs, so the
+               quantities below are a floor. Saying so matters: if he splits
+               the work further than this, the list is short again, and
+               silence would make that look like the same old bug. #}
+            {% set split_blueprints = shopping_list.blueprints | selectattr("job_count", "defined") | selectattr("job_count", "gt", 1) | list %}
+            {% if split_blueprints %}
+            <div class="note-box">
+                Priced as {% for bp in split_blueprints %}{{ bp.job_count }} job{{ "" if bp.job_count == 1 else "s" }} of {{ bp.name }}{% if bp.max_runs_per_job %} (max {{ bp.max_runs_per_job }} runs per job){% endif %}{% if not loop.last %}, {% endif %}{% endfor %}.
+                Each job rounds its materials up separately, so splitting the same runs
+                across more jobs than this needs a little more of each material.
+            </div>
+            {% endif %}
             {% set overrun_blueprints = shopping_list.blueprints | selectattr("runs_exceed_available") | list %}
             {% if overrun_blueprints %}
             <div class="warn-box">

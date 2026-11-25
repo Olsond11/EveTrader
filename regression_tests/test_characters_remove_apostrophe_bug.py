@@ -15,6 +15,9 @@ browser and checks whether the onsubmit handler is even valid JavaScript.
 """
 import sys, types, tempfile, time
 
+import pathlib
+import tempfile
+
 import test_support
 test_support.install_stubs()
 
@@ -36,7 +39,18 @@ client = flaskapp.app.test_client()
 resp = client.get("/characters")
 html = resp.data.decode("utf-8")
 
-with open("/tmp/characters_page_apostrophe.html", "w") as f:
+# Written to the platform's temp directory rather than a hardcoded
+# POSIX path. /tmp does not exist on Windows, so this test could only
+# ever pass on Linux or macOS -- it failed for the maintainer the first time
+# the suite ran on the machine the app is actually developed on, and
+# would fail the same way for any tester cloning the repo onto Windows.
+#
+# encoding='utf-8' is the OTHER half, and it was missed the first
+# time: Windows defaults open() to cp1252, and this page contains a
+# check mark (U+2713), so the write raised UnicodeEncodeError even
+# once the path was right. Two platform assumptions on one line.
+_PAGE = pathlib.Path(tempfile.gettempdir()) / "characters_page_apostrophe.html"
+with open(_PAGE, "w", encoding="utf-8") as f:
     f.write(html)
 
 # Show exactly what got rendered for D'Argent's Remove button.
@@ -53,7 +67,7 @@ with sync_playwright() as p:
     console_errors = []
     page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
     page.on("pageerror", lambda exc: console_errors.append(str(exc)))
-    page.goto(f"file:///tmp/characters_page_apostrophe.html")
+    page.goto(_PAGE.as_uri())
 
     # Find D'Argent's remove form/button specifically.
     row = page.locator("tr", has_text="D'Argent")

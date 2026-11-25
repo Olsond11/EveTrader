@@ -105,6 +105,14 @@ conn.execute("INSERT INTO stations (location_id, name, system_id, is_structure) 
 conn.commit(); conn.close()
 
 import industry_calculator as ic
+
+# Install-cost estimation reaches ESI /markets/prices/ for real on a
+# cold cache, and this test's margins depend on the job cost it derives
+# from them -- so before this fixture existed, the blueprint was being
+# ranked against the live Jita market. Fixed values, with the system's
+# manufacturing cost index already pinned to 0.0 above, make the install
+# cost a known quantity instead of today's weather.
+test_support.block_market_prices({100: 1000.0, 300: 100.0, 400: 10.0})
 import report
 PRICES = {300: 1000.0, 400: 100.0}
 ic.market_browser.get_item_order_book = lambda t, h: {

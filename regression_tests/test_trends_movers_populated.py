@@ -1,3 +1,4 @@
+import os
 import sys, types, tempfile, re, json
 
 import test_support
@@ -49,12 +50,23 @@ client = app_module.app.test_client()
 resp = client.get("/trends?view=movers")
 print("status:", resp.status_code)
 html = resp.get_data(as_text=True)
-open("/tmp/trends_movers_populated.html", "w").write(html)
+# Written to the platform's temp directory rather than a hardcoded
+# POSIX path. /tmp does not exist on Windows, so this test could only
+# ever pass on Linux or macOS -- it failed for the maintainer the first time
+# the suite ran on the machine the app is actually developed on, and
+# would fail the same way for any tester cloning the repo onto Windows.
+#
+# encoding='utf-8' is the OTHER half, and it was missed the first
+# time: Windows defaults open() to cp1252, and this page contains a
+# check mark (U+2713), so the write raised UnicodeEncodeError even
+# once the path was right. Two platform assumptions on one line.
+_TMP = tempfile.gettempdir()
+open(os.path.join(_TMP, "trends_movers_populated.html"), "w", encoding="utf-8").write(html)
 
 m = re.search(r"<script>(.*)</script>", html, re.DOTALL)
 assert m
 script = m.group(1)
-open("/tmp/trends_script_populated.js", "w").write(script)
+open(os.path.join(_TMP, "trends_script_populated.js"), "w", encoding="utf-8").write(script)
 print("script length:", len(script))
 
 # Button should NOT be disabled (status is "done", not "running")

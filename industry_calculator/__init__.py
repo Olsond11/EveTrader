@@ -167,6 +167,8 @@ from .skills import (
     check_activity_skills,
     get_active_jobs_by_product_type,
     get_material_requirements,
+    get_material_requirements_for_jobs,
+    material_for_job,
     get_invention_materials,
     get_invention_probability,
 )

@@ -81,6 +81,19 @@ conn.close()
 
 import diagnose_blueprint as diag
 
+# THE SUITE MUST NOT TOUCH THE NETWORK. --lots reaches
+# manufactured_lots, whose cost-basis sanity gate calls
+# industry_calculator.get_adjusted_prices() -- a real ESI request to
+# /markets/prices/.
+#
+# This leak predates today and hid for weeks because that helper caches
+# to disk: on any machine that had run the app for real the cache was
+# warm and no request went out, so the network scan came back clean. It
+# only appears on a cold cache, which is exactly the state a fresh
+# checkout or a CI box is in. A test that passes only because of
+# leftover local state is not passing.
+test_support.block_market_prices()
+
 # --standing reaches the live hub order book, which no test may do. The
 # screen itself is covered by test_standing_order_discovery; what is
 # being smoke-tested here is that the MODE still runs and still prints

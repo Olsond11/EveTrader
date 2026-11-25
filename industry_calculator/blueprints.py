@@ -1076,4 +1076,11 @@ def job_plan(cur, blueprint_type_id, runs_needed, corp_ids=(),
     result["max_runs_per_job"] = cap
     result["has_unlimited"] = has_unlimited
     result["free_copies"] = len(runs)
+    # The per-job run counts, not just how many jobs. Materials are
+    # rounded up once per job, so this is what anything costing a build
+    # has to iterate -- assembled here with the cap and the free copies
+    # rather than re-derived by each caller, which is how the shopping
+    # list and the plan ended up disagreeing in the first place.
+    result["run_split"] = job_count.job_run_split(
+        runs_needed, runs, has_unlimited=has_unlimited, max_runs_per_job=cap)
     return result

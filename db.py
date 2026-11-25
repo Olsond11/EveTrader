@@ -305,6 +305,13 @@ def run_schema_migrations():
     add_column_if_missing("corporations", "sync_failures", "INTEGER")
     add_column_if_missing("build_plan_items", "build_location_id", "INTEGER")
 
+    # 2026-11-23: lets --contracts distinguish "synced, found nothing"
+    # from "never synced". See the column's note in Schema.sql for why
+    # an empty contracts table is otherwise unreadable. NULL on an
+    # existing database until that character's next successful sync,
+    # which is correct: it has genuinely never been recorded.
+    add_column_if_missing("characters", "contracts_synced_at", "REAL")
+
     # 2026-11-06: contract tracking (the maintainer: "Is there a way to track
     # contracts?"). The contracts/contract_items tables need NO entry
     # here -- they're brand new, so the CREATE TABLE IF NOT EXISTS pass

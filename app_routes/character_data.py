@@ -233,6 +233,11 @@ def _refresh_contracts(char_id, token):
     try:
         contracts_data = _app.fetch_character_contracts(char_id, token)
         _app.store_contracts(char_id, contracts_data)
+        # After the store commits, so the stamp can never claim contracts
+        # that aren't there. Inside the same try as the fetch, so a failed
+        # fetch leaves the previous stamp (or NULL) untouched rather than
+        # advancing it -- see record_contracts_sync.
+        _app.record_contracts_sync(char_id)
     except requests.exceptions.RequestException as exc:
         print(f"Character data refresh ({char_id}): contracts sync skipped ({exc})")
         return

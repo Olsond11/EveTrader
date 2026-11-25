@@ -58,18 +58,34 @@ def main():
         start = time.time()
         proc = subprocess.run([sys.executable, str(test_path)], cwd=str(THIS_DIR))
         elapsed = time.time() - start
-        ok = proc.returncode == 0
-        results.append((test_path.name, ok, elapsed))
-        if not ok:
+        # Exit 2 means "this test cannot run here and knows why" -- see
+        # test_trade_timing_localtz, which needs POSIX time.tzset(). It
+        # is reported as SKIP rather than PASS on purpose: a test that
+        # quietly does nothing while counting as a pass is worse than
+        # one that fails, because nobody ever looks at it again.
+        if proc.returncode == 0:
+            status = "PASS"
+        elif proc.returncode == 2:
+            status = "SKIP"
+        else:
+            status = "FAIL"
+        results.append((test_path.name, status, elapsed))
+        if status == "FAIL":
             print(f"[FAILED] {test_path.name} (exit code {proc.returncode})")
 
     print(f"\n{'=' * 70}\nSUMMARY\n{'=' * 70}")
-    passed = [r for r in results if r[1]]
-    failed = [r for r in results if not r[1]]
-    for name, ok, elapsed in results:
-        status = "PASS" if ok else "FAIL"
+    passed = [r for r in results if r[1] == "PASS"]
+    skipped = [r for r in results if r[1] == "SKIP"]
+    failed = [r for r in results if r[1] == "FAIL"]
+    for name, status, elapsed in results:
         print(f"  [{status}] {name} ({elapsed:.1f}s)")
-    print(f"\n{len(passed)} passed, {len(failed)} failed, {len(results)} total")
+    tail = f", {len(skipped)} skipped" if skipped else ""
+    print(f"\n{len(passed)} passed, {len(failed)} failed{tail}, "
+          f"{len(results)} total")
+    if skipped:
+        print("Skipped (cannot run on this platform, see each test's own message):")
+        for name, _, _ in skipped:
+            print(f"  {name}")
 
     return 0 if not failed else 1
 

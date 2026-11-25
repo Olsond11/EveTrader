@@ -45,6 +45,7 @@ from .pricing import (
 from .costing import get_invention_amortization, _acting_character_id
 from .blueprints import list_owned_bpos_with_invention_potential
 from . import blueprints as _blueprints
+from . import job_count as _job_count
 import report
 
 # ---------------------------------------------------------------------------
@@ -934,7 +935,30 @@ def get_shopping_list(blueprint_item_ids, hub_name, runs_by_item_id=None, compar
             ),
         })
 
-        for r in _ic.get_material_requirements(blueprint_type_id, runs, material_efficiency):
+        # Materials are costed PER JOB, not per run total. CCP rounds each
+        # job up on its own, so N runs installed as several jobs need
+        # strictly more material than the same N runs in one -- by 3
+        # units on a 3-per-run material at ME 10 over ten 1-run jobs,
+        # and more as ME and run count rise. Pricing the run total as a
+        # single job is what made this list come up short every time the
+        # work was actually split (the maintainer, 2026-11-23).
+        #
+        # The split is the MINIMUM number of jobs: biggest free copies
+        # first, capped by the blueprint's max_production_limit. Running
+        # the work as MORE jobs than that needs more material still, so
+        # this is a floor -- which is why the page says what it assumed
+        # rather than presenting the number as the only possibility.
+        cap = _blueprints.max_runs_per_job(cur, blueprint_type_id)
+        run_split = _job_count.job_run_split(
+            runs,
+            [] if (is_bpo or runs_unlimited) else [bpc_runs_available or 0],
+            has_unlimited=(is_bpo or runs_unlimited),
+            max_runs_per_job=cap,
+        )
+        blueprints[-1]["job_count"] = len(run_split)
+        blueprints[-1]["max_runs_per_job"] = cap
+        for r in _ic.get_material_requirements_for_jobs(
+                blueprint_type_id, run_split, material_efficiency):
             entry = combined_requirements.setdefault(r["type_id"], {"name": r["name"], "quantity": 0})
             entry["quantity"] += r["quantity"]
 

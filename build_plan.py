@@ -850,6 +850,7 @@ def _step_materials(cur, step, corp_ids=()):
     # zero. A catch-all around an import is how a typo becomes "no
     # materials needed".
     import industry_calculator as _industry
+    import industry_calculator.blueprints as _blueprints
 
     runs = step.get("runs") or 0
     if runs <= 0:
@@ -857,9 +858,33 @@ def _step_materials(cur, step, corp_ids=()):
     activity_id = step["activity_id"]
     me = (_best_owned_me(cur, step["blueprint_type_id"], corp_ids)
           if activity_id == MANUFACTURING else 0)
+    # PER JOB, not per run total. CCP rounds each job's materials up on
+    # its own, so a step run as several jobs needs strictly more than the
+    # same runs in one -- the shortfall that made the opportunities
+    # shopping list come up short (the maintainer, 2026-11-23) reaches the plan
+    # through this same function, and through committed_materials it
+    # reaches that list a second time: under-counting what open lines
+    # will eat means the next list over-credits stock it hasn't got.
+    #
+    # Only manufacturing splits. Invention and copying aren't ME-reduced
+    # (me is 0 above), and with modifier 1 the formula is exactly
+    # runs * base_quantity whatever the split -- so computing one there
+    # would cost queries to arrive at the same number.
+    if activity_id == MANUFACTURING:
+        try:
+            plan = _blueprints.job_plan(cur, step["blueprint_type_id"], runs,
+                                        corp_ids=corp_ids, material_efficiency=me)
+            run_split = plan.get("run_split") or [runs]
+        except (KeyError, TypeError, ValueError, sqlite3.Error):
+            # A cap we can't read is not a reason to lose the step. One
+            # job is the old behaviour and understates rather than
+            # inventing a split that may not happen.
+            run_split = [runs]
+    else:
+        run_split = [runs]
     try:
-        requirements = _industry.get_material_requirements(
-            step["blueprint_type_id"], runs, me, activity_id=activity_id)
+        requirements = _industry.get_material_requirements_for_jobs(
+            step["blueprint_type_id"], run_split, me, activity_id=activity_id)
     except (KeyError, TypeError, ValueError, sqlite3.Error):
         # A step whose recipe isn't imported contributes nothing rather
         # than taking the whole figure down with it. That under-states,

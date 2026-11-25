@@ -549,6 +549,31 @@ def store_contracts(character_id, contracts_data):
     return len(contracts_data)
 
 
+def record_contracts_sync(character_id):
+    """
+    Mark this character's contracts list as successfully synced, now.
+
+    Called ONLY after store_contracts has committed, never before the
+    fetch and never on failure: the column answers "when did this last
+    definitely work". A stamp written on attempt would make a character
+    whose token lost the scope look healthy forever, which is the exact
+    failure this column exists to expose.
+
+    Deliberately separate from store_contracts rather than folded into
+    it, because store_contracts returns early on an empty list -- and an
+    empty list is precisely the case that most needs recording. A
+    character with no contracts must still be able to say "checked, and
+    there were none".
+    """
+    conn = get_connection()
+    try:
+        conn.execute("UPDATE characters SET contracts_synced_at = ? WHERE character_id = ?",
+                     (time.time(), character_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def contracts_missing_items(character_id=None, limit=None):
     """
     [(contract_id, seen_by_character_id)] for contracts whose items have

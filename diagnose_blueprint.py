@@ -45,6 +45,7 @@ see them, the page looks identical -- so there was no way to tell a
 working line from a broken one by looking.
 """
 import sys
+import time
 
 import db
 import build_plan
@@ -1862,6 +1863,56 @@ def standing_screen(hub_name="Jita", isk_budget=None):
               f"{str(r['buy_order_count']) + '/' + str(r['sell_order_count']):>12}")
 
 
+def _print_sync_status(cur, empty=False):
+    """
+    Who has successfully synced contracts, and when.
+
+    This is the difference between "checked, nothing there" and "never
+    checked", which an empty contracts table cannot express on its own.
+    ESI only serves a 30-day window, so a character that has never
+    synced is losing history permanently while one that syncs and finds
+    nothing is perfectly healthy -- opposite situations that looked
+    identical until characters.contracts_synced_at was added.
+    """
+    cur.execute("PRAGMA table_info(characters)")
+    if "contracts_synced_at" not in {r[1] for r in cur.fetchall()}:
+        print("(characters.contracts_synced_at is missing -- start the app once")
+        print(" to run migrations, then this report can tell 'synced, found")
+        print(" nothing' from 'never synced'.)")
+        print("")
+        return
+
+    rows = cur.execute("""
+        SELECT name, contracts_synced_at FROM characters
+        WHERE COALESCE(is_active, 1) = 1 ORDER BY name
+    """).fetchall()
+    if not rows:
+        return
+
+    synced = [r for r in rows if r[1]]
+    never = [r for r in rows if not r[1]]
+
+    print("Contract sync:")
+    for name, when in synced:
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(when))
+        print(f"  {name[:28]:<30} last synced {stamp}")
+    for name, _ in never:
+        print(f"  {name[:28]:<30} NEVER SYNCED")
+    print("")
+
+    if never:
+        print("  A character that has never synced is not capturing contracts at")
+        print("  all. Usually the token predates the contracts scope: a scope")
+        print("  cannot be added by refreshing, so that character has to log in")
+        print("  again from the Characters page. Run --scopes to confirm, and")
+        print("  watch the refresh log for `contracts sync skipped (403 ...)`.")
+        print("")
+    elif empty:
+        print("  Every active character has synced, so this is the real answer:")
+        print("  you have no contracts in ESI's 30-day window. Nothing is wrong.")
+        print("")
+
+
 def contract_report(*args):
     """
     What the contract capture layer has actually got.
@@ -1890,13 +1941,14 @@ def contract_report(*args):
 
     total = cur.execute("SELECT COUNT(*) FROM contracts").fetchone()[0]
     if not total:
-        print("The table is there and empty. Either no refresh has run since the")
-        print("contracts scope was added, or the token predates it.")
+        print("No contracts stored.")
         print("")
-        print("A scope cannot be added to a token by refreshing it: each character")
-        print("has to log in again from the Characters page. Run --scopes to see")
-        print("which tokens carry esi-contracts.read_character_contracts.v1, and")
-        print("watch the refresh log for `contracts sync skipped (403 ...)`.")
+        # Which of the two meanings this has is exactly what
+        # characters.contracts_synced_at exists to answer. Before that
+        # column this branch guessed, and always guessed "misconfigured"
+        # -- wrong, and alarming, for the ordinary case of a character
+        # who simply has not traded by contract this month.
+        _print_sync_status(cur, empty=True)
         conn.close()
         return
 
@@ -1911,6 +1963,8 @@ def contract_report(*args):
         print("   cannot be backfilled.)")
     print("")
 
+    _print_sync_status(cur)
+
     print("By type and status:")
     rows = cur.execute("""
         SELECT COALESCE(type, '?'), COALESCE(status, '?'), COUNT(*)
@@ -1920,24 +1974,56 @@ def contract_report(*args):
         print(f"  {ctype:<22}{status:<18}{count:>6}")
     print("")
 
-    # The selling side. price is what the other party pays you on an
-    # item_exchange you issued; a contract you ACCEPTED is money out, so
-    # issuer vs acceptor is the distinction that matters and the two are
-    # reported separately rather than summed into a meaningless net.
-    print("Item exchange -- finished:")
-    sell = cur.execute("""
+    # EVERY contract counted above must appear in exactly one line below,
+    # and `reported` tallies them so that claim is checked rather than
+    # asserted. The first version of this section filtered finished item
+    # exchanges to price > 0, which silently dropped free transfers --
+    # one contract in the table above, zero in the detail, and nothing
+    # saying why. A figure that disappears without a stated reason is
+    # this codebase's most expensive recurring bug.
+    reported = 0
+
+    print("Item exchange:")
+    sold = cur.execute("""
         SELECT COUNT(*), COALESCE(SUM(price), 0), COALESCE(SUM(volume), 0)
         FROM contracts
         WHERE type = 'item_exchange' AND status = 'finished'
           AND COALESCE(price, 0) > 0
     """).fetchone()
-    print(f"  {sell[0]} completed with a price, totalling {sell[1]:,.0f} ISK"
-          f" ({sell[2]:,.0f} m3)")
+    # price = 0 is not a non-event: moving stock between your own
+    # characters is a free item exchange, and the m3 moved is the whole
+    # point of it. Reported as its own line rather than folded into the
+    # sold total, which would invent revenue that was never earned.
+    moved = cur.execute("""
+        SELECT COUNT(*), COALESCE(SUM(volume), 0)
+        FROM contracts
+        WHERE type = 'item_exchange' AND status = 'finished'
+          AND COALESCE(price, 0) = 0
+    """).fetchone()
     outstanding = cur.execute("""
         SELECT COUNT(*), COALESCE(SUM(price), 0) FROM contracts
         WHERE type = 'item_exchange' AND status = 'outstanding'
     """).fetchone()
-    print(f"  {outstanding[0]} still outstanding, asking {outstanding[1]:,.0f} ISK")
+    other_ie = cur.execute("""
+        SELECT COUNT(*) FROM contracts
+        WHERE type = 'item_exchange'
+          AND COALESCE(status, '?') NOT IN ('finished', 'outstanding')
+    """).fetchone()[0]
+
+    # Values are formatted to strings FIRST and then padded, so the
+    # columns hold their width whatever the magnitude. Right-padding a
+    # raw float with a thousands separator is what collapsed these
+    # tables into unreadable runs of digits once figures reached the
+    # billions (2026-11-02).
+    def _row(label, count, money, vol):
+        print(f"  {label:<24}{count:>5}  {money:>22}  {vol:>16}".rstrip())
+
+    _row("finished, sold", sold[0], f"{sold[1]:,.0f} ISK", f"{sold[2]:,.0f} m3")
+    _row("finished, free transfer", moved[0], "--", f"{moved[1]:,.0f} m3")
+    _row("outstanding", outstanding[0], f"{outstanding[1]:,.0f} ISK asked", "")
+    if other_ie:
+        _row("other states", other_ie, "cancelled/expired", "")
+    reported += sold[0] + moved[0] + outstanding[0] + other_ie
     print("")
 
     print("Courier:")
@@ -1953,7 +2039,31 @@ def contract_report(*args):
     for status, count, reward, collateral, volume in courier:
         print(f"  {status:<16}{count:>5}  reward {reward:>14,.0f}"
               f"  collateral {collateral:>16,.0f}  {volume:>12,.0f} m3")
+        reported += count
     print("")
+
+    others = cur.execute("""
+        SELECT COALESCE(type, '?'), COALESCE(status, '?'), COUNT(*)
+        FROM contracts
+        WHERE COALESCE(type, '?') NOT IN ('item_exchange', 'courier')
+        GROUP BY type, status ORDER BY COUNT(*) DESC
+    """).fetchall()
+    if others:
+        print("Other contract types:")
+        for ctype, status, count in others:
+            print(f"  {ctype:<22}{status:<18}{count:>6}")
+            reported += count
+        print("")
+
+    # The self-check. If this ever fails a contract is being counted in
+    # the type/status table and shown nowhere, which is the bug this
+    # section was rewritten to kill -- so it is reported loudly rather
+    # than left for someone to notice by subtracting columns by hand.
+    if reported != total:
+        print(f"  !! {total} stored but {reported} shown above -- "
+              f"{abs(total - reported)} unaccounted for.")
+        print("     This is a bug in this report, not in the data.")
+        print("")
 
     read = cur.execute(
         "SELECT COUNT(*) FROM contracts WHERE items_fetched_at IS NOT NULL").fetchone()[0]

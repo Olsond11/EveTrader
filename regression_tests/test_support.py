@@ -150,6 +150,62 @@ def block_location_lookups(name_prefix="Test Station"):
     return market_universe
 
 
+def block_market_prices(prices=None):
+    """
+    Stop ESI's /markets/prices/ being fetched for real.
+
+    THE SUITE MUST NOT TOUCH THE NETWORK. This one is unusually good at
+    hiding: get_adjusted_prices() caches to disk, so on any machine that
+    has run the app for real the cache is warm and no request goes out.
+    The network scan therefore came back clean for weeks on the
+    development sandbox while the same tests called ESI on a cold
+    checkout -- which is the state every new tester and every CI box is
+    in.
+
+    Blocked at the FETCHER rather than at get_adjusted_prices, for the
+    same reason block_location_lookups patches the private fetchers:
+    industry_calculator.pricing holds its own module-local reference, so
+    stubbing the package attribute misses it entirely. That mistake was
+    made once here already. One stub at the bottom catches every caller,
+    present and future.
+
+    Reached from the cost-basis sanity gate and from install-cost
+    estimation, so it is pulled in by far more tests than obviously
+    involve prices -- anything touching manufactured lots, the Build
+    Plan, opportunities, or the --lots diagnostic.
+
+    `prices` is an optional {type_id: adjusted_price} fixture. The
+    default of "no prices at all" suits tests that merely need the call
+    not to happen, but it is NOT neutral everywhere: install-cost
+    estimation prices a build from these, so a test whose economics
+    depend on a job cost needs real-looking numbers here. Discovering
+    that is what revealed test_opportunities_per_run_revenue had been
+    quietly ranking its blueprint against whatever the LIVE Jita market
+    happened to say that day -- an assertion that could change meaning
+    overnight without a line of code changing.
+    """
+    import esi_client
+
+    rows = [{"type_id": tid, "adjusted_price": price, "average_price": price}
+            for tid, price in (prices or {}).items()]
+    esi_client.fetch_market_prices = lambda *a, **k: rows
+
+    # The ON-DISK CACHE has to be neutralised too, and this is the part
+    # that matters most. get_adjusted_prices() returns a cached value
+    # before it ever calls the fetcher, and that cache lives in the data
+    # directory -- which new_scratch_db() does NOT redirect. So a stub on
+    # the fetcher alone is silently bypassed whenever a cache file
+    # exists, which is exactly how a real ESI call hid behind a warm
+    # cache on the development machine while firing on every cold
+    # checkout. Forcing a cache miss makes the stub actually load-bearing
+    # and makes the fixture, not leftover local state, decide the result.
+    import industry_calculator.pricing as _pricing
+
+    _pricing._load_adjusted_prices_cache = lambda *a, **k: None
+    _pricing._save_adjusted_prices_cache = lambda *a, **k: None
+    return esi_client
+
+
 def block_contract_sync():
     """
     Stop the contracts step of the character refresh from reaching ESI.

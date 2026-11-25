@@ -7,6 +7,21 @@ test_support.install_stubs()
 # The maintainer's own Windows machine uses (the OS's configured zone), just set via
 # TZ + tzset() here since that's how a POSIX test sandbox simulates "the
 # machine is set to a specific zone" without actually changing the host.
+# time.tzset() is POSIX-only -- absent on Windows entirely -- so this
+# process cannot have its local zone forced here. Rather than fail
+# (which reads as "the app is broken" to anyone running the suite on
+# Windows) this exits 2, which run_all.py reports as SKIP. Exiting 0
+# would be worse than failing: a test that quietly does nothing while
+# claiming to pass is exactly what this suite exists to prevent.
+#
+# The behaviour itself is still covered -- on Linux and macOS this runs
+# in full. Only the simulation mechanism is unavailable here.
+if not hasattr(time, "tzset"):
+    print("SKIPPED: time.tzset() is POSIX-only and absent on this platform,")
+    print("so the local time zone cannot be forced for this process.")
+    print("This test runs in full on Linux and macOS.")
+    sys.exit(2)
+
 os.environ["TZ"] = "America/New_York"
 time.tzset()
 

@@ -292,7 +292,23 @@ CREATE TABLE IF NOT EXISTS characters (
     -- its own holding corp. Nullable: it's unknown until that character's
     -- first refresh after this column was added, and every corp lookup
     -- treats NULL as "no corp stock", never as "all of it".
-    corporation_id  INTEGER
+    corporation_id  INTEGER,
+    -- contracts_synced_at (2026-11-23): when this character's contracts
+    -- list was last fetched AND stored successfully.
+    --
+    -- Exists because an empty `contracts` table is otherwise ambiguous,
+    -- and the two meanings need opposite responses: "the sync ran and
+    -- this character genuinely has no contracts in ESI's 30-day window"
+    -- is fine and needs nothing done, while "the sync has never run"
+    -- means a missing scope or a stale token and is costing contract
+    -- history that cannot be backfilled. Without this column the app
+    -- could not tell them apart and --contracts guessed, always blaming
+    -- configuration -- the same absent-is-not-zero mistake this codebase
+    -- keeps having to unlearn.
+    --
+    -- Stamped only on success, so it answers "when did this last
+    -- definitely work", not "when did we last try". NULL means never.
+    contracts_synced_at REAL
 );
 
 -- character_skills: mirrors GET /characters/{id}/skills/ (needs

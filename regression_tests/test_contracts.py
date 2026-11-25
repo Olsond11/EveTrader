@@ -163,6 +163,127 @@ except Exception:
     raised = True
 assert raised, "a 500 on items was swallowed -- only 404 may be treated as empty"
 
+# --- 7. the sync stamp, and what an empty table means ----------------
+# ESI serves a 30-day window, so "no contracts stored" has two opposite
+# meanings: a character that synced and genuinely has none (fine), and a
+# character that has never synced (losing history permanently). Nothing
+# in the contracts table can tell them apart -- that is the whole reason
+# characters.contracts_synced_at exists.
+import io
+import contextlib
+import tempfile
+
+import diagnose_blueprint as dx
+
+conn = db.get_connection()
+conn.execute("INSERT OR REPLACE INTO characters "
+             "(character_id, name, is_primary, is_active, added_at) "
+             "VALUES (4001, 'Scribe', 1, 1, ?)", (time.time(),))
+conn.commit()
+stamp = conn.execute(
+    "SELECT contracts_synced_at FROM characters WHERE character_id = 4001").fetchone()[0]
+conn.close()
+assert stamp is None, "a new character must start as never-synced, not zero"
+
+esi_client.record_contracts_sync(4001)
+conn = db.get_connection()
+stamp = conn.execute(
+    "SELECT contracts_synced_at FROM characters WHERE character_id = 4001").fetchone()[0]
+conn.close()
+assert stamp and stamp > 0, f"record_contracts_sync did not stamp: {stamp}"
+
+
+# --- 8. a FREE item exchange must be reported, not dropped -----------
+# The first version of this report filtered finished item exchanges to
+# price > 0, so moving stock to your own alt for 0 ISK vanished: counted
+# in the type/status table, absent from the detail, with nothing saying
+# why. Moving material between your own characters is routine, so this
+# silently hid a whole category.
+scratch3 = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+scratch3.close()
+db.DB_PATH = scratch3.name
+db.run_schema_migrations()
+
+conn = db.get_connection()
+conn.execute("INSERT INTO characters (character_id, name, is_primary, is_active, added_at) "
+             "VALUES (5001, 'Hauler', 1, 1, ?)", (time.time(),))
+conn.execute("INSERT OR REPLACE INTO items (type_id, name) VALUES (34, 'Carbon')")
+conn.commit()
+conn.close()
+esi_client.record_contracts_sync(5001)
+
+esi_client.store_contracts(5001, [
+    contract(10, type="item_exchange", status="finished", price=0.0, volume=6.0),
+    contract(11, type="item_exchange", status="finished", price=12_500_000.0, volume=340.0),
+    contract(12, type="item_exchange", status="cancelled", price=0.0),
+    contract(13, type="courier", status="in_progress", price=0.0,
+             reward=4_500_000.0, collateral=1_000_000.0, volume=58_000.0),
+    contract(14, type="auction", status="outstanding", price=0.0),
+])
+
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    dx.contract_report()
+out = buf.getvalue()
+
+assert "free transfer" in out, (
+    "a finished 0-ISK item exchange is not reported at all -- it is counted "
+    f"in the type/status table and shown nowhere. Output:\n{out}")
+free_line = [l for l in out.splitlines() if "free transfer" in l][0]
+assert free_line.split()[-2:] == ["6", "m3"], (
+    f"the free transfer's volume was dropped: {free_line!r}")
+assert "unaccounted for" not in out, (
+    f"the report does not reconcile with its own totals:\n{out}")
+
+
+# --- 9. the reconciliation self-check actually fires -----------------
+# The guard above only proves the sum matches today. This proves the
+# check would SAY so if it ever stopped matching, rather than quietly
+# agreeing with itself.
+conn = db.get_connection()
+conn.execute("UPDATE contracts SET type = 'loan' WHERE contract_id = 14")
+conn.commit()
+conn.close()
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    dx.contract_report()
+recon = buf.getvalue()
+assert "unaccounted" not in recon, (
+    "a contract of an unexpected type is not being swept up by the "
+    f"'Other contract types' section:\n{recon}")
+assert "loan" in recon, f"an unknown contract type vanished from the report:\n{recon}"
+
+
+# --- 10. empty + never-synced vs empty + synced ----------------------
+scratch4 = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+scratch4.close()
+db.DB_PATH = scratch4.name
+db.run_schema_migrations()
+conn = db.get_connection()
+conn.execute("INSERT INTO characters (character_id, name, is_primary, is_active, added_at) "
+             "VALUES (6001, 'Quiet', 1, 1, ?)", (time.time(),))
+conn.commit()
+conn.close()
+
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    dx.contract_report()
+never = buf.getvalue()
+assert "NEVER SYNCED" in never, f"a never-synced character is not flagged:\n{never}"
+assert "Nothing is wrong" not in never, (
+    f"an unsynced character was reported as healthy:\n{never}")
+
+esi_client.record_contracts_sync(6001)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    dx.contract_report()
+synced = buf.getvalue()
+assert "Nothing is wrong" in synced, (
+    "an empty table with every character synced should say so plainly, not "
+    f"imply a configuration problem:\n{synced}")
+assert "NEVER SYNCED" not in synced, synced
+
+
 # --- 7. the migration path, which is the one the maintainer's database takes ----
 # A fresh database gets these tables from Schema.sql's CREATE TABLE IF
 # NOT EXISTS. The maintainer's live eve_trader.sqlite does not: it already exists,

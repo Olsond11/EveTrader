@@ -30,6 +30,7 @@ from esi_client import (
     record_corporation_sync_failure,
     fetch_character_contracts, store_contracts,
     fetch_contract_items, store_contract_items, contracts_missing_items,
+    record_contracts_sync,
 )
 from matching import run_matching
 from undercut_check import get_order_statuses, sync_character_orders

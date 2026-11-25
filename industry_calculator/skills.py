@@ -260,6 +260,75 @@ def get_active_jobs_by_product_type():
     return jobs_by_product
 
 
+def material_for_job(runs, base_quantity, modifier):
+    """
+    CCP's ME formula for ONE material in ONE job:
+    max(runs, ceil(round(runs * base_quantity * modifier, 2))).
+
+    Extracted so the per-job rounding lives in exactly one place. It is
+    applied per JOB, never to a run total that will be split across
+    several -- doing the latter under-counts, which is what made the
+    shopping list come up short (see job_count's module docstring).
+    """
+    if runs <= 0:
+        return 0
+    return max(runs, math.ceil(round(runs * base_quantity * modifier, 2)))
+
+
+def _material_rows(blueprint_type_id, activity_id):
+    """
+    (material_type_id, name, base_quantity) for one blueprint activity.
+
+    LEFT JOIN, not JOIN -- a material's type_id can be a genuinely real
+    SDE requirement whose name just hasn't been synced into `items` yet.
+    An INNER join here used to silently DROP that material from the
+    requirements list entirely, so build_cost quietly undercounted with
+    no flag anywhere. ORDER BY sorts NULL names last.
+    """
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT sbm.material_type_id, items.name, sbm.quantity
+        FROM sde_blueprint_materials sbm
+        LEFT JOIN items ON sbm.material_type_id = items.type_id
+        WHERE sbm.blueprint_type_id = ? AND sbm.activity_id = ?
+        ORDER BY items.name IS NULL, items.name
+    """, (blueprint_type_id, activity_id))
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+def get_material_requirements_for_jobs(blueprint_type_id, run_split,
+                                       material_efficiency,
+                                       activity_id=MANUFACTURING_ACTIVITY_ID):
+    """
+    Material totals for a build that will be installed as SEVERAL jobs,
+    given the per-job run counts from job_count.job_run_split.
+
+    The reason this exists rather than callers passing a run total:
+    rounding is per job, so sum(f(job) for job in split) is strictly
+    greater than f(sum(split)) whenever the arithmetic lands on a
+    fraction -- by 3 units on a 3-per-run material at ME 10 over ten
+    1-run jobs, and more as ME and run count rise. Pricing the total as
+    one job is what sent the maintainer shopping for too little.
+
+    One query for the whole split rather than one per job: the rows are
+    identical every time, and only the arithmetic differs.
+    """
+    rows = _material_rows(blueprint_type_id, activity_id)
+    modifier = 1 - (material_efficiency / 100)
+    requirements = []
+    for material_type_id, name, base_quantity in rows:
+        needed = sum(material_for_job(runs, base_quantity, modifier)
+                     for runs in run_split)
+        requirements.append({
+            "type_id": material_type_id, "name": name or f"type_id {material_type_id}",
+            "quantity": needed, "base_quantity": base_quantity,
+        })
+    return requirements
+
+
 def get_material_requirements(blueprint_type_id, runs, material_efficiency, activity_id=MANUFACTURING_ACTIVITY_ID):
     """
     Actual material quantities needed for a job, applying CCP's real ME
@@ -274,34 +343,11 @@ def get_material_requirements(blueprint_type_id, runs, material_efficiency, acti
     modifier <= runs always, so the floor wins and ME has no effect,
     exactly as documented).
     """
-    conn = get_connection()
-    cur = conn.cursor()
-    # LEFT JOIN, not JOIN -- a material's type_id can be a genuinely real
-    # SDE material requirement whose name just hasn't been synced into
-    # `items` yet (nothing has ever caused store_items to be called for
-    # it -- e.g. a component this character has never bought, sold, or
-    # held). An INNER join here used to silently DROP that material from
-    # the requirements list entirely: not just missing a display name, but
-    # missing from the list price_materials/material_cost is built from,
-    # so build_cost quietly undercounted by however much that material
-    # would have cost, with no flag anywhere that anything was left out.
-    # ORDER BY sorts NULL names last (a name-having material stays sorted
-    # normally; a fallback-labeled one just doesn't jump the queue).
-    cur.execute("""
-        SELECT sbm.material_type_id, items.name, sbm.quantity
-        FROM sde_blueprint_materials sbm
-        LEFT JOIN items ON sbm.material_type_id = items.type_id
-        WHERE sbm.blueprint_type_id = ? AND sbm.activity_id = ?
-        ORDER BY items.name IS NULL, items.name
-    """, (blueprint_type_id, activity_id))
-    rows = cur.fetchall()
-    conn.close()
-
+    rows = _material_rows(blueprint_type_id, activity_id)
     modifier = 1 - (material_efficiency / 100)
     requirements = []
     for material_type_id, name, base_quantity in rows:
-        raw = round(runs * base_quantity * modifier, 2)
-        needed = max(runs, math.ceil(raw))
+        needed = material_for_job(runs, base_quantity, modifier)
         requirements.append({
             "type_id": material_type_id, "name": name or f"type_id {material_type_id}",
             "quantity": needed, "base_quantity": base_quantity,

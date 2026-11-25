@@ -187,4 +187,50 @@ assert "failed unexpectedly" not in out, (
     f"an expected 403 printed a stack trace: {out!r}")
 assert "Traceback" not in out, out
 
+# ---- 6. the sync stamp: set on success, INCLUDING an empty result ---
+# A character with no contracts still has to be able to say "I checked,
+# and there were none" -- otherwise an empty contracts table is
+# indistinguishable from a sync that never ran, and the two call for
+# opposite responses. store_contracts returns early on an empty list, so
+# this is exactly the path where a stamp folded into it would be missed.
+import time as _time
+
+conn = db.get_connection()
+for cid, name in ((7001, "Empty"), (7002, "Broken")):
+    conn.execute("INSERT OR REPLACE INTO characters "
+                 "(character_id, name, is_primary, is_active, added_at) "
+                 "VALUES (?, ?, 0, 1, ?)", (cid, name, _time.time()))
+conn.commit()
+conn.close()
+
+
+def stamp_of(cid):
+    conn = db.get_connection()
+    try:
+        return conn.execute(
+            "SELECT contracts_synced_at FROM characters WHERE character_id = ?",
+            (cid,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+app_module.fetch_character_contracts = lambda cid, tok: []
+app_module.fetch_contract_items = lambda c, cid, tok: []
+assert stamp_of(7001) is None
+character_data._refresh_contracts(7001, TOKEN)
+assert stamp_of(7001) is not None, (
+    "a successful sync that returned zero contracts left no stamp, so an "
+    "empty table still cannot be told from a sync that never ran")
+
+
+# ---- 7. a FAILED sync must not stamp --------------------------------
+# The column answers "when did this last definitely work". Stamping on
+# attempt would make a character whose token lost the contracts scope
+# look permanently healthy -- the precise failure it exists to surface.
+app_module.fetch_character_contracts = forbidden
+character_data._refresh_contracts(7002, TOKEN)
+assert stamp_of(7002) is None, (
+    "a 403 stamped the character as synced; a failed sync must leave the "
+    "previous value untouched")
+
 print("test_contract_refresh_wiring.py: all assertions passed")

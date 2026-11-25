@@ -16,8 +16,17 @@ decisions it rests on:
   * This counts the MINIMUM number of jobs, not the number he would run
     given his free slots. The floor is the number that is never wrong,
     and it is what he asked about.
-  * It is a label. Nothing here feeds material quantities (identical
-    however the runs are split), install cost, or the restock lead time.
+  * It was written as a label only, on the stated assumption that
+    material quantities are "identical however the runs are split".
+    THAT ASSUMPTION WAS WRONG, and job_run_split below exists because
+    of it. CCP's ME formula -- max(runs, ceil(round(runs * base *
+    modifier, 2))) -- is applied PER JOB, so each job rounds up
+    separately. Ten 1-run jobs of a 3-per-run material at ME 10 need 30
+    units; one 10-run job needs 27. The shopping list priced the single
+    big job and came up short every time the work was actually split
+    (the maintainer, 2026-11-23: "constantly coming up short a few items when
+    I am doing multiple runs"). Install cost and restock lead time are
+    still untouched by this.
 
 WHAT THE CEILING IS, AND WHY IT CAN BE UNKNOWN
 
@@ -117,6 +126,69 @@ def minimum_jobs(runs_needed, copy_runs, has_unlimited=False, max_runs_per_job=N
         "cap_known": cap is not None,
         "blocked": None,
     }
+
+
+def job_run_split(runs_needed, copy_runs, has_unlimited=False,
+                  max_runs_per_job=None):
+    """
+    The per-job run counts, e.g. [10, 10, 3] for 23 runs against a cap
+    of 10 -- not just how many jobs, but how big each one is.
+
+    minimum_jobs answers "how many trips to the industry window". This
+    answers "what will those jobs actually consume", which is a
+    different question because CCP applies the ME formula per job: the
+    rounding happens once per entry in this list, so [10, 10, 3] and a
+    single [23] do not cost the same materials. See the module
+    docstring for the shortfall that taught us this.
+
+    Same greedy packing as minimum_jobs -- biggest copies first, one job
+    per copy used -- so the two agree on the count. They are kept
+    honest by a test that compares them across a range of inputs rather
+    than by sharing a code path, since minimum_jobs reports on
+    capacities (biggest_job, uniform_runs) while this reports on what is
+    actually allocated.
+
+    Runs beyond what the free copies can cover are still included,
+    chunked by the cap: the shopping list deliberately prices the whole
+    requested quantity rather than silently truncating to what is
+    runnable today (see get_shopping_list's note on
+    runs_exceed_available). Pricing fewer runs than the user asked for
+    would be a quieter version of the very bug this fixes.
+    """
+    cap = max_runs_per_job if (max_runs_per_job or 0) > 0 else None
+    runs_needed = max(0, int(runs_needed or 0))
+    if runs_needed == 0:
+        return []
+
+    def chunk(total):
+        if not cap:
+            return [total]
+        full, rest = divmod(total, cap)
+        return [cap] * full + ([rest] if rest else [])
+
+    if has_unlimited:
+        return chunk(runs_needed)
+
+    capacities = sorted((min(r, cap) if cap else r)
+                        for r in copy_runs if (r or 0) > 0)
+    capacities.reverse()
+
+    split, remaining = [], runs_needed
+    for capacity in capacities:
+        if remaining <= 0:
+            break
+        take = min(capacity, remaining)
+        split.append(take)
+        remaining -= take
+
+    if remaining > 0:
+        # No free copy left for these, but they were asked for, so they
+        # are priced. Chunked by the cap because that is the most
+        # favourable shape they could possibly be run in -- anything
+        # else would need MORE material, never less, so this stays a
+        # floor rather than an overstatement.
+        split.extend(chunk(remaining))
+    return split
 
 
 def describe(result, runs_needed):
