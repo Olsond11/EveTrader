@@ -6,6 +6,7 @@ import hashlib
 import json
 import secrets
 import shutil
+import sys
 import time
 import webbrowser
 from pathlib import Path
@@ -35,6 +36,12 @@ load_dotenv()
 # native_sso_flow.html) -- so it can safely be baked in.
 #
 # Resolution order, first non-empty wins:
+#   0. The ID stored in app_settings by the Settings page (2026-12-11) --
+#      see CLIENT_ID_SETTING_KEY below for why it outranks the rest. This
+#      one is read PER CALL rather than at import, because the database may
+#      not exist yet when this module is imported on a first launch, and
+#      because a value cached at import could never reflect a later edit.
+#      Everything from 1 down is resolved once, into CLIENT_ID.
 #   1. ESI_CLIENT_ID in the environment, including whatever load_dotenv()
 #      just lifted out of a .env. Keeps the maintainer's own checkout behaving exactly
 #      as it did before this change, and lets anyone point an installed
@@ -50,36 +57,155 @@ load_dotenv()
 # this is configuration that ships WITH the app, not per-user state the app
 # writes. Nothing here is ever written by the app at all.
 
-# The application ID a packaged build falls back to. Empty by default: this
-# is a public identifier, but it's still a specific registered application
-# on developers.eveonline.com, and every install that uses it has its ESI
-# calls attributed to that registration -- so it wants to be filled in
-# deliberately, by whoever owns that application, rather than guessed at.
-# Fill this in before cutting a build others will run; until then, a dev
-# checkout keeps working through source 1 above, and anything else fails
-# with require_client_id()'s explicit message rather than silently.
-DEFAULT_CLIENT_ID = ""
+# The application ID a packaged build falls back to. FILLED IN 2026-12-11,
+# deliberately -- the maintainer: "I don't want users to have to do all of that. They
+# should just be able to install and log into their characters and allow
+# the app permissions."
+#
+# WHY THIS IS SAFE TO PUBLISH. EVE's SSO documentation states the Client ID
+# "is public and can be shared, but the secret must be kept private", and
+# this app uses the PKCE flow, which has no secret at all -- that migration
+# (item 1 above) is what makes shipping an ID a normal thing to do rather
+# than a leak. It is an identifier, not a credential: it says which
+# registered application is asking, and every user still authorises their
+# own characters through EVE's own login.
+#
+# WHAT IT COMMITS US TO, which is the part worth remembering:
+#
+#  * Every install's ESI traffic is attributed to THIS registration. The
+#    licence lets CCP "immediately and without notice disable the
+#    Application's access", and if that ever happens it happens to every
+#    install at once. The Settings override (CLIENT_ID_SETTING_KEY above)
+#    is the escape hatch: a user can paste their own ID without a rebuild.
+#  * The registration's callback URL must stay exactly REDIRECT_URI, and
+#    every scope in SCOPES must stay enabled on it. Removing a scope there
+#    breaks login for everyone with "invalid_scope", which fails silently
+#    -- EVE never redirects back, so the app just waits.
+#  * The contact in app_identity is how CCP would reach whoever is running
+#    that traffic. Under a shared ID it is the only way.
+#
+# Not a secret, but not meaningless either: changing it changes who is
+# answerable for every user's API calls.
+DEFAULT_CLIENT_ID = "c12d8ee6e8d9472e9ac99389ba85149e"
 
-CLIENT_ID_FILE = Path(__file__).parent / "esi_client_id.txt"
+CLIENT_ID_FILENAME = "esi_client_id.txt"
+
+# Kept as a module constant because the error messages below print its
+# name, and because a dev checkout only ever has this one location. The
+# packaged case needs more than one -- see _client_id_file_candidates.
+CLIENT_ID_FILE = Path(__file__).parent / CLIENT_ID_FILENAME
+
+
+def _client_id_file_candidates():
+    """
+    Every place esi_client_id.txt may legitimately live, best first.
+
+    WHY THIS IS A LIST (2026-12-11). In a PyInstaller onefile build,
+    `Path(__file__).parent` is NOT the folder holding the .exe -- it is
+    sys._MEIPASS, the per-launch temporary directory the archive unpacks
+    into and deletes on exit. So the single obvious path reads a location
+    the user cannot see, cannot write to, and that ceases to exist when
+    the app closes, while a file they dropped beside the installed .exe
+    is never looked at.
+
+    That made this source quietly dead in exactly the situation it was
+    added for. Worse than dead: require_client_id's error message tells
+    people to create that file, so a packaged user could follow the
+    instruction exactly, see nothing happen, and have no way to find out
+    why. A fix that only works in a dev checkout is not a fix, and an
+    instruction that only works in a dev checkout is a trap.
+
+    Next to the executable comes FIRST where the two differ: that is the
+    copy a human can edit, and the bundled one (if a build ever ships
+    one) is a read-only default it should be able to override.
+    """
+    candidates = []
+    if getattr(sys, "frozen", False):
+        # sys.executable is the .exe itself in a frozen build, rather
+        # than the Python interpreter, so its parent is the install
+        # directory. Guarded by sys.frozen because in a dev checkout
+        # sys.executable is python.exe, whose folder has nothing to do
+        # with this app.
+        try:
+            candidates.append(Path(sys.executable).resolve().parent / CLIENT_ID_FILENAME)
+        except OSError:
+            pass
+    candidates.append(CLIENT_ID_FILE)
+    return candidates
 
 
 def _read_client_id_file():
     """
-    The contents of esi_client_id.txt, stripped, or "" if it isn't there or
-    can't be read. Deliberately swallows OSError rather than raising: a
-    missing file is the normal case (it's optional), and an unreadable one
-    should fall through to DEFAULT_CLIENT_ID instead of taking down module
-    import -- importing auth.py must never fail, since most of this app's
-    routes don't touch SSO at all and the whole test suite imports it.
+    The contents of esi_client_id.txt, stripped, or "" if no candidate
+    location has a readable one.
+
+    Deliberately swallows OSError rather than raising: a missing file is
+    the normal case (it's optional), and an unreadable one should fall
+    through to DEFAULT_CLIENT_ID instead of taking down module import --
+    importing auth.py must never fail, since most of this app's routes
+    don't touch SSO at all and the whole test suite imports it.
+    """
+    for path in _client_id_file_candidates():
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if value:
+            return value
+    return ""
+
+
+# Settings key for an application ID typed into the app's own Settings
+# page (the maintainer, 2026-12-11). This is the FOURTH source, and it sits above
+# the three documented above.
+#
+# WHY IT EXISTS. The three sources above all require either a file beside
+# the executable or a rebuild, which is fine for a dev checkout and no use
+# at all to someone who has just installed a packaged build. EVE's SSO
+# docs say the Client ID "is public and can be shared", and the PKCE flow
+# this app uses has no secret, so shipping a default is legitimate -- but
+# the registration behind that default belongs to whoever built the
+# binary, and CCP can disable an application's access without notice. A
+# user who needs their own registration, or who is working around a
+# disabled default, must be able to say so without a rebuild.
+#
+# WHY IT RANKS ABOVE THE ENVIRONMENT. Somebody typing an ID into this
+# app's own settings screen is the most recent and most explicit
+# statement of intent available, and it is the only one of the four a
+# non-technical user can make. The cost is that it silently shadows a
+# .env in a dev checkout, which is why effective_client_id_source() below
+# exists and why the Settings page prints which source actually won --
+# "I changed it and nothing happened" is a puzzle worth designing out.
+CLIENT_ID_SETTING_KEY = "esi_client_id"
+
+
+def _stored_client_id():
+    """
+    The application ID from app settings, or "" if unset or unreadable.
+
+    Catches every exception rather than just OSError, for the same reason
+    _read_client_id_file catches OSError: importing auth.py, and resolving
+    an ID during a login, must not be the thing that fails because the
+    database is locked, missing or mid-migration. A database problem
+    should fall through to the env/file/default chain and, at worst,
+    produce require_client_id's explicit message -- not a stack trace on
+    the login button.
     """
     try:
-        return CLIENT_ID_FILE.read_text(encoding="utf-8").strip()
-    except OSError:
+        import db
+        return (db.get_setting(CLIENT_ID_SETTING_KEY) or "").strip()
+    except Exception:
         return ""
 
 
 def _resolve_client_id():
-    """First non-empty of the three sources documented above."""
+    """First non-empty of the three code/environment sources documented above.
+
+    Deliberately does NOT consult the stored setting: this runs at import
+    time, when the database may not exist yet (a first launch creates it),
+    and a value cached at import could not reflect a later edit anyway.
+    The stored setting is read per call, in effective_client_id() below.
+    """
     return (
         (os.getenv("ESI_CLIENT_ID") or "").strip()
         or _read_client_id_file()
@@ -88,6 +214,62 @@ def _resolve_client_id():
 
 
 CLIENT_ID = _resolve_client_id()
+
+
+def effective_client_id_source():
+    """
+    (client_id, source) -- the ID that would actually be used, and which
+    of the four places it came from, as a short human-readable phrase.
+
+    Exists so the Settings page can state the answer rather than leaving
+    the user to infer it. The source matters whenever more than one is
+    populated, which is the normal case on a dev machine (a .env AND
+    whatever is typed in) and exactly when a wrong ID is most confusing.
+
+    source is "nothing" when every source is empty -- the state a packaged
+    build ships in until someone fills one of them in.
+    """
+    stored = _stored_client_id()
+    if stored:
+        return stored, "this settings page"
+    env = (os.getenv("ESI_CLIENT_ID") or "").strip()
+    if env:
+        return env, "the ESI_CLIENT_ID environment variable (or a .env file)"
+    from_file = _read_client_id_file()
+    if from_file:
+        return from_file, f"{CLIENT_ID_FILE.name} next to the app"
+    baked = DEFAULT_CLIENT_ID.strip()
+    if baked:
+        return baked, "the built-in default"
+    return "", "nothing"
+
+
+def effective_client_id():
+    """
+    The application ID to use, stored setting first.
+
+    Falls back to the module-level CLIENT_ID rather than re-deriving the
+    env/file/default chain, so monkeypatching auth.CLIENT_ID still works
+    the way test_auth_pkce_migration.py relies on.
+    """
+    return _stored_client_id() or CLIENT_ID
+
+
+def set_client_id(client_id):
+    """
+    Store an application ID typed on the Settings page, or clear it.
+
+    An empty or whitespace-only value DELETES the setting rather than
+    storing "", so clearing the box genuinely falls back to the
+    env/file/default chain instead of pinning an empty override that would
+    then read as "no ID configured" however the environment is set up.
+    """
+    value = (client_id or "").strip()
+    import db
+    if value:
+        db.set_setting(CLIENT_ID_SETTING_KEY, value)
+    else:
+        db.delete_setting(CLIENT_ID_SETTING_KEY)
 
 
 def require_client_id():
@@ -104,19 +286,25 @@ def require_client_id():
     characters page, so this text IS the user-facing error, not just
     something buried in a console.
 
-    Reads the module-level CLIENT_ID at call time rather than capturing it,
-    so tests (and anything else) can still monkeypatch auth.CLIENT_ID
-    directly the way test_auth_pkce_migration.py does.
+    Resolves at call time rather than capturing anything, so tests (and
+    anything else) can still monkeypatch auth.CLIENT_ID directly the way
+    test_auth_pkce_migration.py does -- effective_client_id falls back to
+    that module global -- and so an ID typed on the Settings page works on
+    the very next login attempt rather than after a restart.
     """
-    client_id = CLIENT_ID
+    client_id = effective_client_id()
     if not client_id:
         raise RuntimeError(
             "No EVE SSO application ID is configured, so this app can't start a login. "
-            "Fix it any of these ways: set ESI_CLIENT_ID in a .env file next to the app, "
-            f"put the ID by itself in {CLIENT_ID_FILE.name} next to the app, or set "
-            "DEFAULT_CLIENT_ID in auth.py. You can register a free application at "
+            "The easiest fix: open Settings and paste an application ID into "
+            "\"EVE application (ESI) ID\". You can also set ESI_CLIENT_ID in a .env file "
+            f"next to the app, put the ID by itself in {CLIENT_ID_FILE.name} next to the "
+            "app, or set DEFAULT_CLIENT_ID in auth.py. Register a free application at "
             "https://developers.eveonline.com/ -- this app uses PKCE, so there's no client "
-            f"secret to configure, only the ID, and its callback URL must be exactly {REDIRECT_URI}"
+            f"secret to configure, only the ID; its callback URL must be exactly "
+            f"{REDIRECT_URI}, and every scope this app requests has to be enabled on the "
+            "registration or EVE refuses the login with \"invalid_scope\" and never "
+            "redirects back."
         )
     return client_id
 # The maintainer, 2026-08-29 -- PKCE migration (see PACKAGING_PLAN.md item 1): no

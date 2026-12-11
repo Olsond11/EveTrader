@@ -95,19 +95,18 @@ DECRYPTORS = {
     },
 }
 
-# market_universe.HUBS (== arbitrage_calculator.TRADE_HUBS) maps hub name ->
-# region_id, for market order fetches. /industry/systems/ cost indices are
-# keyed by solar system instead, so this is the analogous hub name ->
-# system_id map, needed only here. These 5 systems have been EVE's stable
-# major trade hubs for well over a decade -- hardcoded the same way
-# market_universe.HUBS hardcodes their region_ids.
-HUB_SYSTEM_IDS = {
-    "Jita": 30000142,
-    "Amarr": 30002187,
-    "Dodixie": 30002659,
-    "Rens": 30002510,
-    "Hek": 30002053,
-}
+# /industry/systems/ cost indices are keyed by SOLAR SYSTEM, where market
+# orders are per region -- so this map is needed in addition to
+# market_universe.HUBS rather than instead of it.
+#
+# DERIVED from market_universe.TRADE_HUB_IDS, the single place a hub is
+# defined. It used to be its own hardcoded list of the same five hubs,
+# which is how a hub could end up present for market scans and absent
+# for install-cost estimates, with nothing saying so.
+import market_universe as _market_universe
+
+HUB_SYSTEM_IDS = {name: ids["system"]
+                  for name, ids in _market_universe.TRADE_HUB_IDS.items()}
 
 # --- Install cost estimate assumptions --------------------------------------
 # See INDUSTRY_PLAN.md's "How precise..." open question. Exact job cost

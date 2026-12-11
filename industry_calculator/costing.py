@@ -20,6 +20,7 @@ via `grep -rn "ic\\.[A-Za-z_]* *=" regression_tests/` are qualified this
 way; everything else is an ordinary unqualified call, since nothing tests
 it via monkeypatching today.
 """
+import db
 from db import get_connection, get_primary_character_id
 import report
 from . import blueprints as _blueprints
@@ -138,6 +139,7 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
     source, source_params = _blueprint_lookup_source(cur, for_character_id)
     cur.execute(f"""
         SELECT cb.type_id, cb.material_efficiency, cb.location_id, bp_item.name,
+               cb.quantity,
                sbp.product_type_id, prod_item.name, sbp.quantity,
                cb.character_id, c.name, cb.corporation_id, co.name
         FROM {source}
@@ -156,6 +158,7 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
         return None
 
     (blueprint_type_id, material_efficiency, location_id, blueprint_name,
+     blueprint_quantity,
      product_type_id, product_name, product_qty_per_run,
      owning_character_id, owning_character_name,
      owning_corporation_id, owning_corporation_name) = row
@@ -218,7 +221,37 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
     invention_cost_is_unknown = is_invented and invention_amortization["invention_cost_is_unknown"]
     invention_cost = (invention_amortization["cost_per_run"] * runs) if is_invented else 0.0
 
-    build_cost = material_cost + install_cost + invention_cost
+    # What the COPY itself cost, for a copy that wasn't invented.
+    #
+    # Only ever applies to a BPC: an original has unlimited runs and no
+    # per-copy price to spread, so charging it one would invent a cost.
+    # And only when the copy wasn't invented, because an invented one is
+    # already carrying get_invention_amortization's figure above --
+    # applying both would count the same acquisition twice.
+    #
+    # The maintainer, 2026-11-26: he buys Dominix Navy Issue and Vexor Navy Issue
+    # BPCs with loyalty points. Until now those builds were costed as if
+    # the blueprint were free, which both overstated their margin and
+    # made them outrank invented blueprints in the same table for no
+    # reason other than that nobody had priced them.
+    is_bpc = not _blueprints.is_blueprint_original(blueprint_quantity)
+    acquisition = (db.get_blueprint_acquisition_cost(blueprint_type_id)
+                   if (is_bpc and not is_invented) else None)
+    lp_isk_rate = db.get_lp_isk_rate()
+    acquisition_cost = 0.0
+    acquisition_lp = 0.0
+    if acquisition and acquisition["runs_per_copy"] > 0:
+        per_copy = acquisition["isk_cost"] + acquisition["lp_cost"] * lp_isk_rate
+        acquisition_cost = per_copy / acquisition["runs_per_copy"] * runs
+        acquisition_lp = acquisition["lp_cost"] / acquisition["runs_per_copy"] * runs
+    # A BPC that was neither invented nor priced is the gap this table
+    # exists to close, so it is FLAGGED rather than quietly treated as
+    # free. Absent is not zero -- the page can say "this copy's cost
+    # isn't recorded" instead of showing a margin that assumes it was a
+    # gift.
+    acquisition_cost_is_unknown = bool(is_bpc and not is_invented and acquisition is None)
+
+    build_cost = material_cost + install_cost + invention_cost + acquisition_cost
     margin = (revenue - build_cost) if revenue is not None else None
     # The maintainer, 2026-09-27: the same margin after sales tax and broker fee, kept
     # ALONGSIDE the gross one rather than replacing it -- see
@@ -250,6 +283,11 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
         "invention_amortization": invention_amortization,
         "invention_cost": invention_cost,
         "invention_cost_is_unknown": invention_cost_is_unknown,
+        "acquisition_cost": acquisition_cost,
+        "acquisition_lp": acquisition_lp,
+        "acquisition_cost_is_unknown": acquisition_cost_is_unknown,
+        "lp_isk_rate": lp_isk_rate,
+        "is_bpc": is_bpc,
         "build_cost": build_cost,
         "sell_price_per_unit": sell_price_per_unit,
         "revenue": revenue,
@@ -491,6 +529,47 @@ def _find_inventor_blueprint_type_id(product_blueprint_type_id):
     row = cur.fetchone()
     conn.close()
     return row[0] if row else None
+
+
+def cost_build_from_type(blueprint_type_id, runs, material_efficiency, hub_name,
+                         system_id, hub_caches=None, character_id=None):
+    """
+    What it would cost to run `runs` of a blueprint you may not own.
+
+    get_build_vs_buy answers the same question for an OWNED blueprint
+    instance, keyed by character_blueprints.item_id. That is the wrong
+    key for anything hypothetical -- an invented copy that doesn't exist
+    yet, or a loyalty-store offer you haven't bought -- so those callers
+    had been assembling the three steps (requirements, pricing, install
+    cost) inline instead.
+
+    Extracted when the LP store comparison needed the same three steps a
+    second time. Three inline copies of a cost model is how two screens
+    start quietly disagreeing about the same build.
+
+    Returns None when the build can't be priced at all -- a material with
+    no price anywhere, or an install cost that can't be estimated. None
+    means "can't say", never zero: a build quoted at nothing would rank
+    first in anything that sorts by cost.
+    """
+    requirements = _ic.get_material_requirements(
+        blueprint_type_id, runs, material_efficiency)
+    material_line_items, material_cost = _ic.price_materials(
+        requirements, hub_name, hub_caches=hub_caches, character_id=character_id)
+    if any(m["market_unavailable"] for m in material_line_items):
+        return None
+
+    install_cost_breakdown = estimate_install_cost(blueprint_type_id, runs, system_id)
+    if install_cost_breakdown is None:
+        return None
+
+    return {
+        "material_cost": material_cost,
+        "material_line_items": material_line_items,
+        "install_cost": install_cost_breakdown["total"],
+        "install_cost_breakdown": install_cost_breakdown,
+        "total": material_cost + install_cost_breakdown["total"],
+    }
 
 
 def get_invention_amortization(t2_blueprint_type_id, hub_name, system_id, hub_caches=None,

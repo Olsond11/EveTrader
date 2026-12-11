@@ -86,17 +86,23 @@ import aiohttp
 
 from db import get_connection, run_schema_migrations
 from esi_client import fetch_item_names, store_items
+import app_identity as _app_identity
 
 REF_DATA_BASE = "https://ref-data.everef.net"
 
-_REQUEST_HEADERS = {
-    # Same reasoning as market_universe._ESI_REQUEST_HEADERS -- identify
-    # this tool instead of going out under aiohttp's generic default
-    # User-Agent, which is more likely to get deprioritized or blocked
-    # under load by a third-party API that (like ESI) asks callers to
-    # self-identify.
-    "User-Agent": "eve-trader-arbitrage-tool (contact: local use only)"
-}
+def _request_headers():
+    """
+    Identify this tool rather than going out under aiohttp's generic
+    default User-Agent, which is more likely to get deprioritized or
+    blocked under load by a third-party API that (like ESI) asks callers
+    to self-identify.
+
+    Same reasoning, and now the same single source, as
+    market_universe._esi_request_headers: both call app_identity. This
+    was a module constant holding its own copy of the literal until
+    2026-12-11 -- see that function's note for why a copy was a problem.
+    """
+    return _app_identity.request_headers()
 
 # EVE Ref's reference-data API names activities by string ("manufacturing",
 # "reaction", ...); ESI's own /characters/{id}/industry/jobs/ endpoint (and
@@ -156,7 +162,7 @@ async def _fetch_all_blueprints(max_workers=15, on_progress=None):
     completions so a ~4,500-request run doesn't look hung.
     """
     semaphore = asyncio.Semaphore(max_workers)
-    async with aiohttp.ClientSession(headers=_REQUEST_HEADERS) as session:
+    async with aiohttp.ClientSession(headers=_request_headers()) as session:
         blueprint_ids = await _fetch_json(session, f"{REF_DATA_BASE}/blueprints", semaphore)
 
         completed = 0
@@ -322,7 +328,7 @@ async def _fetch_all_ores(max_workers=15, on_progress=None):
     same manual, occasional run.
     """
     semaphore = asyncio.Semaphore(max_workers)
-    async with aiohttp.ClientSession(headers=_REQUEST_HEADERS) as session:
+    async with aiohttp.ClientSession(headers=_request_headers()) as session:
         category = await _fetch_json(
             session, f"{REF_DATA_BASE}/categories/{ASTEROID_CATEGORY_ID}", semaphore)
         group_ids = category.get("group_ids") or []

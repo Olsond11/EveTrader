@@ -44,7 +44,7 @@ orig_thread_init = threading.Thread.__init__
 def fake_init(self, *a, target=None, **k):
     if target is not None:
         started_targets.append(getattr(target, "__name__", str(target)))
-    orig_thread_init(self, *a, target=(lambda: None), **k)
+    orig_thread_init(self, *a, target=(lambda *a_, **k_: None), **k)
 threading.Thread.__init__ = fake_init
 
 
@@ -61,7 +61,16 @@ def run_case(label, env_value):
     print(f"{label}: started_targets={started_targets}")
     # __name__ will be 'app' since imported as a module, not '__main__'
     print(f"  _START_BACKGROUND_WATCHERS={app_module._START_BACKGROUND_WATCHERS}")
-    assert len(started_targets) == 2, f"expected 2 watcher threads started on import, got {len(started_targets)}"
+    # NAMES, not a count (2026-12-11). This asserted "== 2" and broke when
+    # the daily update check joined the same guard -- a true failure
+    # reported as if a watcher had gone missing. The point of this test is
+    # that each background job starts exactly once, and only in the process
+    # that serves requests; a set of names says that, a number doesn't.
+    expected = {"alert_watcher", "character_data_watcher", "check_now"}
+    assert set(started_targets) == expected, (
+        f"expected {sorted(expected)} started on import, got {sorted(started_targets)}")
+    assert len(started_targets) == len(expected), (
+        f"something started twice: {started_targets}")
     return started_targets
 
 
@@ -133,7 +142,18 @@ targets_c = run_main_case(
     "REAL FILE: __main__, no WERKZEUG_RUN_MAIN, _DEBUG_MODE=False (production, no reloader)",
     None, REAL_APP_PATH,
 )
-assert len(targets_c) == 2, f"production run (debug=False, no reloader) must still start both watchers, got {targets_c}"
+# Names again, and note this case expects FOUR: running as __main__ also
+# opens the browser, which the plain-import case does not. That asymmetry
+# is deliberate -- a test suite importing app.py must not launch a window
+# -- so it is worth pinning rather than counting past.
+expected_main = {"alert_watcher", "character_data_watcher", "check_now",
+                 "open_browser_when_ready"}
+assert set(targets_c) == expected_main, (
+    f"production run (debug=False, no reloader) must start {sorted(expected_main)}, "
+    f"got {sorted(targets_c)}")
+# (That importing app.py must NOT open a browser is already covered: the
+# set equality in run_case above would fail if open_browser_when_ready
+# appeared on a plain import.)
 
 # Cases A/B below cover the OTHER branch of the same guard formula -- the
 # reloader parent/child split that matters if _DEBUG_MODE is ever flipped
@@ -164,7 +184,11 @@ assert len(targets_a) == 0, f"reloader parent must NOT start watchers, got {targ
 # WERKZEUG_RUN_MAIN=true set in its environment. Watchers must start here,
 # exactly once.
 targets_b = run_main_case("_DEBUG_MODE=True: __main__, WERKZEUG_RUN_MAIN=true (reloader CHILD)", "true", debug_true_path.name)
-assert len(targets_b) == 2, f"reloader child should start both watchers, got {targets_b}"
+# The reloader CHILD is the process that serves, so it starts everything
+# the production __main__ case does -- including the browser opener, which
+# is the point: a debug run should still open a window.
+assert set(targets_b) == expected_main, (
+    f"reloader child should start {sorted(expected_main)}, got {sorted(targets_b)}")
 
 os.unlink(debug_true_path.name)
 flask.Flask.run = orig_flask_run

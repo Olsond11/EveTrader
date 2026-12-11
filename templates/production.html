@@ -336,6 +336,7 @@ Cost calculator for {{ selected_production_character_name ~ "'s" if selected_pro
                     <label><input type="radio" name="activity" value="potential_inventions" {{ "checked" if activity == "potential_inventions" else "" }} onchange="this.form.submit()"><span>Potential Inventions</span></label>
                     <label><input type="radio" name="activity" value="buildable" {{ "checked" if activity == "buildable" else "" }} onchange="this.form.submit()"><span>Buildable Now</span></label>
                     <label title="Which components you buy would be cheaper as a standing buy order, or cheaper to build than to buy at all."><input type="radio" name="activity" value="material_buying" {{ "checked" if activity == "material_buying" else "" }} onchange="this.form.submit()"><span>Material Buying</span></label>
+                    <label title="Which loyalty-point offer is worth spending points on, comparing building it, reselling the copy, and selling the item on."><input type="radio" name="activity" value="lp_store" {{ "checked" if activity == "lp_store" else "" }} onchange="this.form.submit()"><span>LP Store</span></label>
                 </div>
 
                 {% if activity == "opportunities" %}
@@ -478,8 +479,10 @@ Cost calculator for {{ selected_production_character_name ~ "'s" if selected_pro
 Every owned BPO/BPC ranked by build-vs-buy margin at 1 run each (a fair comparison across
                 BPOs and BPCs regardless of how many runs each has left -- see "Runs left" per row for what's
                 actually available). A blueprint is left off this list entirely (not shown as unprofitable)
-                if its product has no live sell orders at {{ selected_hub }}, isn't liquid there, or any
-                required material can't be priced at all -- see the note below the table.
+                if its product has no live sell orders at {{ selected_hub }}, or any required material
+                can't be priced at all -- see the note below the table. Low or unmeasured demand does
+                NOT remove a blueprint: rows are grouped by whether the product is recorded as selling,
+                and a quiet one sorts below the ones that sell.
 <br><br>
 <strong>Margin</strong> and <strong>Margin %</strong> are <strong>net</strong> &mdash;
                 after {{ "%.2f"|format(sell_fees.tax * 100) }}% sales tax and
@@ -504,6 +507,15 @@ Every owned BPO/BPC ranked by build-vs-buy margin at 1 run each (a fair comparis
                 model. Standings-based broker reductions aren't included either, so net is very slightly
                 pessimistic. Ranking is by the net figures too, so nothing sorts above something it
                 doesn't actually beat.
+                <br><br>
+                <strong>Sellability bands come before the margin sort.</strong> The list is grouped by
+                whether the product is recorded as selling at all, and the sort you pick orders rows
+                <em>within</em> a group. Margin is profit per build, with no notion of how long a build
+                waits to sell, so on its own it ranks a 300% margin that moves twice a month above a 4%
+                one that moves daily. The grouping is the coarse fix: it keeps something nothing buys
+                off the top of the table whichever measure you choose, and the <strong>Sold/day</strong>
+                column carries the detail a three-way grouping can't. Nothing is excluded for selling
+                slowly -- quiet items sort down, they don't disappear.
                 <br><br>
                 <strong>Build cost</strong>, <strong>Margin</strong>, and <strong>Margin %</strong> are computed
                 at exactly 1 run, same cost-basis-first/market-fallback material pricing and install cost
@@ -576,6 +588,81 @@ Every owned BPO/BPC ranked by build-vs-buy margin at 1 run each (a fair comparis
                 <input type="hidden" name="opp_sort" value="{{ opp_sort }}">
                 <input type="hidden" name="opp_limit" value="{{ opp_limit }}">
                 <div class="column">
+                    {# SELLABILITY BANDS (the maintainer, 2026-12-11). Rows are already in
+                       band-then-measure order from the server -- see
+                       _render_production_opportunities -- so this walks
+                       opportunity_band_counts (which the server built in
+                       SELLABILITY_ORDER) and pulls each band's rows out in the
+                       order they arrived. Deliberately NOT Jinja's groupby,
+                       which sorts the groups alphabetically and would put "no
+                       recorded sales" first.
+
+                       selectattr preserves row order within a band, so the
+                       chosen margin measure still decides the order of what the
+                       user compares side by side. #}
+                    {% if opportunity_band_counts %}
+                    <p class="muted" style="margin-bottom: 10px;">
+                        {% set scanned = opportunity_band_counts | sum(attribute=1) %}
+                        Scanned {{ scanned }} buildable {{ "row" if scanned == 1 else "rows" }}:
+                        {% for band, count in opportunity_band_counts %}{{ count }} {{ band }}{{ ", " if not loop.last else "" }}{% endfor %}.
+                        Nothing is hidden for selling slowly{% if opp_limit != "all" and scanned > opportunities | length %}, though "Show" is limiting the table below to {{ opportunities | length }}{% endif %}.
+                        {# The honest counterpart to that claim: rows CAN still be
+                           left out, just never for low demand. Saying "nothing
+                           hidden" without this would overstate it. #}
+                        <br><span title="A row needs a sell order at this hub's own station, every material priceable, a known install cost, and -- for an invented T2 blueprint -- a known invention cost. Any of those missing means there is no honest margin to print, so the row is left out rather than shown with a guessed zero in it.">Blueprints that can't be costed at all are still left out.</span>
+                    </p>
+                    {% endif %}
+                    {# DEGRADES TO ONE UNBANDED TABLE when band data is absent.
+                       Without this the loop below has no bands to walk, so every
+                       row silently disappears -- a caller rendering this template
+                       with rows that carry no "sellability" gets an empty table
+                       and no hint why. That is the exact failure this page is
+                       built to avoid, reintroduced by the band grouping itself
+                       (2026-12-11, found by test_render_production_buildable).
+                       A row shown without a band beats no row at all. #}
+                    {% set _bands = opportunity_band_counts if opportunity_band_counts else [(none, opportunities | length)] %}
+                    {% for band, band_total in _bands %}
+                    {% set band_rows = (opportunities | selectattr("sellability", "equalto", band) | list) if band else opportunities %}
+                    {% if band_rows %}
+                    {% if band %}
+                    <h4 style="margin: 16px 0 4px;">
+                        {% if band == "sells" %}
+                            Sells <span class="muted">({{ band_rows | length }})</span>
+                        {% elif band == "not checked" %}
+                            Not checked <span class="muted">({{ band_rows | length }})</span>
+                        {% elif band == "no recorded sales" %}
+                            No recorded sales <span class="muted">({{ band_rows | length }})</span>
+                        {% else %}
+                            {# Unknown band -- render it rather than drop it. A row
+                               vanishing because someone added a band and forgot
+                               this template is the bug this whole change removed. #}
+                            {{ band }} <span class="muted">({{ band_rows | length }})</span>
+                        {% endif %}
+                    </h4>
+                    <p class="muted" style="margin: 0 0 8px;">
+                        {% if band == "sells" %}
+                            Recorded sales in this hub's region over the last 30 days. Ranked by
+                            {{ "margin %" if opp_sort == "net_margin_pct" else "margin (ISK)" }} within this group.
+                            Check Sold/day as well as margin: a wide margin on something that moves
+                            two units a week earns less per month than a thin one that moves hundreds.
+                        {% elif band == "not checked" %}
+                            No sales history has been synced for these yet, so nothing has been measured
+                            either way. This is a gap in what the app has looked at, not a finding about
+                            the items, which is why they sit above the measured-dead rows rather than below.
+                            {# formaction, not a nested <form>: this button lives inside the
+                               shopping-list form and borrows its hub/opp_sort/opp_limit hidden
+                               inputs, which is exactly the context the fetch needs. #}
+                            <br><button type="submit" class="action-btn" style="margin-top: 6px;"
+                                    formaction="/production/opportunities/fetch_history"
+                                    formnovalidate
+                                    title="Fetches 30 days of market history from ESI for the products in this group only, then re-scans so they re-band. Bounded on purpose: ESI blocks every endpoint for a minute once an app burns its error budget, so this stops early rather than spending it all.">Fetch sales history for these {{ band_rows | length }}</button>
+                        {% elif band == "no recorded sales" %}
+                            History is synced for these and records nothing traded in the last 30 days.
+                            They are ranked last whatever their margin -- a margin you can't realise
+                            isn't income. Worth a look only if you know a buyer, or plan to sell by contract.
+                        {% endif %}
+                    </p>
+                    {% endif %}
                     {# data-sell-fee-rate is read by recalcOpportunityRow so the
                        "net" lines rescale with "Shop for" alongside the gross
                        ones. Stamped on the table rather than each row: it's the
@@ -593,11 +680,17 @@ Every owned BPO/BPC ranked by build-vs-buy margin at 1 run each (a fair comparis
                                 <th title="Per unit -- doesn't change with &quot;Shop for&quot;.">Sell price ({{ selected_hub }})</th>
                                 <th title="Net of sales tax and broker fee, for a WHOLE RUN's output (if a run makes 100 units, that's 100 units of revenue against one run's cost). Scales with &quot;Shop for&quot; -- see that column's note.">Margin (net)</th>
                                 <th title="Net of sales tax and broker fee. Scales with &quot;Shop for&quot; -- see that column's note.">Margin % (net)</th>
+                                <th title="Units of the PRODUCT actually traded per day across this hub's region, averaged over the last 30 days of recorded history. This is sales, not standing orders -- an item can have plenty of orders listed and still trade nothing. A dash means no figure: the band heading above says whether that's because nothing sold or because nothing has been measured yet.">Sold/day</th>
                                 <th>Skills</th>
                             </tr>
                         </thead>
                         <tbody>
-                            {% for o in opportunities %}
+                            {# band_rows, NOT opportunities: this loop is inside the
+                               per-band loop, so iterating the whole list renders every
+                               row under every band heading. Shipped that way for about
+                               an hour on 2026-12-11 and found by revert-testing the
+                               Potential Inventions copy of it. #}
+                            {% for o in band_rows %}
                             <tr data-build-cost-per-run="{{ o.build_cost }}" data-sell-price="{{ o.sell_price }}"
                                 data-units-per-run="{{ o.units_per_run }}">
                                 <td><input type="checkbox" name="item_id" value="{{ o.item_id }}"
@@ -651,6 +744,27 @@ Every owned BPO/BPC ranked by build-vs-buy margin at 1 run each (a fair comparis
                                     <span class="value {{ 'good' if o.net_margin_pct >= 0 else 'bad' }}" title="After sales tax and broker fee -- what you'd actually keep.">{{ "{:+.1f}".format(o.net_margin_pct) }}%</span>
                                     <br><span class="gross muted" title="Before fees -- sell price minus build cost.">gross {{ "{:+.1f}".format(o.margin_pct) }}%</span>
                                 </td>
+                                {# Deliberately reads the BAND, not the truthiness of daily_volume:
+                                   it is None both for "measured, nothing sold" and for "never
+                                   measured", and those are different facts. See the row's own
+                                   comment in opportunities.py. #}
+                                <td>
+                                    {% if o.daily_volume is defined and o.daily_volume is not none %}
+                                        {{ "{:,.1f}".format(o.daily_volume) }}
+                                        {% if o.volume_days and o.volume_days < 30 %}<br><span class="muted" title="Averaged over the {{ o.volume_days }} day(s) of history actually stored, not a full 30 -- a short window is a noisier figure.">{{ o.volume_days }}d of history</span>{% endif %}
+                                    {% elif o.daily_volume is defined %}
+                                        <span class="muted" title="{{ 'History is synced for this item and records nothing traded in the window.' if o.volume_checked else 'No sales history has been synced for this item yet, so nothing has been measured either way.' }}">&mdash;</span>
+                                    {% else %}
+                                        {# The row carries no sellability data at all -- see the
+                                           unbanded fallback above. Saying nothing is right here:
+                                           claiming "nothing sold" would be a measurement we
+                                           never made. #}
+                                        <span class="muted" title="No demand data for this row.">&mdash;</span>
+                                    {% endif %}
+                                    {% if o.thin_order_book %}
+                                    <br><span class="muted" title="Fewer than 2 orders, or under 500k ISK of depth, on the better side of this item's book at this hub (market_universe.is_liquid). The sell price above may be a single stale order rather than a market -- worth checking in game before committing to it. Until 2026-12-11 a row like this was dropped from this table without saying so.">thin book</span>
+                                    {% endif %}
+                                </td>
                                 <td>
                                     {% if o.skill_gate.meets_requirements %}
                                         <span class="good">OK</span>
@@ -662,8 +776,10 @@ Every owned BPO/BPC ranked by build-vs-buy margin at 1 run each (a fair comparis
                             {% endfor %}
                         </tbody>
                     </table>
+                    {% endif %}
+                    {% endfor %}
                 </div>
-                <label for="compare_hub" style="margin-top: 14px;" title="Prices the built shopping list at BOTH this hub and the one picked here, side by side -- just the two hubs' own prices, no mixing and no hauler fees (see the 'Cheapest hub per material, hauled in instead' option further down for that).">Compare against:</label>
+                <label for="compare_hub" style="margin-top: 14px;" title="Prices the built shopping list at BOTH this hub and the one picked here, side by side -- just the two hubs' own prices, no mixing (see the 'Cheapest hub per material' option further down to source each material separately).">Compare against:</label>
                 <select name="compare_hub" id="compare_hub">
                     <option value="">-- none --</option>
                     {% for h in hub_names %}
@@ -689,10 +805,12 @@ Every owned BPO/BPC ranked by build-vs-buy margin at 1 run each (a fair comparis
             </form>
             {% elif not cache_cold %}
             <p class="muted">
-                No profitable opportunities found among your owned blueprints at {{ selected_hub }} right
-                now -- either nothing owned clears a margin once materials + install cost (and, for an
-                invented T2 blueprint, an estimated invention cost) are priced, or every candidate's
-                product isn't liquid/has no sell orders there yet.
+                Nothing to show among your owned blueprints at {{ selected_hub }} right now. Every
+                candidate was left out for want of a figure rather than for want of demand: no sell
+                order at this hub's own station to price revenue from, a material that can't be priced
+                at all, an unknown install cost, or -- for an invented T2 blueprint -- an invention cost
+                that can't be priced. Low or unmeasured demand no longer removes a row; it sorts it
+                into a band below the ones that sell.
             </p>
             {% endif %}
 
@@ -925,8 +1043,8 @@ Combined materials for the requested runs of each blueprint above, priced live a
                 {{ hc.hub_b }} it's {{ "{:,.2f}".format(hc.total_cost_b) }}
                 &mdash; <span class="{{ 'good' if hc.total_cost_a <= hc.total_cost_b else 'bad' }}">{{ hc.hub_a if hc.total_cost_a <= hc.total_cost_b else hc.hub_b }} is
                 {{ "{:,.2f}".format((hc.total_cost_b - hc.total_cost_a) | abs) }} ISK cheaper overall</span>.
-                Just the two hubs' own prices, no mixing between them and no hauler fees -- see "Cheapest hub
-                per material, hauled in instead" below for that comparison instead.
+                Just the two hubs' own prices, no mixing between them -- see "Cheapest hub
+                per material" below for the per-material comparison instead.
             </p>
             <div class="column">
                 <table>
@@ -1004,16 +1122,19 @@ Combined materials for the requested runs of each blueprint above, priced live a
             {% if shopping_list.cheapest_hub_option %}
             {% set cheaper_elsewhere = shopping_list.cheapest_hub_option.total_cost < shopping_list.total_cost %}
             <p class="note" style="margin-top: 16px; margin-bottom: {{ '4px' if cheaper_elsewhere else '0' }};">
-                <strong style="color: var(--text);">Cheapest hub per material, hauled in instead:</strong>
+                <strong style="color: var(--text);">Cheapest hub per material (materials only, transport not costed):</strong>
                 materials {{ "{:,.2f}".format(shopping_list.cheapest_hub_option.total_material_cost) }}
-                + est. hauler fees {{ "{:,.2f}".format(shopping_list.cheapest_hub_option.total_hauler_fee) }}
                 = <span class="{{ 'good' if cheaper_elsewhere else 'bad' }}">{{ "{:,.2f}".format(shopping_list.cheapest_hub_option.total_cost) }}</span>
                 {% if cheaper_elsewhere %}
                     &mdash; {{ "{:,.2f}".format(shopping_list.total_cost - shopping_list.cheapest_hub_option.total_cost) }} ISK cheaper than buying everything at {{ shopping_list.hub_name }} above.
                 {% else %}
-                    &mdash; not cheaper than buying everything at {{ shopping_list.hub_name }} above once estimated hauler fees are factored in.
+                    &mdash; not cheaper than buying everything at {{ shopping_list.hub_name }} above, even before moving anything.
                 {% endif %}
-                Rates come from <code>hauler_config.py</code> (a manual flat-fee + collateral-% estimate, not a live quote) &mdash; verify they're still current before trusting this over the number above.
+                <strong>Transport is not costed.</strong> This saving is the material prices alone
+                &mdash; getting the stock to your build location is on top, and whether that is worth
+                the trip is your call. The courier-fee estimate that used to be subtracted here was
+                removed on request (2026-12-01): it priced a third-party service, and the goods are
+                flown in-house.
             </p>
             {% if cheaper_elsewhere %}
             <div class="column">
@@ -1024,7 +1145,6 @@ Combined materials for the requested runs of each blueprint above, priced live a
                             <th>Qty to haul in</th>
                             <th>Cheapest hub</th>
                             <th>Unit price there</th>
-                            <th>Est. hauler fee</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -1035,7 +1155,6 @@ Combined materials for the requested runs of each blueprint above, priced live a
                             <td>{{ "{:,}".format(m.qty_from_market) }}</td>
                             <td>{{ m.source_hub }}</td>
                             <td>{{ "{:,.2f}".format(m.market_unit_cost) }}</td>
-                            <td>{{ "{:,.2f}".format(m.hauler_fee) }}</td>
                         </tr>
                         {% endif %}
                         {% endfor %}
@@ -1163,6 +1282,10 @@ Every owned blueprint ORIGINAL with an invention recipe, showing what a fresh, n
                 covers items you've already invented or otherwise own. A candidate is left off this list
                 entirely (not shown as unprofitable) if its invention cost, the resulting item's build cost,
                 or its sell price at {{ selected_hub }} can't be resolved -- see the note below the table.
+                Low or unmeasured demand for the invented item does NOT remove a candidate: rows are
+                grouped by whether that item is recorded as selling, and the margin sort orders rows
+                within a group. Invention is paid for up front on a chance, so an item nobody buys turns
+                that cost into stock you keep.
 <br><br>
 <strong>Margin</strong> and <strong>Margin %</strong> here are <strong>net</strong> --
                 after {{ "%.2f"|format(sell_fees.tax * 100) }}% sales tax and
@@ -1229,13 +1352,76 @@ Every owned blueprint ORIGINAL with an invention recipe, showing what a fresh, n
                 {% endif %}
             </div>
 
+            {% if plan_notice | default(none) %}
+            <div class="panel" style="margin-bottom: 16px;">{{ plan_notice }}</div>
+            {% endif %}
             {% if potential_inventions %}
             <form method="get" action="/production" id="potential-inventions-form">
                 <input type="hidden" name="activity" value="potential_inventions">
                 <input type="hidden" name="hub" value="{{ selected_hub }}">
                 <input type="hidden" name="pi_sort" value="{{ pi_sort }}">
                 <input type="hidden" name="pi_limit" value="{{ pi_limit }}">
+                {# Tells /production/opportunities/fetch_history which tab asked,
+                   so one route serves both -- see its docstring. #}
+                <input type="hidden" name="tab" value="potential_inventions">
                 <div class="column">
+                    {# SELLABILITY BANDS -- same structure, same reasoning and the
+                       same server-side ordering as the Opportunities tab above.
+                       Invention is a gamble paid up front, so "does the T2 item
+                       actually sell" is the question this whole tab turns on. #}
+                    {% if pi_band_counts %}
+                    <p class="muted" style="margin-bottom: 10px;">
+                        {% set pi_scanned = pi_band_counts | sum(attribute=1) %}
+                        Scanned {{ pi_scanned }} invention {{ "candidate" if pi_scanned == 1 else "candidates" }}:
+                        {% for band, count in pi_band_counts %}{{ count }} {{ band }}{{ ", " if not loop.last else "" }}{% endfor %}.
+                        Nothing is hidden for selling slowly{% if pi_limit != "all" and pi_scanned > potential_inventions | length %}, though "Show" is limiting the table below to {{ potential_inventions | length }}{% endif %}.
+                        <br><span title="A candidate needs a resolvable invention chance and run count, a priceable invention job, an imported T2 manufacturing recipe with priceable materials, a known install cost, and a sell order at this hub's own station. Any of those missing means there is no honest margin to print.">Candidates that can't be costed at all are still left out.</span>
+                    </p>
+                    {% endif %}
+                    {# DEGRADES TO ONE UNBANDED TABLE when band data is absent.
+                       Without this the loop below has no bands to walk, so every
+                       row silently disappears -- a caller rendering this template
+                       with rows that carry no "sellability" gets an empty table
+                       and no hint why. That is the exact failure this page is
+                       built to avoid, reintroduced by the band grouping itself
+                       (2026-12-11, found by test_render_production_buildable).
+                       A row shown without a band beats no row at all. #}
+                    {% set _pi_bands = pi_band_counts if pi_band_counts else [(none, potential_inventions | length)] %}
+                    {% for band, band_total in _pi_bands %}
+                    {% set band_rows = (potential_inventions | selectattr("sellability", "equalto", band) | list) if band else potential_inventions %}
+                    {% if band_rows %}
+                    {% if band %}
+                    <h4 style="margin: 16px 0 4px;">
+                        {% if band == "sells" %}
+                            Sells <span class="muted">({{ band_rows | length }})</span>
+                        {% elif band == "not checked" %}
+                            Not checked <span class="muted">({{ band_rows | length }})</span>
+                        {% elif band == "no recorded sales" %}
+                            No recorded sales <span class="muted">({{ band_rows | length }})</span>
+                        {% else %}
+                            {# Unknown band: render it rather than drop the rows. #}
+                            {{ band }} <span class="muted">({{ band_rows | length }})</span>
+                        {% endif %}
+                    </h4>
+                    <p class="muted" style="margin: 0 0 8px;">
+                        {% if band == "sells" %}
+                            The invented item has recorded sales in this hub's region over the last 30 days.
+                            Ranked by {{ "margin %" if pi_sort == "net_margin_pct" else "margin (ISK)" }} within this group.
+                        {% elif band == "not checked" %}
+                            No sales history has been synced for these products yet, so nothing has been
+                            measured either way -- a gap in what the app has looked at, not a finding about
+                            the items.
+                            <br><button type="submit" class="action-btn" style="margin-top: 6px;"
+                                    formmethod="post" formaction="/production/opportunities/fetch_history"
+                                    formnovalidate
+                                    title="Fetches 30 days of market history from ESI for the invented products in this group only, then re-scans so they re-band. Stops early rather than spending ESI's whole error budget, which would block every endpoint for the rest of the minute.">Fetch sales history for these {{ band_rows | length }}</button>
+                        {% elif band == "no recorded sales" %}
+                            History is synced for these products and records nothing traded in the last
+                            30 days. Ranked last whatever the margin: invention costs ISK up front on a
+                            chance, and an item nobody buys turns that cost into stock you keep.
+                        {% endif %}
+                    </p>
+                    {% endif %}
                     <table>
                         <thead>
                             <tr>
@@ -1252,12 +1438,13 @@ Every owned blueprint ORIGINAL with an invention recipe, showing what a fresh, n
                                 <th>Sell value</th>
                                 <th title="Net of sales tax and broker fee.">Margin (net)</th>
                                 <th title="Net of sales tax and broker fee.">Margin % (net)</th>
+                                <th title="Units of the INVENTED product actually traded per day across this hub's region, averaged over the last 30 days of recorded history. Sales, not standing orders. A dash means no figure: the band heading above says whether that's because nothing sold or because nothing has been measured yet.">Sold/day</th>
                                 <th>Skills</th>
                             </tr>
                         </thead>
                         <tbody>
-                            {% for pi in potential_inventions %}
-                            <tr>
+                            {% for pi in band_rows %}
+                            <tr data-pi-row="{{ pi.source_blueprint_type_id }}">
                                 <td><input type="checkbox" name="source_item_id" value="{{ pi.source_item_id }}"></td>
                                 <td>{{ pi.source_blueprint_name }}<br><span class="muted">{{ pi.location_name }}</span></td>
                                 <td>{{ pi.t2_blueprint_name }}</td>
@@ -1268,7 +1455,7 @@ Every owned blueprint ORIGINAL with an invention recipe, showing what a fresh, n
                                     <input type="number" name="runs_{{ pi.source_item_id }}" value="1" min="1"
                                            style="width: 70px;">
                                 </td>
-                                <td>{{ "{:,.2f}".format(pi.invention_cost) }}{% if pi.invention_install_cost_is_override %} <span class="muted" title="Using the actual install cost entered below instead of the estimate.">(override)</span>{% endif %}
+                                <td><span data-pi="invention_cost">{{ "{:,.2f}".format(pi.invention_cost) }}</span><span data-pi="override_tag">{% if pi.invention_install_cost_is_override %} <span class="muted" title="Using the actual install cost entered below instead of the estimate.">(override)</span>{% endif %}</span>
                                     <br>
                                     <input type="number" name="install_cost_{{ pi.source_blueprint_type_id }}" min="0" step="any"
                                            placeholder="actual install cost"
@@ -1276,16 +1463,36 @@ Every owned blueprint ORIGINAL with an invention recipe, showing what a fresh, n
                                            style="width: 130px; font-size: 12px;"
                                            title="ESI has no way to look up your structure's real invention job install cost, so this is estimated using default rates. If you know the real number (checked in-game), enter it here and click 'Apply install cost overrides' below -- leave blank to use the estimate.">
                                 </td>
-                                <td>{{ "{:,.2f}".format(pi.manufacturing_material_cost + pi.manufacturing_install_cost) }}</td>
-                                <td>{{ "{:,.2f}".format(pi.total_build_cost) }}</td>
-                                <td>{{ "{:,.2f}".format(pi.total_revenue) }}</td>
+                                <td data-pi="manufacturing_cost">{{ "{:,.2f}".format(pi.manufacturing_material_cost + pi.manufacturing_install_cost) }}</td>
+                                <td data-pi="total_build_cost">{{ "{:,.2f}".format(pi.total_build_cost) }}</td>
+                                <td data-pi="total_revenue">{{ "{:,.2f}".format(pi.total_revenue) }}</td>
                                 <td>
-                                    <span class="{{ 'good' if pi.net_margin >= 0 else 'bad' }}" title="After sales tax and broker fee.">{{ "{:,.2f}".format(pi.net_margin) }}</span>
-                                    <br><span class="muted" title="Before fees.">gross {{ "{:,.2f}".format(pi.margin) }}</span>
+                                    <span data-pi="net_margin" class="{{ 'good' if pi.net_margin >= 0 else 'bad' }}" title="After sales tax and broker fee.">{{ "{:,.2f}".format(pi.net_margin) }}</span>
+                                    <br><span class="muted" title="Before fees.">gross <span data-pi="margin">{{ "{:,.2f}".format(pi.margin) }}</span></span>
                                 </td>
                                 <td>
-                                    <span class="{{ 'good' if pi.net_margin_pct >= 0 else 'bad' }}" title="After sales tax and broker fee.">{{ "{:+.1f}".format(pi.net_margin_pct) }}%</span>
-                                    <br><span class="muted" title="Before fees.">gross {{ "{:+.1f}".format(pi.margin_pct) }}%</span>
+                                    <span data-pi="net_margin_pct" class="{{ 'good' if pi.net_margin_pct >= 0 else 'bad' }}" title="After sales tax and broker fee.">{{ "{:+.1f}".format(pi.net_margin_pct) }}%</span>
+                                    <br><span class="muted" title="Before fees.">gross <span data-pi="margin_pct">{{ "{:+.1f}".format(pi.margin_pct) }}%</span></span>
+                                </td>
+                                {# Reads the BAND, not daily_volume's truthiness: it is None
+                                   for both bottom bands and volume_checked is what tells
+                                   them apart. #}
+                                <td>
+                                    {% if pi.daily_volume is defined and pi.daily_volume is not none %}
+                                        {{ "{:,.1f}".format(pi.daily_volume) }}
+                                        {% if pi.volume_days and pi.volume_days < 30 %}<br><span class="muted" title="Averaged over the {{ pi.volume_days }} day(s) of history actually stored, not a full 30.">{{ pi.volume_days }}d of history</span>{% endif %}
+                                    {% elif pi.daily_volume is defined %}
+                                        <span class="muted" title="{{ 'History is synced for this product and records nothing traded in the window.' if pi.volume_checked else 'No sales history has been synced for this product yet, so nothing has been measured either way.' }}">&mdash;</span>
+                                    {% else %}
+                                        {# The row carries no sellability data at all -- see the
+                                           unbanded fallback above. Saying nothing is right here:
+                                           claiming "nothing sold" would be a measurement we
+                                           never made. #}
+                                        <span class="muted" title="No demand data for this row.">&mdash;</span>
+                                    {% endif %}
+                                    {% if pi.thin_order_book %}
+                                    <br><span class="muted" title="Fewer than 2 orders, or under 500k ISK of depth, on the better side of this product's book at this hub. The sell value above may rest on a single stale order -- worth checking in game before paying for an invention attempt. Until 2026-12-11 a row like this was dropped from this table without saying so.">thin book</span>
+                                    {% endif %}
                                 </td>
                                 <td>
                                     {% if pi.invention_skill_gate.meets_requirements and pi.manufacturing_skill_gate.meets_requirements %}
@@ -1298,8 +1505,10 @@ Every owned blueprint ORIGINAL with an invention recipe, showing what a fresh, n
                             {% endfor %}
                         </tbody>
                     </table>
+                    {% endif %}
+                    {% endfor %}
                 </div>
-                <label for="compare_hub_pi" style="margin-top: 14px;" title="Prices the built shopping list at BOTH this hub and the one picked here, side by side -- just the two hubs' own prices, no mixing and no hauler fees (see the 'Cheapest hub per material, hauled in instead' option further down for that).">Compare against:</label>
+                <label for="compare_hub_pi" style="margin-top: 14px;" title="Prices the built shopping list at BOTH this hub and the one picked here, side by side -- just the two hubs' own prices, no mixing (see the 'Cheapest hub per material' option further down to source each material separately).">Compare against:</label>
                 <select name="compare_hub" id="compare_hub_pi">
                     <option value="">-- none --</option>
                     {% for h in hub_names %}
@@ -1308,15 +1517,95 @@ Every owned blueprint ORIGINAL with an invention recipe, showing what a fresh, n
                     {% endif %}
                     {% endfor %}
                 </select>
-                <button type="submit" class="action-btn" style="margin-top: 14px;">Apply install cost overrides</button>
+                <button type="submit" class="action-btn" style="margin-top: 14px;"
+                        title="Recosts every row AND re-ranks the table. Typing a cost and tabbing out already updates that row in place -- this is only needed to re-sort by the new margins.">Apply install cost overrides &amp; re-rank</button>
                 <button type="submit" class="action-btn" style="margin-top: 14px;"
                         formmethod="post" formaction="/production/potential_inventions/shopping_list">Build shopping list from checked rows</button>
             </form>
+            <script>
+            // Live recost: typing an install cost and tabbing out updates that
+            // row in place, instead of reloading the page and taking the ticked
+            // rows and any built shopping list with it.
+            //
+            // The server does ALL the arithmetic and ALL the number formatting;
+            // this only writes back the strings it returns. That is deliberate.
+            // An install cost is amortised over the invention success chance
+            // before it reaches a margin, so a second copy of that sum living
+            // here would drift from the Python the first time either changed,
+            // and show wrong ISK with nothing to indicate it.
+            //
+            // Row ORDER is left alone on purpose: re-sorting while you tab
+            // between rows would move the next field out from under the cursor.
+            // The re-rank button re-sorts when you want it.
+            (function () {
+                var form = document.getElementById("potential-inventions-form");
+                if (!form) { return; }
+                var FIELDS = ["invention_cost", "manufacturing_cost", "total_build_cost",
+                              "total_revenue", "net_margin", "margin",
+                              "net_margin_pct", "margin_pct"];
+
+                form.querySelectorAll('input[name^="install_cost_"]').forEach(function (input) {
+                    var previous = input.value;
+                    // "change", not "input": fires on blur/tab and only when the
+                    // value actually changed, so tabbing straight through a row
+                    // costs nothing.
+                    input.addEventListener("change", function () {
+                        var row = input.closest("tr");
+                        if (!row || input.value === previous) { return; }
+                        previous = input.value;
+                        row.style.opacity = "0.55";
+
+                        fetch("/production/potential_inventions/recost", {
+                            method: "POST",
+                            headers: {"Content-Type": "application/json"},
+                            body: JSON.stringify({
+                                type_id: row.getAttribute("data-pi-row"),
+                                install_cost: input.value,
+                                hub: {{ selected_hub|tojson }}
+                            })
+                        }).then(function (resp) {
+                            return resp.json().then(function (data) {
+                                return {ok: resp.ok, data: data};
+                            });
+                        }).then(function (result) {
+                            row.style.opacity = "";
+                            if (!result.ok) {
+                                // Say so rather than leave stale numbers
+                                // sitting there looking current.
+                                input.title = result.data.error || "couldn't recost";
+                                input.style.borderColor = "var(--bad)";
+                                return;
+                            }
+                            input.style.borderColor = "";
+                            var d = result.data;
+                            FIELDS.forEach(function (field) {
+                                var cell = row.querySelector('[data-pi="' + field + '"]');
+                                if (cell && d[field] !== undefined) { cell.textContent = d[field]; }
+                            });
+                            var tag = row.querySelector('[data-pi="override_tag"]');
+                            if (tag) {
+                                tag.textContent = d.override_tag;
+                                tag.className = d.is_override ? "muted" : "";
+                            }
+                            var nm = row.querySelector('[data-pi="net_margin"]');
+                            if (nm) { nm.className = d.net_margin_good ? "good" : "bad"; }
+                            var nmp = row.querySelector('[data-pi="net_margin_pct"]');
+                            if (nmp) { nmp.className = d.net_margin_pct_good ? "good" : "bad"; }
+                        }).catch(function (err) {
+                            row.style.opacity = "";
+                            input.style.borderColor = "var(--bad)";
+                            input.title = "couldn't reach the app to recost: " + err;
+                        });
+                    });
+                });
+            })();
+            </script>
             {% elif not cache_cold %}
             <p class="muted">
                 No potential inventions found among your owned blueprint originals right now -- either none
                 of them have an invention recipe imported, or every candidate's invention cost, resulting
-                build cost, or sell price at {{ selected_hub }} couldn't be resolved.
+                build cost, or sell price at {{ selected_hub }} couldn't be resolved. Low or unmeasured
+                demand no longer removes a candidate; it sorts into a band below the ones that sell.
             </p>
             {% endif %}
 
@@ -1400,8 +1689,8 @@ Invention materials only (datacores/decryptor) for the requested number of attem
                 {{ hc.hub_b }} it's {{ "{:,.2f}".format(hc.total_cost_b) }}
                 &mdash; <span class="{{ 'good' if hc.total_cost_a <= hc.total_cost_b else 'bad' }}">{{ hc.hub_a if hc.total_cost_a <= hc.total_cost_b else hc.hub_b }} is
                 {{ "{:,.2f}".format((hc.total_cost_b - hc.total_cost_a) | abs) }} ISK cheaper overall</span>.
-                Just the two hubs' own prices, no mixing between them and no hauler fees -- see "Cheapest hub
-                per material, hauled in instead" below for that comparison instead.
+                Just the two hubs' own prices, no mixing between them -- see "Cheapest hub
+                per material" below for the per-material comparison instead.
             </p>
             <div class="column">
                 <table>
@@ -1479,16 +1768,19 @@ Invention materials only (datacores/decryptor) for the requested number of attem
             {% if pi_shopping_list.cheapest_hub_option %}
             {% set pi_cheaper_elsewhere = pi_shopping_list.cheapest_hub_option.total_cost < pi_shopping_list.total_cost %}
             <p class="note" style="margin-top: 16px; margin-bottom: {{ '4px' if pi_cheaper_elsewhere else '0' }};">
-                <strong style="color: var(--text);">Cheapest hub per material, hauled in instead:</strong>
+                <strong style="color: var(--text);">Cheapest hub per material (materials only, transport not costed):</strong>
                 materials {{ "{:,.2f}".format(pi_shopping_list.cheapest_hub_option.total_material_cost) }}
-                + est. hauler fees {{ "{:,.2f}".format(pi_shopping_list.cheapest_hub_option.total_hauler_fee) }}
                 = <span class="{{ 'good' if pi_cheaper_elsewhere else 'bad' }}">{{ "{:,.2f}".format(pi_shopping_list.cheapest_hub_option.total_cost) }}</span>
                 {% if pi_cheaper_elsewhere %}
                     &mdash; {{ "{:,.2f}".format(pi_shopping_list.total_cost - pi_shopping_list.cheapest_hub_option.total_cost) }} ISK cheaper than buying everything at {{ pi_shopping_list.hub_name }} above.
                 {% else %}
-                    &mdash; not cheaper than buying everything at {{ pi_shopping_list.hub_name }} above once estimated hauler fees are factored in.
+                    &mdash; not cheaper than buying everything at {{ pi_shopping_list.hub_name }} above, even before moving anything.
                 {% endif %}
-                Rates come from <code>hauler_config.py</code> (a manual flat-fee + collateral-% estimate, not a live quote) &mdash; verify they're still current before trusting this over the number above.
+                <strong>Transport is not costed.</strong> This saving is the material prices alone
+                &mdash; getting the stock to your build location is on top, and whether that is worth
+                the trip is your call. The courier-fee estimate that used to be subtracted here was
+                removed on request (2026-12-01): it priced a third-party service, and the goods are
+                flown in-house.
             </p>
             {% if pi_cheaper_elsewhere %}
             <div class="column">
@@ -1499,7 +1791,6 @@ Invention materials only (datacores/decryptor) for the requested number of attem
                             <th>Qty to haul in</th>
                             <th>Cheapest hub</th>
                             <th>Unit price there</th>
-                            <th>Est. hauler fee</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -1510,7 +1801,6 @@ Invention materials only (datacores/decryptor) for the requested number of attem
                             <td>{{ "{:,}".format(m.qty_from_market) }}</td>
                             <td>{{ m.source_hub }}</td>
                             <td>{{ "{:,.2f}".format(m.market_unit_cost) }}</td>
-                            <td>{{ "{:,.2f}".format(m.hauler_fee) }}</td>
                         </tr>
                         {% endif %}
                         {% endfor %}
@@ -1525,6 +1815,189 @@ Invention materials only (datacores/decryptor) for the requested number of attem
             {% endif %}
         </div>
         {% endif %}
+        {% endif %}
+
+        {# Click-to-sort headers, shared with the Holdings tables on the
+           Report page rather than reimplemented here. Opt-in per table
+           via data-sortable, so no other table on this page changes. #}
+        {% include "_sortable.html" %}
+
+        {% if activity == "lp_store" %}
+        <div class="panel">
+            <h2>LP Store &mdash; {{ selected_lp_corporation_name or "pick a corporation" }}{% if selected_lp_corporation_name %}, priced at {{ selected_hub }}{% endif %} {% call info("LP Store") %}
+Which offer in an NPC loyalty store is worth spending points on.
+            <p><strong>The metric is ISK per LP, not margin.</strong> Margin ranks by how efficiently ISK
+            is used, and ISK is not what is scarce when you are spending a loyalty balance. A high-margin
+            offer costing 500,000 LP can be a far worse use of points than a thin one costing 3,000.</p>
+            <p><strong>Three routes are costed and the best one wins.</strong> <em>Build it</em> &mdash;
+            manufacture from the blueprint and sell the product. <em>Sell the copy</em> &mdash; resell the
+            blueprint copy by contract, which is the only way copies can be sold. <em>Sell it on</em>
+            &mdash; for anything that is not a blueprint, buy it and sell it as-is. The route is named on
+            every row, because an ISK/LP column that silently changed basis between rows would be
+            unreadable.</p>
+            <p><strong>Your configured LP value is the bar.</strong> Ranking tells you which offer is least
+            bad; only the bar tells you whether any of them is worth doing. Set it under Settings.</p>
+            <p>Offers whose blueprint run count is not recorded are listed separately rather than assumed
+            to be one run. ESI does not publish runs and nor does any third-party source, so that figure
+            has to be read off the offer in game &mdash; and guessing it would be the difference between a
+            good buy and a bad one.</p>
+            <p>Resale prices come from public contracts. Run <code>--contracts-scan</code> to populate
+            them; until then only the build route is priced for blueprints.</p>
+{% endcall %}</h2>
+
+            {% if request.args.get("lp_refresh_failed") %}
+            <p class="note"><strong class="negative">Could not refresh the corporation list.</strong>
+                The stored list is unchanged and still usable.</p>
+            {% endif %}
+            {% if request.args.get("lp_runs_error") %}
+            <p class="note"><strong class="negative">Could not save that run count.</strong>
+                Runs must be a whole number of at least 1, and ME between 0 and 10.</p>
+            {% endif %}
+
+            <form method="get" class="inline-form" style="margin-bottom: 12px;">
+                <input type="hidden" name="activity" value="lp_store">
+                <label class="muted">Hub:
+                    <select name="hub">
+                        {% for h in hub_names %}
+                        <option value="{{ h }}" {{ "selected" if h == selected_hub else "" }}>{{ h }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <label class="muted">Corporation:
+                    <select name="lp_corporation_id">
+                        <option value="">&mdash; pick one &mdash;</option>
+                        {% for c in lp_corporations %}
+                        <option value="{{ c.corporation_id }}" {{ "selected" if c.corporation_id == selected_lp_corporation_id else "" }}>{{ c.name }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+                <input type="hidden" name="rank" value="1">
+                <button type="submit" class="action-btn">Rank this store</button>
+                <span class="muted" style="display:block; margin-top:4px;">
+                    Ranking prices every offer in the store and takes a few seconds, so it runs
+                    only when you ask.
+                </span>
+            </form>
+
+            {% if not lp_corporations %}
+            <p class="note">No corporations stored yet.
+                <form method="post" action="/production/lp_corporations/refresh" style="display:inline;">
+                    <button type="submit" class="action-btn">Fetch the list</button>
+                </form>
+                ESI has no endpoint listing which corporations run stores, so this comes from Fuzzwork
+                and is stored once.</p>
+            {% endif %}
+
+            {% if error %}
+            <p class="note"><strong class="negative">{{ error }}</strong></p>
+            {% elif not lp_ranked_scan %}
+            <p class="note">Pick a corporation and press <strong>Rank this store</strong>.</p>
+            {% elif lp_result and lp_result.cache_cold %}
+            <p class="note">The shared market snapshot was cold, so prices were fetched live. The figures
+                below are current; the wait was the fetching.</p>
+            {% endif %}
+
+            {% if lp_result %}
+            <p class="note">Your configured LP value is <strong>{{ "{:,.0f}".format(lp_isk_rate or 0) }} ISK
+                per point</strong>. An offer has to clear that to be worth spending points on.</p>
+
+            {% if lp_result.ranked %}
+            {% if not lp_result.any_beats_rate and lp_result.any_beats_rate_unverified %}
+            <p class="note"><strong class="negative">Nothing with recorded sales clears
+                {{ "{:,.0f}".format(lp_isk_rate or 0) }} ISK/LP.</strong>
+                Some rows below do clear it on paper, but their items have no sales history stored &mdash;
+                so nobody has established they sell at all. That is not a yes and not a no.</p>
+            {% elif not lp_result.any_beats_rate %}
+            <p class="note"><strong class="negative">Nothing here clears
+                {{ "{:,.0f}".format(lp_isk_rate or 0) }} ISK/LP.</strong>
+                The best is {{ "{:,.0f}".format(lp_result.ranked[0].isk_per_lp) }}, which is
+                {{ "{:.0f}".format(lp_result.ranked[0].isk_per_lp / (lp_isk_rate or 1) * 100) }}% of what
+                you say a point is worth. Ranking tells you which of these is least bad; it does not make
+                any of them a good buy.</p>
+            {% endif %}
+            {% set counts = lp_result.liquidity_counts or {} %}
+            {% if counts.get("no recorded sales") or counts.get("not checked") %}
+            <p class="note"><strong>Rows are grouped by whether the item actually sells</strong>, then by
+                ISK/LP within each group. ISK per LP is worked out from the cheapest sell order, and that
+                order exists whether or not anybody ever buys at it &mdash; so without this the offers
+                that look best are disproportionately the ones nobody wants.
+                Nothing is hidden and no figure is adjusted; only the order changes.
+                <br><strong>trades</strong> ({{ counts.get("trades", 0) }}) recorded sales, act on these
+                &middot; <strong>not checked</strong> ({{ counts.get("not checked", 0) }}) no history
+                stored, nobody has looked &middot; <strong>no recorded sales</strong>
+                ({{ counts.get("no recorded sales", 0) }}) history is stored and nothing moved.</p>
+            {% endif %}
+            <table data-sortable>
+                <thead>
+                    <tr><th>Item</th><th class="num">ISK/LP</th><th class="num">Profit</th>
+                        <th class="num">LP</th><th class="num">Runs</th><th>Route</th>
+                        <th>Sells?</th><th class="num">Days of volume</th>
+                        <th class="num">Offer</th></tr>
+                </thead>
+                <tbody>
+                    {% for row in lp_result.ranked %}
+                    <tr>
+                        <td>{{ row.name }}{% if row.beats_lp_rate and row.liquidity == "trades" %} <strong class="positive">&#10003; beats your LP rate</strong>{% endif %}</td>
+                        <td class="num {{ 'positive' if row.isk_per_lp > 0 else 'negative' }}">{{ "{:,.0f}".format(row.isk_per_lp) }}</td>
+                        <td class="num {{ 'positive' if row.best_profit > 0 else 'negative' }}">{{ "{:,.0f}".format(row.best_profit) }}</td>
+                        <td class="num">{{ "{:,}".format(row.lp_cost) }}</td>
+                        <td class="num">{{ row.runs_per_copy if row.runs_per_copy else "&mdash;"|safe }}</td>
+                        <td>{{ row.route }}</td>
+                        <td class="{{ 'positive' if row.liquidity == 'trades' else 'muted' }}">{{ row.liquidity }}</td>
+                        <td class="num">{% if row.days_of_volume %}{{ "{:,.1f}".format(row.days_of_volume) }}{% elif row.route == "sell it on" %}<span class="muted">unknown</span>{% else %}&mdash;{% endif %}</td>
+                        <td class="num">{{ row.offer_id }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            <p class="note"><strong>Days of volume</strong> is how long the lot would take to shift at
+                recent traded volume. The profit is <em>not</em> discounted for it: a guess at slippage
+                would be a worse number than an honest one with this caveat attached. A large ISK/LP on a
+                lot that takes weeks to sell is the most inviting wrong answer on this page.
+                The contract listing broker fee is not subtracted anywhere.</p>
+            {% else %}
+            <p class="note">Nothing in this store could be ranked.</p>
+            {% endif %}
+
+            {% if lp_result.unrankable %}
+            <h3>Not ranked ({{ lp_result.unrankable|length }})</h3>
+            <p class="note">Shown rather than dropped, because an offer missing from a ranked list looks
+                exactly like one that is not worth buying.</p>
+            <table data-sortable>
+                <thead><tr><th>Item</th><th class="num">LP</th><th>Why not</th><th></th></tr></thead>
+                <tbody>
+                    {% for row in lp_result.unrankable %}
+                    <tr>
+                        <td>{{ row.name }}</td>
+                        <td class="num">{{ "{:,}".format(row.lp_cost) }}</td>
+                        <td class="muted">{{ row.reason }}</td>
+                        <td>
+                            {% if "recorded for this offer" in row.reason %}
+                            <form method="post" action="/production/lp_runs" class="inline-form" style="margin:0;">
+                                <input type="hidden" name="lp_corporation_id" value="{{ selected_lp_corporation_id }}">
+                                <input type="hidden" name="hub" value="{{ selected_hub }}">
+                                <input type="hidden" name="offer_id" value="{{ row.offer_id }}">
+                                <input type="number" name="runs" min="1" value="1" style="width:60px;" title="Runs the copy grants">
+                                <input type="number" name="material_efficiency" min="0" max="10" value="0" style="width:52px;" title="ME printed on the copy">
+                                <button type="submit" class="action-btn">Save</button>
+                            </form>
+                            {% endif %}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            <p class="note">Runs are recorded <strong>per offer</strong>, not per blueprint: a store sells
+                the same blueprint at several prices granting different run counts, so one figure per
+                blueprint would misprice all but one of them. The two boxes are runs and ME, read off the
+                offer in game.</p>
+            {% endif %}
+
+            {% if lp_result.skipped %}
+            <p class="note">{{ lp_result.skipped }} offer(s) cost no LP, so ISK per LP does not apply.</p>
+            {% endif %}
+            {% endif %}
+        </div>
         {% endif %}
 
         {% if activity == "material_buying" %}
@@ -1766,6 +2239,27 @@ Quantity-only -- unlike every other tab on this page, nothing here is priced in 
                 <div class="stat-card">
                     <div class="label">Est. invention cost{{ " (incomplete)" if result.invention_cost_is_unknown else "" }}</div>
                     <div class="value">{{ "{:,.2f}".format(result.invention_cost) }} ISK</div>
+                </div>
+                {% endif %}
+                {% if result.acquisition_cost %}
+                <div class="stat-card">
+                    <div class="label" title="What this copy cost to obtain, spread across its runs. Set it under Settings -> Bought blueprint copies.">Blueprint copy cost</div>
+                    <div class="value">{{ "{:,.2f}".format(result.acquisition_cost) }} ISK</div>
+                    {% if result.acquisition_lp %}
+                    <div class="muted" style="margin-top: 4px;">
+                        includes {{ "{:,.0f}".format(result.acquisition_lp) }} LP at
+                        {{ "{:,.0f}".format(result.lp_isk_rate) }} ISK each
+                    </div>
+                    {% endif %}
+                </div>
+                {% elif result.acquisition_cost_is_unknown %}
+                <div class="stat-card">
+                    <div class="label">Blueprint copy cost</div>
+                    <div class="value muted" title="This is a copy you didn't invent, so nothing here knows what it cost. It is being counted as free, which flatters every figure below.">not recorded</div>
+                    <div class="muted" style="margin-top: 4px;">
+                        Counted as free &mdash; record it under
+                        <a href="/settings">Settings &rarr; Bought blueprint copies</a>.
+                    </div>
                 </div>
                 {% endif %}
                 <div class="stat-card">

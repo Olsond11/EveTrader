@@ -42,16 +42,57 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from db import get_connection, list_characters, DATA_DIR
 from auth import get_token
+import app_identity as _app_identity
 
 ESI_BASE = "https://esi.evetech.net/latest"
 
-HUBS = {
-    "Jita": 10000002,
-    "Amarr": 10000043,
-    "Dodixie": 10000032,
-    "Rens": 10000030,
-    "Hek": 10000042,
+# THE ONE PLACE A TRADE HUB IS DEFINED.
+#
+# A hub needs three different ids, and until 2026-11-30 they lived in
+# three different modules: the region here, the station in
+# station_trading.HUB_STATIONS, the solar system in
+# industry_calculator.constants.HUB_SYSTEM_IDS. Each is needed by a
+# different endpoint -- market orders are per region, station trading is
+# per station, industry cost indices are per system -- so the three
+# dicts were not redundant, but having them SEPARATE meant a hub could
+# be half-added. A hub present in two of the three would price, rank and
+# scan in some places and be silently absent in others.
+#
+# They are now derived from this, so adding a hub is one entry. The
+# three names below are still exported from their old homes, because
+# their callers are about regions, stations and systems respectively and
+# should not have to know a hub has other ids at all.
+#
+# The ids are static: NPC stations are never reassigned, and these
+# systems and regions have been fixed for the life of the game.
+# station_trading._verify_hub_station() checks a hub's resolved station
+# NAME against its key the first time it is scanned, so a wrong station
+# id here fails loudly rather than quietly scanning somewhere else.
+TRADE_HUB_IDS = {
+    "Jita":    {"region": 10000002, "system": 30000142, "station": 60003760},
+    "Amarr":   {"region": 10000043, "system": 30002187, "station": 60008494},
+    "Dodixie": {"region": 10000032, "system": 30002659, "station": 60011866},
+    "Rens":    {"region": 10000030, "system": 30002510, "station": 60004588},
+    "Hek":     {"region": 10000042, "system": 30002053, "station": 60005686},
+    # Added 2026-11-30 at the maintainer's request. IDs read from ESI with
+    # `diagnose_blueprint.py --find-hub`, not typed in from memory: both
+    # systems have several Federation Navy stations with near-identical
+    # names (Oursulaert alone has three "Federation Navy Testing
+    # Facilities" on different planets), and the wrong station id does
+    # NOT fail loudly -- see this dict's note above.
+    #
+    # Intaki V (Intaki Prime) - Federation Navy Anchorage, in Placid.
+    "Intaki":  {"region": 10000048, "system": 30003788, "station": 60015180},
+    # Oursulaert III - Federation Navy Testing Facilities, in Essence.
+    # NOT 60011737 (VII - Moon 1) or 60011743 (IV), which carry the same
+    # station name on different planets.
+    "Oursulaert": {"region": 10000064, "system": 30004969, "station": 60011740},
 }
+
+# Hub name -> region id, for market order fetches. Same mapping this
+# module has always exported; it is now a view of TRADE_HUB_IDS rather
+# than a second list of hubs.
+HUBS = {name: ids["region"] for name, ids in TRADE_HUB_IDS.items()}
 
 
 # Market group NAMES to scope the scan to -- adjust freely. These are the
@@ -537,13 +578,15 @@ def _save_etag_cache(cache, cache_path=ETAG_CACHE_PATH):
 # ---------------------------------------------------------------------------
 
 def fetch_market_group_tree():
-    resp = requests.get(f"{ESI_BASE}/markets/groups/", timeout=30)
+    resp = requests.get(f"{ESI_BASE}/markets/groups/", timeout=30,
+                        headers=_esi_request_headers())
     resp.raise_for_status()
     return resp.json()  # list of all market_group_ids
 
 
 def fetch_market_group(group_id):
-    resp = requests.get(f"{ESI_BASE}/markets/groups/{group_id}/", timeout=30)
+    resp = requests.get(f"{ESI_BASE}/markets/groups/{group_id}/", timeout=30,
+                        headers=_esi_request_headers())
     resp.raise_for_status()
     return resp.json()
 
@@ -663,23 +706,34 @@ def build_allowed_type_ids(
 # from the local cache from then on. Volumes are static per type_id, so
 # each item only ever needs to be fetched once, ever.
 
-_ESI_REQUEST_HEADERS = {
-    # ESI asks third-party apps to identify themselves; unidentified
-    # clients can be deprioritized under load. Also makes this traceable
-    # in our own logs/proxies if something's misbehaving.
-    #
-    # Originally only used for the small per-item/station/system lookups
-    # below -- renamed from _TYPE_INFO_HEADERS and reused for the
-    # aiohttp.ClientSession()s that fetch market orders too (see
-    # build_all_hub_caches_async / build_region_caches_async), after a
-    # market-tree audit turned up that those sessions were created with
-    # NO headers at all, meaning the highest-volume ESI traffic this app
-    # generates went out under aiohttp's generic default User-Agent
-    # ("Python/3.x aiohttp/x.x") -- exactly the pattern CCP's own
-    # rate-limiting devblog calls out as more likely to get deprioritized
-    # under the market-orders rate limit that went live Feb 24, 2026.
-    "User-Agent": "eve-trader-arbitrage-tool (contact: local use only)"
-}
+def _esi_request_headers():
+    """
+    Identify this app to ESI. See app_identity, which builds the string.
+
+    ESI asks third-party apps to identify themselves; unidentified clients
+    can be deprioritized under load, and it also makes this traceable in
+    our own logs/proxies if something's misbehaving.
+
+    Originally only used for the small per-item/station/system lookups
+    below -- renamed from _TYPE_INFO_HEADERS and reused for the
+    aiohttp.ClientSession()s that fetch market orders too (see
+    build_all_hub_caches_async / build_region_caches_async), after a
+    market-tree audit turned up that those sessions were created with NO
+    headers at all, meaning the highest-volume ESI traffic this app
+    generates went out under aiohttp's generic default User-Agent
+    ("Python/3.x aiohttp/x.x") -- exactly the pattern CCP's own
+    rate-limiting devblog calls out as more likely to get deprioritized
+    under the market-orders rate limit that went live Feb 24, 2026.
+
+    2026-12-11: WAS A MODULE CONSTANT holding the literal
+    "eve-trader-arbitrage-tool (contact: local use only)". That was true
+    while this only ever ran on one machine and became wrong the moment a
+    build could be handed to someone else. It is a function now so a
+    contact typed on the Settings page takes effect on the next request
+    instead of at the next restart; app_identity memoises the string, so
+    this is not a database read per call.
+    """
+    return _app_identity.request_headers()
 
 
 def _fetch_type_info(type_id, timeout=10):
@@ -693,7 +747,7 @@ def _fetch_type_info(type_id, timeout=10):
     # existing) per-item fetch in get_item_volume() if it's ever a real
     # candidate, instead of blocking everything else up front.
     resp = requests.get(
-        f"{ESI_BASE}/universe/types/{type_id}/", headers=_ESI_REQUEST_HEADERS, timeout=timeout
+        f"{ESI_BASE}/universe/types/{type_id}/", headers=_esi_request_headers(), timeout=timeout
     )
     resp.raise_for_status()
     return resp.json()
@@ -928,7 +982,7 @@ def _migrate_legacy_unresolved_placeholder_text(conn):
 
 def _fetch_station_info(location_id, timeout=10):
     resp = requests.get(
-        f"{ESI_BASE}/universe/stations/{location_id}/", headers=_ESI_REQUEST_HEADERS, timeout=timeout
+        f"{ESI_BASE}/universe/stations/{location_id}/", headers=_esi_request_headers(), timeout=timeout
     )
     resp.raise_for_status()
     return resp.json()
@@ -950,7 +1004,7 @@ def _fetch_structure_info(structure_id, token, timeout=10):
     Response shape (per ESI): {name, owner_id, solar_system_id, ...} --
     note solar_system_id, NOT system_id like the NPC station endpoint.
     """
-    headers = dict(_ESI_REQUEST_HEADERS)
+    headers = dict(_esi_request_headers())
     headers["Authorization"] = f"Bearer {token['access_token']}"
     resp = requests.get(
         f"{ESI_BASE}/universe/structures/{structure_id}/", headers=headers, timeout=timeout
@@ -1237,7 +1291,7 @@ def security_label(security_status):
 
 def _fetch_system_info(system_id, timeout=10):
     resp = requests.get(
-        f"{ESI_BASE}/universe/systems/{system_id}/", headers=_ESI_REQUEST_HEADERS, timeout=timeout
+        f"{ESI_BASE}/universe/systems/{system_id}/", headers=_esi_request_headers(), timeout=timeout
     )
     resp.raise_for_status()
     return resp.json()
@@ -1404,7 +1458,7 @@ def _fetch_route_jumps(origin_system_id, destination_system_id, timeout=10):
     resp = requests.get(
         f"{ESI_BASE}/route/{origin_system_id}/{destination_system_id}/",
         params={"flag": "shortest"},
-        headers=_ESI_REQUEST_HEADERS,
+        headers=_esi_request_headers(),
         timeout=timeout,
     )
     resp.raise_for_status()
@@ -1538,7 +1592,7 @@ def _ensure_system_adjacency_tables(conn):
 
 def _fetch_stargate_destination(stargate_id, timeout=10):
     resp = requests.get(
-        f"{ESI_BASE}/universe/stargates/{stargate_id}/", headers=_ESI_REQUEST_HEADERS, timeout=timeout
+        f"{ESI_BASE}/universe/stargates/{stargate_id}/", headers=_esi_request_headers(), timeout=timeout
     )
     resp.raise_for_status()
     return (resp.json().get("destination") or {}).get("system_id")
@@ -1711,7 +1765,7 @@ def _ensure_region_lookup_tables(conn):
 
 def _fetch_constellation_region(constellation_id, timeout=10):
     resp = requests.get(
-        f"{ESI_BASE}/universe/constellations/{constellation_id}/", headers=_ESI_REQUEST_HEADERS, timeout=timeout
+        f"{ESI_BASE}/universe/constellations/{constellation_id}/", headers=_esi_request_headers(), timeout=timeout
     )
     resp.raise_for_status()
     return resp.json().get("region_id")
@@ -2034,7 +2088,7 @@ async def build_all_hub_caches_async(
     seen_keys = set()
     semaphore = asyncio.Semaphore(max_concurrent_requests)
 
-    async with aiohttp.ClientSession(headers=_ESI_REQUEST_HEADERS) as session:
+    async with aiohttp.ClientSession(headers=_esi_request_headers()) as session:
         tasks = {
             name: build_hub_cache_async(
                 session,
@@ -2120,7 +2174,7 @@ async def build_region_caches_async(
     etag_cache = _load_etag_cache()
     semaphore = asyncio.Semaphore(max_concurrent_requests)
 
-    async with aiohttp.ClientSession(headers=_ESI_REQUEST_HEADERS) as session:
+    async with aiohttp.ClientSession(headers=_esi_request_headers()) as session:
         tasks = {
             region_id: build_hub_cache_async(
                 session, region_id, etag_cache, semaphore, allowed_type_ids,

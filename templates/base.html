@@ -238,6 +238,7 @@
                     ('/production', 'Production', 'production'),
                     ('/plan', 'Build Plan', 'plan'),
                     ('/trends', 'Trends', 'trends'),
+                    ('/contracts', 'Contracts', 'contracts'),
                     ('/characters', 'Characters', 'characters'),
                     ('/settings', 'Settings', 'settings'),
                 ] %}
@@ -246,7 +247,34 @@
             </nav>
         </div>
 
+        {# UPDATE BANNER. Lives here rather than on a page because the
+           variables come from app.py's context processor, so it appears
+           on every screen without each route having to remember it.
+
+           It LINKS, it does not download: the user fetches and runs the
+           installer themselves. See update_check's docstring for why
+           self-updating was rejected. #}
+        {% set _u = update_state | default({}) %}
+        {% if _u.get('newer') %}
+        <div class="panel" style="margin-bottom: 14px; border-left: 3px solid var(--good);">
+            <strong>Version {{ _u.get('latest') }} is available.</strong>
+            You're running {{ app_version }}.
+            <a href="{{ update_download_url }}" target="_blank" rel="noopener">Download it</a>
+            and run the installer over the top &mdash; it upgrades in place and leaves your
+            database, saved logins and market history exactly where they are.
+            <span class="muted" style="display:block; margin-top:4px;">
+                Nothing is downloaded or installed for you. Turn these checks off in Settings.
+            </span>
+        </div>
+        {% endif %}
+
         {% block content %}{% endblock %}
+
+        <div class="muted" style="margin-top: 28px; font-size: 12px; text-align: right;">
+            {# So "which build are you on?" has an answer that doesn't
+               require opening a file. #}
+            EVE Trade Dashboard {{ app_version }}
+        </div>
     </div>
     <script>
     // Hover-explainer icons (the maintainer, 2026-10-07). See the .info-panel CSS

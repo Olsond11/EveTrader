@@ -18,21 +18,30 @@ rates = hauler_config.get_hauler_rates()
 assert rates == hauler_config.HAULER_RATES, rates
 print("OK: get_hauler_rates() falls back to HAULER_RATES on a fresh install")
 
-hauler_config.set_hauler_rates(base_fee=2_500_000)
+# COURIER FEE REMOVED (2026-12-01). hauler_config now carries only
+# max_cargo_m3 -- a fact about ships, not a service -- after the maintainer
+# dropped the third-party-hauling model he wasn't using. These
+# assertions covered base_fee/collateral_pct and have been rewritten
+# rather than deleted: what survived still needs testing.
+hauler_config.set_hauler_rates(max_cargo_m3=100000)
 rates2 = hauler_config.get_hauler_rates()
-assert rates2["base_fee"] == 2_500_000, rates2
-assert rates2["collateral_pct"] == hauler_config.HAULER_RATES["collateral_pct"], "unset fields shouldn't move"
-assert rates2["max_cargo_m3"] == hauler_config.HAULER_RATES["max_cargo_m3"]
-print("OK: set_hauler_rates(base_fee=...) updates only the given field, others stay at default")
+assert rates2 == {"max_cargo_m3": 100000}, rates2
+print("OK: set_hauler_rates(max_cargo_m3=...) is stored and read back")
 
-hauler_config.set_hauler_rates(collateral_pct=0.01, max_cargo_m3=100000)
-rates3 = hauler_config.get_hauler_rates()
-assert rates3 == {"base_fee": 2_500_000, "collateral_pct": 0.01, "max_cargo_m3": 100000}, rates3
-print("OK: set_hauler_rates accumulates across separate calls")
+# The removal itself, asserted. A fee quietly reappearing would put a cost
+# into every build estimate for a service that is not bought.
+import inspect
+params = inspect.signature(hauler_config.set_hauler_rates).parameters
+assert set(params) == {"max_cargo_m3"}, (
+    f"set_hauler_rates takes {sorted(params)}; the courier fee model was removed, so "
+    "cargo capacity is the only hauler setting left")
+assert not hasattr(hauler_config, "estimate_hauler_fee"), (
+    "estimate_hauler_fee is back -- it priced a third-party service that isn't used")
+print("OK: no fee parameters remain on the hauler config")
 
-fee = hauler_config.estimate_hauler_fee(1_000_000)
-assert fee == 2_500_000 + (1_000_000 * 0.01), fee
-print("OK: estimate_hauler_fee reads the live (not shipped-default) rates")
+# (estimate_hauler_fee was tested here. It is gone with the courier fee
+# model; its absence is asserted just above, which is the only thing left
+# worth checking about it.)
 
 # --- industry_calculator: facility tax / SCC surcharge ---
 assert industry_calculator.get_facility_tax_rate() == industry_calculator.DEFAULT_FACILITY_TAX_RATE

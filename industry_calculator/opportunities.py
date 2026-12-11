@@ -42,7 +42,7 @@ from .pricing import (
     price_materials_at_hubs,
     _sell_orders_at_hub_station,
 )
-from .costing import get_invention_amortization, _acting_character_id
+from .costing import get_invention_amortization, _acting_character_id, cost_build_from_type
 from .blueprints import list_owned_bpos_with_invention_potential
 from . import blueprints as _blueprints
 from . import job_count as _job_count
@@ -84,17 +84,37 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
     see that route's docstring.
 
     A candidate is skipped (not included at all, not shown as
-    unprofitable) if: the product has no order-book entry at this hub,
-    the product isn't flagged "liquid" by the shared cache (current
-    order-book depth/count -- market_universe.is_liquid, the same signal
-    the Arbitrage scanner uses; filters out paper margins on items nobody
-    trades), any required material can't be priced at all (not held,
-    and no live order in the cache), or -- for a blueprint that's itself
-    produced via invention (a T2 item, see get_invention_amortization) --
-    that invention job's own cost can't be priced. Silently pricing
-    anything at 0 (a material, or the invention cost baked into a T2
-    blueprint's stock) would show a fake margin, worse than omitting the
-    row.
+    unprofitable) only when there is no honest margin to show for it: the
+    product has no order-book entry at this hub or no sell order at the
+    hub's own station (nothing to compute revenue from), any required
+    material can't be priced at all (not held, and no live order in the
+    cache), or -- for a blueprint that's itself produced via invention (a
+    T2 item, see get_invention_amortization) -- that invention job's own
+    cost can't be priced. Silently pricing anything at 0 (a material, or
+    the invention cost baked into a T2 blueprint's stock) would show a
+    fake margin, worse than omitting the row.
+
+    LOW DEMAND IS NOT A SKIP (the maintainer, 2026-12-11). Every row that CAN be
+    costed is returned, and carries sellability -- "sells" / "not checked"
+    / "no recorded sales", from standing_orders.sellability, measured on
+    traded history rather than on the order book -- plus the daily_volume
+    the band came from. The page groups on that band and ranks by margin
+    within it, so something nothing buys can't head the table whichever
+    margin measure is chosen, and nothing is dropped for being quiet.
+
+    Until that date this function skipped any product the shared cache
+    didn't flag "liquid" (market_universe.is_liquid: order count and ISK
+    depth). That filter is still read, as thin_order_book on the row, but
+    it no longer decides inclusion -- it measures standing orders, not
+    sales, so it both hid real candidates and let through the "high margin
+    %, never sells" rows that prompted the change. See the comment at the
+    call site.
+
+    Because sellability reads only stored history and never fetches, a
+    cold history cache bands every row "not checked". The page offers an
+    explicit fetch for the rows it is showing (see the
+    /production/opportunities/fetch_history route) rather than this scan
+    quietly spending ESI's error budget on hundreds of items.
 
     Each row also carries skill_gate (see check_activity_skills) so the
     page can flag "you can't actually run this" without hiding it from
@@ -128,6 +148,18 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
     # _ic.get_sell_fee_rate) and resolving it hits the skills table.
     sell_fee_rate, _sales_tax_rate, _broker_fee_rate, _fee_source = _ic.get_sell_fee_rate()
 
+    # Lazy, and for the same reason station_trading above is: standing_orders
+    # imports industry_calculator.pricing, so a module-level import here
+    # would close a cycle through this package's own __init__.
+    import standing_orders as _standing_orders
+
+    # Region the sellability bands are measured in. .get rather than [] to
+    # match hub_book above, which already tolerates an unknown hub name by
+    # returning an empty book -- an unknown hub should produce no rows, not
+    # an exception from a line that runs before the loop. If it ever were
+    # None, sellability() reports UNCHECKED rather than raising.
+    hub_region_id = market_universe.HUBS.get(hub_name)
+
     opportunities = []
     for bp in owned:
         product_type_id = bp["product_type_id"]
@@ -135,8 +167,36 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
             continue
 
         product_entry = hub_book.get(product_type_id)
-        if not product_entry or not product_entry.get("liquid"):
+        if not product_entry:
             continue
+        # LIQUIDITY IS NO LONGER A GATE HERE (the maintainer, 2026-12-11). This used
+        # to be `or not product_entry.get("liquid"): continue`, which
+        # dropped the row with no count, no reason, and nothing on screen to
+        # say it had happened.
+        #
+        # Two things were wrong with that. The first is the silent part: the
+        # one table whose job is "what's worth building" was hiding
+        # candidates on a basis the user could not see. The second is that
+        # the signal does not measure what it was being used to decide.
+        # market_universe.is_liquid counts ORDERS and sums ISK depth -- it
+        # reads the order book, which is what people are ASKING for, not
+        # what anyone has BOUGHT. An item can carry a dozen standing orders
+        # and trade nothing for a month, and it passes. Which is exactly
+        # The maintainer's complaint -- "There are high margin % items that rarely
+        # sell" -- they rarely sell AND they clear this check, because this
+        # check was never about selling.
+        #
+        # So it stays as information rather than as a verdict: a thin book
+        # is worth flagging on the row, since a lone stale order is a bad
+        # price to trust. The sellability band below, built from traded
+        # history, is what decides where the row sits.
+        #
+        # One asymmetry stays deliberate: no order book AT ALL is still a
+        # skip. Without a sell order there is no price to compute revenue
+        # from, and a margin is not optional the way a volume figure is --
+        # same reasoning as the unpriceable-material and unknown-install-
+        # cost skips further down.
+        thin_order_book = not product_entry.get("liquid")
         # Same station-only rule as materials (_sell_orders_at_hub_station)
         # applied to the product's own sell price -- "liquid" above is
         # still a region-wide signal (is this even a real, actively-
@@ -245,6 +305,13 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
         net_margin = _ic.apply_sell_fees(revenue, sell_fee_rate) - build_cost
         net_margin_pct = net_margin / build_cost * 100
 
+        # Does the PRODUCT actually sell, as opposed to being listed? See
+        # standing_orders.sellability -- reads stored history only, so this
+        # never turns a scan over every owned blueprint into an ESI burst.
+        # Measured on the product, not the blueprint: nobody buys the copy
+        # here, they buy what it makes.
+        sell_detail = _standing_orders.sellability(hub_region_id, product_type_id)
+
         opportunities.append({
             "item_id": bp["item_id"],
             "blueprint_type_id": bp["type_id"],
@@ -289,6 +356,23 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
             "margin_pct": margin_pct,
             "net_margin": net_margin,
             "net_margin_pct": net_margin_pct,
+            # Sellability. band is what the page groups and ranks on;
+            # daily_volume is the figure it came from, shown so "sells" can
+            # be told apart from "sells two a week" -- a band is coarse on
+            # purpose and would otherwise hide that difference.
+            #
+            # daily_volume is None for BOTH bottom bands and the two are not
+            # interchangeable: volume_checked is what separates "measured,
+            # nothing sold" from "never looked". Anything rendering this has
+            # to read the band, not test daily_volume for truthiness.
+            "sellability": sell_detail["band"],
+            "daily_volume": sell_detail["volume"],
+            "volume_checked": sell_detail["checked"],
+            "volume_days": sell_detail["days"],
+            # Order book is thin by market_universe.is_liquid's measure
+            # (order count / ISK depth). Until 2026-12-11 this was a silent
+            # skip; see the comment where it's computed.
+            "thin_order_book": thin_order_book,
             "skill_gate": _ic.check_activity_skills(acting_character_id, bp["type_id"], MANUFACTURING_ACTIVITY_ID),
         })
 
@@ -452,7 +536,16 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
     or a material with no cost-basis/market price at all), the resulting
     Tech 2 blueprint has no imported manufacturing recipe, any of ITS
     materials can't be priced, its own install cost can't be estimated,
-    or its product has no live sell orders / isn't liquid at this hub.
+    or its product has no order book / no live sell orders at this hub's
+    own station.
+
+    LOW DEMAND IS NOT A SKIP (the maintainer, 2026-12-11), matching
+    scan_manufacturing_opportunities: every row that can be costed is
+    returned and carries sellability / daily_volume / volume_checked /
+    thin_order_book, with the same meanings. Until that date a product
+    the shared cache didn't flag "liquid" was dropped silently; that flag
+    reads the order book rather than recorded sales, so it screened on a
+    different question from the one it appeared to answer.
 
     One row per DISTINCT owned BPO type_id -- owning the same BPO at two
     locations doesn't need two identical invention estimates (which one
@@ -491,6 +584,9 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
     # Once per scan -- same rate for every candidate, see the matching
     # comment in scan_manufacturing_opportunities.
     sell_fee_rate, _sales_tax_rate, _broker_fee_rate, _fee_source = _ic.get_sell_fee_rate()
+    # Lazy for the same cycle reason as in scan_manufacturing_opportunities.
+    import standing_orders as _standing_orders
+    hub_region_id = market_universe.HUBS.get(hub_name)
     seen_type_ids = set()
     potential_inventions = []
 
@@ -536,8 +632,20 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
         product_type_id, product_name, product_qty_per_run = prod_row
 
         product_entry = hub_book.get(product_type_id)
-        if not product_entry or not product_entry.get("liquid"):
+        if not product_entry:
             continue
+        # Liquidity is information, not a gate -- the identical change
+        # scan_manufacturing_opportunities got on 2026-12-11, for the
+        # identical reason. See the long comment at its own call site: the
+        # flag counts standing orders rather than sales, so it was both
+        # hiding real candidates and letting through the high-margin,
+        # never-sells rows it looked like it was screening out. An absent
+        # order book is still a skip, because revenue needs a price.
+        #
+        # It matters more here, if anything. Invention is a gamble paid for
+        # up front, so "will the thing I'm inventing actually sell" is the
+        # question the whole tab turns on.
+        thin_order_book = not product_entry.get("liquid")
         # Same station-only rule as scan_manufacturing_opportunities --
         # see that function's comment just above its own equivalent check.
         product_sell_orders = _sell_orders_at_hub_station(product_entry.get("sell") or [], hub_name)
@@ -564,16 +672,19 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
             continue
         invention_cost = invention_amortization["cost_per_expected_success"]
 
-        requirements = _ic.get_material_requirements(t2_blueprint_type_id, final_runs, BASE_INVENTED_ME)
-        material_line_items, material_cost = _ic.price_materials(
-            requirements, hub_name, hub_caches=hub_caches, character_id=acting_character_id)
-        if any(m["market_unavailable"] for m in material_line_items):
+        # Shared with the LP store comparison via cost_build_from_type --
+        # both are costing a build for a blueprint that isn't owned yet,
+        # and keeping one copy of those three steps is what stops the two
+        # screens disagreeing about the same numbers.
+        build = cost_build_from_type(
+            t2_blueprint_type_id, final_runs, BASE_INVENTED_ME, hub_name,
+            system_id, hub_caches=hub_caches, character_id=acting_character_id)
+        if build is None:
             continue
-
-        install_cost_breakdown = estimate_install_cost(t2_blueprint_type_id, final_runs, system_id)
-        if install_cost_breakdown is None:
-            continue
-        install_cost = install_cost_breakdown["total"]
+        material_line_items = build["material_line_items"]
+        material_cost = build["material_cost"]
+        install_cost_breakdown = build["install_cost_breakdown"]
+        install_cost = build["install_cost"]
 
         total_units_produced = product_qty_per_run * final_runs
         total_revenue = sell_price * total_units_produced
@@ -587,6 +698,13 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
         # matching comment. Additive; the gross figures keep their meaning.
         net_margin = _ic.apply_sell_fees(total_revenue, sell_fee_rate) - total_build_cost
         net_margin_pct = net_margin / total_build_cost * 100
+
+        # Does the T2 PRODUCT sell? Measured on what the invention
+        # eventually makes, not on the source BPO and not on the T2
+        # blueprint -- those are means to an end, and the end is what
+        # someone has to buy. Stored history only; see
+        # standing_orders.sellability.
+        sell_detail = _standing_orders.sellability(hub_region_id, product_type_id)
 
         potential_inventions.append({
             "source_item_id": bpo["item_id"],
@@ -615,6 +733,17 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
             "margin_pct": margin_pct,
             "net_margin": net_margin,
             "net_margin_pct": net_margin_pct,
+            # Sellability of the T2 product -- same three fields, same
+            # meanings, as scan_manufacturing_opportunities' rows, so the
+            # page and the ranking can treat both tabs identically. Read
+            # the band, never daily_volume's truthiness: it is None for
+            # both bottom bands and volume_checked is what tells them
+            # apart.
+            "sellability": sell_detail["band"],
+            "daily_volume": sell_detail["volume"],
+            "volume_checked": sell_detail["checked"],
+            "volume_days": sell_detail["days"],
+            "thin_order_book": thin_order_book,
             "invention_skill_gate": _ic.check_activity_skills(acting_character_id, bpo["type_id"], INVENTION_ACTIVITY_ID),
             # The T2 blueprint this would invent isn't owned yet -- there's
             # no real per-character skill fact to check for a manufacturing

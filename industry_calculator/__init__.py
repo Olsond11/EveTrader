@@ -173,6 +173,7 @@ from .skills import (
     get_invention_probability,
 )
 from .costing import (
+    cost_build_from_type,
     get_build_vs_buy,
     get_research_job,
     get_invention_job,

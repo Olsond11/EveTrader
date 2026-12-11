@@ -277,8 +277,19 @@ print("=" * 72)
 # 4.2M ISK cheaper overall". Explanations hide; results do not.
 RESULTS_STAY_INLINE = [
     ("production.html", "ISK cheaper overall"),
-    ("production.html", "Cheapest hub per material, hauled in instead:"),
-    ("production.html", "est. hauler fees"),
+    # Renamed 2026-12-01 when the courier fee was removed: the section
+    # still sources each material from its cheapest hub, it just no
+    # longer subtracts a third-party haulage estimate. The GUARD is
+    # unchanged -- this heading is a result, not an explanation, and must
+    # stay inline -- only the text it looks for moved.
+    ("production.html", "Cheapest hub per material (materials only, transport not costed):"),
+    # REMOVED 2026-12-01, not weakened: the "est. hauler fees" figure no
+    # longer exists anywhere, because the courier fee model was removed
+    # at the maintainer's request -- he flies his own goods, so it priced a service
+    # he does not buy. This entry guarded that figure against being
+    # swept into a tooltip; there is now no figure to sweep. The
+    # surviving "Cheapest hub per material" guard above still protects
+    # the result that replaced it.
 ]
 for filename, phrase in RESULTS_STAY_INLINE:
     src = open(os.path.join(TEMPLATES, filename), encoding="utf-8").read()

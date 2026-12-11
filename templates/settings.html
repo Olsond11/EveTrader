@@ -78,27 +78,21 @@ Everything below is a real-world assumption this app can't compute for you (a fr
 
         <form method="POST" action="/settings">
             <div class="panel">
-                <h2>Hauling / Freight</h2>
-                <p class="section-note">Used for the Production shopping list's "cheapest hub, hauled in" sourcing option and Arbitrage's freight-mode scans. There's no ESI endpoint for third-party courier pricing (Red Frog Freight, Push Industries, your own contract) -- set these from a real quote, and re-check periodically since a stale rate quietly skews which sourcing option looks cheapest.</p>
+                <h2>Cargo capacity</h2>
+                <p class="section-note">How much you can move in one trip. Arbitrage's freight-mode
+                    scans use this to cap a trade at what actually fits, so a "profitable" route is
+                    never larger than a hold.
+                    <br>The third-party courier fee estimate that used to live here &mdash; a flat
+                    fee plus a percentage of cargo value &mdash; was removed on 2026-12-01 at the maintainer's
+                    request: it priced a service he does not buy, and a fee that does not apply is
+                    worse than no fee, because it quietly penalised sourcing that was in fact fine.
+                    Transport cost is now simply not modelled anywhere.</p>
 
-                <div class="field-row">
-                    <label for="hauler_base_fee">Base fee (ISK per contract):</label>
-                    <div class="field-input">
-                        <input type="number" id="hauler_base_fee" name="hauler_base_fee" value="{{ values.hauler_base_fee }}" min="0" step="1000">
-                    </div>
-                </div>
-                <div class="field-row">
-                    <label for="hauler_collateral_pct">Collateral rate (%):</label>
-                    <div class="field-input">
-                        <input type="number" id="hauler_collateral_pct" name="hauler_collateral_pct" value="{{ values.hauler_collateral_pct }}" min="0" step="0.01">
-                        <span class="hint">% of the cargo's ISK value, charged as collateral</span>
-                    </div>
-                </div>
                 <div class="field-row">
                     <label for="hauler_max_cargo_m3">Max cargo per contract (m&sup3;):</label>
                     <div class="field-input">
                         <input type="number" id="hauler_max_cargo_m3" name="hauler_max_cargo_m3" value="{{ values.hauler_max_cargo_m3 }}" min="1" step="1000">
-                        <span class="hint">Size cap for the service tier you actually use</span>
+                        <span class="hint">Your hauler's hold, or the cap of the service tier you use</span>
                     </div>
                 </div>
             </div>
@@ -170,6 +164,216 @@ Everything below is a real-world assumption this app can't compute for you (a fr
                 </div>
             </div>
 
+            </div>
+        </form>
+
+        <div class="panel">
+            <h2>Bought blueprint copies</h2>
+            <p class="section-note">
+                What one COPY of a blueprint cost you to obtain &mdash; for copies you bought rather than
+                invented, such as faction BPCs from a loyalty-point store. Without a figure here a bought
+                copy is costed at nothing, which overstates the margin on everything built from it and
+                makes it look better than an invented blueprint competing in the same table.
+                The cost is spread evenly across the copy's runs.
+            </p>
+
+            <form method="post" action="/settings/lp_rate" class="field-row">
+                <label for="lp_isk_rate">ISK per loyalty point:</label>
+                <div class="field-input">
+                    <input type="number" name="lp_isk_rate" id="lp_isk_rate" min="0" step="any"
+                           value="{{ lp_isk_rate }}" style="width: 140px;">
+                    <button type="submit" class="action-btn">Save rate</button>
+                    <span class="muted" style="display:block; margin-top:4px;">
+                        Used only to turn an LP price into ISK for cost basis. LP is stored separately from
+                        ISK, so changing this re-costs every affected build rather than being baked in.
+                    </span>
+                </div>
+            </form>
+
+            {% if blueprint_costs %}
+            <table style="margin-top: 12px;">
+                <thead>
+                    <tr><th>Blueprint</th><th>LP</th><th>ISK</th><th>Runs per copy</th>
+                        <th>ME</th><th>Cost per run</th><th>Where from</th><th></th></tr>
+                </thead>
+                <tbody>
+                    {% for bc in blueprint_costs %}
+                    <tr>
+                        <td>{{ bc.name }}</td>
+                        <td>{{ "{:,.0f}".format(bc.lp_cost) }}</td>
+                        <td>{{ "{:,.2f}".format(bc.isk_cost) }}</td>
+                        <td>{{ bc.runs_per_copy }}</td>
+                        <td>{{ bc.material_efficiency }}</td>
+                        <td>{{ "{:,.2f}".format((bc.isk_cost + bc.lp_cost * lp_isk_rate|float) / bc.runs_per_copy) }} ISK</td>
+                        <td class="muted">{{ bc.source or "" }}</td>
+                        <td>
+                            <form method="post" action="/settings/blueprint_cost" style="display:inline;">
+                                <input type="hidden" name="action" value="delete">
+                                <input type="hidden" name="blueprint_type_id" value="{{ bc.blueprint_type_id }}">
+                                <button type="submit" class="action-btn">Remove</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            {% else %}
+            <p class="muted">Nothing recorded yet &mdash; any copy you didn't invent is currently costed as free.</p>
+            {% endif %}
+
+            <form method="post" action="/settings/blueprint_cost" style="margin-top: 14px;">
+                <div class="field-row">
+                    <label for="blueprint_name">Blueprint name:</label>
+                    <div class="field-input">
+                        <input type="text" name="blueprint_name" id="blueprint_name"
+                               placeholder="Dominix Navy Issue Blueprint" style="width: 280px;">
+                        <span class="muted" style="display:block; margin-top:4px;">
+                            Full name. A name matching more than one item is reported rather than guessed at.
+                        </span>
+                    </div>
+                </div>
+                <div class="field-row">
+                    <label for="lp_cost">LP cost per copy:</label>
+                    <div class="field-input">
+                        <input type="number" name="lp_cost" id="lp_cost" min="0" step="any" value="0" style="width: 140px;">
+                    </div>
+                </div>
+                <div class="field-row">
+                    <label for="isk_cost">ISK cost per copy:</label>
+                    <div class="field-input">
+                        <input type="number" name="isk_cost" id="isk_cost" min="0" step="any" value="0" style="width: 160px;">
+                    </div>
+                </div>
+                <div class="field-row">
+                    <label for="runs_per_copy">Runs per copy:</label>
+                    <div class="field-input">
+                        <input type="number" name="runs_per_copy" id="runs_per_copy" min="1" value="1" style="width: 100px;">
+                    </div>
+                </div>
+                <div class="field-row">
+                    <label for="material_efficiency">Material efficiency:</label>
+                    <div class="field-input">
+                        <input type="number" name="material_efficiency" id="material_efficiency"
+                               min="0" max="10" value="0" style="width: 100px;">
+                        <span class="muted" style="display:block; margin-top:4px;">
+                            The ME printed on the copy itself, 0&ndash;10. Bought copies are usually
+                            ME 0, so that is the default &mdash; but a copy's ME changes what it
+                            costs to build from, and an LP offer ranked at the wrong ME is ranked wrong.
+                        </span>
+                    </div>
+                </div>
+                <div class="field-row">
+                    <label for="source">Where from (optional):</label>
+                    <div class="field-input">
+                        <input type="text" name="source" id="source" placeholder="Federation Navy LP store" style="width: 280px;">
+                    </div>
+                </div>
+                <button type="submit" class="action-btn">Save blueprint cost</button>
+            </form>
+        </div>
+
+        <div class="panel">
+            <h2>EVE application (ESI)</h2>
+            <p class="section-note">
+                How this app identifies itself to EVE. Both fields are optional on a machine that
+                already works &mdash; they matter when you install a fresh copy, or hand one to
+                somebody else.
+            </p>
+
+            <form method="post" action="/settings/esi_identity">
+                <div class="field-row">
+                    <label for="esi_client_id">Application ID:</label>
+                    <div class="field-input">
+                        <input type="text" name="esi_client_id" id="esi_client_id"
+                               value="{{ esi_client_id }}" style="width: 340px;"
+                               placeholder="paste your application ID, or leave blank">
+                        <span class="muted" style="display:block; margin-top:4px;">
+                            {# The point of this line: more than one source can be populated at
+                               once (a .env AND this box is the normal dev-machine case), and
+                               stating the winner is cheaper than letting someone work it out
+                               from a login that fails for no visible reason. #}
+                            {% if esi_client_id_configured %}
+                                Currently using the ID from <strong>{{ esi_client_id_source }}</strong>.
+                                An ID set here overrides the environment, the
+                                <code>esi_client_id.txt</code> file and the built-in default;
+                                clearing this box falls back to those.
+                            {% else %}
+                                <strong class="bad">No application ID is configured anywhere, so logging a
+                                character in will fail.</strong> Paste one here to fix it without a rebuild.
+                            {% endif %}
+                        </span>
+                        <span class="muted" style="display:block; margin-top:4px;">
+                            Register a free application at
+                            <a href="https://developers.eveonline.com/" target="_blank" rel="noopener">developers.eveonline.com</a>.
+                            This app uses PKCE, so there is no client secret to configure &mdash; only the
+                            ID. Two things have to match or the login fails: the callback URL must be
+                            exactly <code>{{ esi_callback_url }}</code>, and all {{ esi_scope_count }}
+                            scopes this app requests must be enabled on the registration. A missing scope
+                            fails as <code>invalid_scope</code>, where EVE never redirects back and the
+                            login simply hangs rather than saying what was wrong.
+                        </span>
+                    </div>
+                </div>
+                <div class="field-row">
+                    <label for="esi_contact">Contact (optional):</label>
+                    <div class="field-input">
+                        <input type="text" name="esi_contact" id="esi_contact"
+                               value="{{ esi_contact }}" style="width: 340px;"
+                               placeholder="you@example.com">
+                        <span class="muted" style="display:block; margin-top:4px;">
+                            Sent in the User-Agent on every ESI request. CCP asks third-party apps to
+                            identify themselves and says unidentified traffic can get an app banned from
+                            the API, so this is worth filling in before you hand a build to anyone else
+                            &mdash; it is how CCP would reach whoever is running it. Nothing is sent
+                            anywhere other than ESI.
+                        </span>
+                        <span class="muted" style="display:block; margin-top:4px;">
+                            Currently sending: <code>{{ esi_user_agent }}</code>
+                        </span>
+                    </div>
+                </div>
+                <button type="submit" class="action-btn">Save application settings</button>
+            </form>
+        </div>
+
+        <div class="panel">
+            <h2>Updates</h2>
+            <p class="section-note">
+                This app can check once a day whether a newer version has been released, and show a
+                link if so. It never downloads or installs anything &mdash; you fetch the installer and
+                run it yourself, and it upgrades in place without touching your database, saved logins
+                or market history.
+            </p>
+            <form method="post" action="/settings/update_check">
+                <label style="display: block;"
+                       title="One request a day to the project's public releases page. It sends nothing about you or your characters; the site sees your IP, as any web request does.">
+                    <input type="checkbox" name="update_check_enabled" value="1"
+                           {{ "checked" if update_check_enabled else "" }}>
+                    Check for new versions
+                </label>
+                <span class="muted" style="display:block; margin-top:6px;">
+                    Running version <strong>{{ app_version }}</strong>.
+                    {% set _u = update_state | default({}) %}
+                    {% if _u.get('newer') %}
+                        Version {{ _u.get('latest') }} is available &mdash;
+                        <a href="{{ update_download_url }}" target="_blank" rel="noopener">download</a>.
+                    {% elif _u.get('error') %}
+                        {# Shown rather than hidden: "couldn't check" and "nothing new" look
+                           identical from the outside, and only one of them means the check
+                           is working. #}
+                        Last check didn't complete ({{ _u.get('error') }}). Nothing is wrong with
+                        the app; it just couldn't reach the releases page.
+                    {% elif _u.get('latest') %}
+                        {{ _u.get('latest') }} is the newest release, so you're up to date.
+                    {% else %}
+                        No release information yet.
+                    {% endif %}
+                </span>
+                <button type="submit" class="action-btn" style="margin-top: 10px;">Save update setting</button>
+            </form>
+        </div>
+
+        <form method="POST" action="/settings">
             <div class="panel">
                 <h2>Undercut alerts</h2>
                 <p class="section-note">What the Discord undercut alert is allowed to wake you up for. Both are about the same thing: answering an undercut costs a relist fee, so an alert you shouldn't act on is worse than no alert. Whatever these suppress is counted and reported at the bottom of the alert, so a quiet channel can be told apart from a broken one.</p>

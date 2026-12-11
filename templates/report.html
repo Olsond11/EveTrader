@@ -103,16 +103,12 @@
         .positive { color: var(--good); font-weight: bold; }
         .negative { color: var(--bad); font-weight: bold; }
         .totals td { font-weight: bold; border-top: 2px solid var(--line); }
-        /* Click-to-sort column headers on the Holdings tables (see the
-           sort script at the bottom of this file). Only the headers the
-           script actually wires up get .sortable, so the blank action
-           column at the end of each table keeps a normal cursor and no
-           arrow. The arrow is a ::after glyph rather than a separate
-           element so it can't disturb the cell's own layout. */
-        th.sortable { cursor: pointer; user-select: none; }
-        th.sortable:hover { color: var(--accent); }
-        th.sort-asc::after { content: " \25B2"; font-size: 10px; }
-        th.sort-desc::after { content: " \25BC"; font-size: 10px; }
+        /* Click-to-sort styling lives in templates/_sortable.html,
+           included at the bottom of this file, alongside the script that
+           applies these classes. Keeping the two together is the point:
+           this page carried the CSS while the script was extracted, and
+           a rule that outlives the code that sets its class is how a
+           stylesheet accumulates dead selectors. */
         .muted { color: var(--muted); }
         .cache-badge {
             display: inline-flex;
@@ -651,169 +647,6 @@ These sold on the market but were never bought on the market — manufactured fr
         }
     })();
 
-    /* Click-to-sort column headers on the Holdings tables (the maintainer,
-       2026-10-04: "can you make current holdings sortable?").
-
-       DONE IN THE BROWSER, not with a server round-trip. These tables are
-       a few hundred rows at most and are already fully rendered, so
-       sorting here is instant. A server-side sort would also have to
-       thread a sort key and direction through every link and every POST
-       redirect on this page alongside the profit range that already
-       lives in the query string (see report.profit_range_from_referrer)
-       -- more moving parts, for a slower result.
-
-       OPT-IN per table via data-sortable, rather than "every table on
-       the page". "Profit by Item" ends in a block of tr.totals summary
-       rows that must never be shuffled in among the data, and Order
-       Health / Arbitrage Alerts are short alert lists where sorting
-       earns nothing. The helper below pins tr.totals to the bottom
-       regardless, so switching another table on later is a one-attribute
-       change rather than a rewrite.
-
-       NOT SHARED WITH templates/arbitrage.html, which has its own older
-       copy of this idea -- deliberately, for now. That page's version
-       carries behaviour specific to it (stripping the security badge
-       glued to the front of a station name, keeping the expandable
-       hub-compare sub-row attached to its parent row) and nothing tests
-       it, so folding the two together is its own change with its own
-       verification, not a side effect of this one. */
-    (function () {
-        // Cells that mean "no value here" sort to the BOTTOM in both
-        // directions, so flipping the arrow never parades a column of
-        // blanks at you. The em dash is what Jinja renders for a missing
-        // breakeven price; the rest are here because other columns on
-        // this page have used each of them at some point.
-        const NO_VALUE = new Set(['', '-', '--', '–', '—', 'N/A']);
-
-        function cellText(row, index) {
-            const cell = row.children[index];
-            return cell ? cell.textContent.trim() : '';
-        }
-
-        function asNumber(text) {
-            // "1,234.56" -> 1234.56 and "12.50%" -> 12.5. Anything with
-            // other characters in it (an item name, a location summary
-            // like "Jita IV - Moon 4 (1,234)") returns null and is
-            // compared as text instead -- the whole string has to parse,
-            // so a stray number embedded in prose can never hijack the
-            // sort order of a text column.
-            const cleaned = text.replace(/,/g, '').replace(/%$/, '');
-            return /^-?\d+(\.\d+)?$/.test(cleaned) ? parseFloat(cleaned) : null;
-        }
-
-        function sortableRows(table) {
-            // table.rows, NOT table.children: the browser wraps the <tr>s
-            // of a plain <table><tr>...</table> in an implicit <tbody>, so
-            // children is just [tbody] and looking for rows there finds
-            // nothing at all. arbitrage.html shipped exactly that bug once
-            // and sorting silently did nothing on every table on the page.
-            // Row 0 is the header; tr.totals rows are footers and stay put.
-            return Array.from(table.rows).slice(1)
-                .filter((r) => !r.classList.contains('totals'));
-        }
-
-        function totalsRows(table) {
-            return Array.from(table.rows).filter((r) => r.classList.contains('totals'));
-        }
-
-        function makeSortable(table) {
-            const headerRow = table.rows[0];
-            if (!headerRow) return;
-            const headers = Array.from(headerRow.querySelectorAll('th'));
-            if (!headers.length) return;
-
-            let activeIndex = -1;
-            let descending = false;
-
-            function sortBy(columnIndex, th) {
-                const rows = sortableRows(table);
-                if (rows.length < 2) return;
-
-                // Decide numeric-vs-text from the DATA, not from the column
-                // heading: a column counts as numeric only if every cell
-                // that has a value at all parses as one. Qty, Avg Cost,
-                // Value and Breakeven land here; Item and Location don't.
-                const scored = rows.map((row, position) => {
-                    const text = cellText(row, columnIndex);
-                    const empty = NO_VALUE.has(text);
-                    return {
-                        row: row,
-                        position: position,
-                        empty: empty,
-                        num: empty ? null : asNumber(text),
-                        str: text.toLowerCase(),
-                    };
-                });
-                const filled = scored.filter((s) => !s.empty);
-                const numeric = filled.length > 0 && filled.every((s) => s.num !== null);
-
-                if (columnIndex === activeIndex) {
-                    descending = !descending;
-                } else {
-                    // First click: biggest first on a number column, A-Z on
-                    // a text one. Clicking "Value" to find your largest
-                    // position is the common case and shouldn't take two
-                    // clicks; clicking "Item" to find something by name
-                    // shouldn't start at Z.
-                    descending = numeric;
-                }
-                activeIndex = columnIndex;
-
-                scored.sort(function (a, b) {
-                    // Blanks last in BOTH directions -- deliberately not
-                    // flipped with the rest, see NO_VALUE above.
-                    if (a.empty !== b.empty) return a.empty ? 1 : -1;
-                    let result = 0;
-                    if (!a.empty) {
-                        result = numeric
-                            ? a.num - b.num
-                            : (a.str < b.str ? -1 : (a.str > b.str ? 1 : 0));
-                        if (descending) result = -result;
-                    }
-                    // Original row order breaks every tie, so equal values
-                    // keep the server's ordering instead of shuffling on
-                    // each click.
-                    return result || (a.position - b.position);
-                });
-
-                headers.forEach(function (h) {
-                    h.classList.remove('sort-asc', 'sort-desc');
-                    if (h.classList.contains('sortable')) h.setAttribute('aria-sort', 'none');
-                });
-                th.classList.add(descending ? 'sort-desc' : 'sort-asc');
-                th.setAttribute('aria-sort', descending ? 'descending' : 'ascending');
-
-                // One fragment, one reflow -- and appending an element that
-                // is already in the table MOVES it, so the old rows don't
-                // need removing first. The totals footer is re-appended
-                // after the data so it stays at the bottom.
-                const frag = document.createDocumentFragment();
-                scored.forEach(function (s) { frag.appendChild(s.row); });
-                totalsRows(table).forEach(function (r) { frag.appendChild(r); });
-                (table.tBodies[0] || table).appendChild(frag);
-            }
-
-            headers.forEach(function (th, columnIndex) {
-                // The action column ("Mark as personal" / "Back to
-                // trading") has an empty header and nothing to sort on.
-                if (!th.textContent.trim()) return;
-
-                th.classList.add('sortable');
-                th.title = 'Click to sort';
-                th.setAttribute('role', 'button');
-                th.setAttribute('tabindex', '0');
-                th.setAttribute('aria-sort', 'none');
-                th.addEventListener('click', function () { sortBy(columnIndex, th); });
-                th.addEventListener('keydown', function (event) {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
-                        sortBy(columnIndex, th);
-                    }
-                });
-            });
-        }
-
-        document.querySelectorAll('table[data-sortable]').forEach(makeSortable);
-    })();
 </script>
+{% include "_sortable.html" %}
 {% endblock %}

@@ -670,20 +670,131 @@ review)
    and shipped, 2026-09-16** -- the same class of bug as step 2, found by
    the 2026-09-16 audit rather than by anything breaking.
 7. ~~Ship a default ESI client ID that doesn't depend on `.env` (item 9).~~
-   **Mechanism done and shipped, 2026-09-16.** Remaining: paste the real
-   application ID into `auth.DEFAULT_CLIENT_ID` (one line -- see item 9 for
-   why it wasn't filled in speculatively).
-8. ~~Handle the hardcoded ports (item 10).~~ **Flask half done and shipped,
-   2026-09-16** -- `_select_app_port()` with an `EVE_TRADER_PORT` override.
-   Still open: verify the `SO_REUSEADDR` probe actually detects a busy port
-   on Windows, add regression coverage, and settle whether CCP's portal
-   allows more than one callback URL (the `localhost:8080` half).
+   **Mechanism done and shipped, 2026-09-16; a fourth source added
+   2026-12-11.** The resolution chain is now: the ID stored by the
+   Settings page, then `ESI_CLIENT_ID` in the environment, then
+   `esi_client_id.txt`, then `auth.DEFAULT_CLIENT_ID`. The settings source
+   is read per call rather than at import, so it takes effect on the next
+   login with no rebuild and no restart, and the Settings page prints
+   which of the four actually won (`auth.effective_client_id_source`) --
+   more than one can hold a value at once, and that is exactly when a
+   wrong ID is hardest to diagnose.
+
+   This matters for the distribution question, which was checked against
+   CCP's own docs on 2026-12-11. EVE's SSO documentation states the
+   Client ID "is public and can be shared, but the secret must be kept
+   private", and describes the PKCE flow this app uses as aimed at
+   desktop applications that cannot keep a secret -- so baking a default
+   ID into a build is legitimate, and users do NOT each need their own
+   registration. Two caveats found in the same pass, both worth knowing
+   before deciding:
+
+   * The registration stays the builder's, and the licence lets CCP
+     "immediately and without notice disable the Application's access".
+     If that happens it happens to every install at once, which is the
+     reason the settings override above exists.
+   * ESI's current rate limiting buckets authenticated routes on
+     `<applicationID>:<characterID>` and unauthenticated ones on
+     `<sourceIP>`, so users sharing one client ID do NOT share a
+     throttle. This was the main technical worry and it does not apply.
+
+   Also note CCP's 2017 licence blog says an author "can't include a
+   client ID and secret in the application" and that "the user will need
+   to provide their own". That reads as superseded -- it predates PKCE
+   for ESI and is about the ID-and-secret pair, where the secret is the
+   unshippable half -- but it is CCP-authored and it conflicts with the
+   current SSO page, so read `/docs/services/sso/native-flow/` and
+   `/applications` before committing. Both block automated fetching, so
+   they need opening in a browser.
+
+   Still open: paste the real application ID into
+   `auth.DEFAULT_CLIENT_ID` if a zero-setup first run is wanted. No
+   longer a hard blocker, since Settings can supply one.
+
+7b. **The User-Agent, found and fixed 2026-12-11 -- this one was a real
+   defect, not polish.** ESI's best-practices page asks every caller to
+   identify itself and says that not doing so "can lead to your app being
+   banned, for various time, from accessing the resources".
+   `esi_client.get_headers` -- the function all 21 authenticated request
+   sites in that file go through, carrying the wallet, orders, blueprints,
+   industry jobs, assets, contracts and the LP store -- returned
+   `Authorization` alone, so every one of them went out as a plain
+   `python-requests/x.y`. A further 13 unauthenticated sites in the same
+   file passed no headers at all, and the two modules that HAD noticed the
+   problem each carried their own copy of a literal reading
+   "contact: local use only" -- true for one machine, wrong the moment a
+   build is handed over. Three different answers to one question.
+
+   `app_identity.py` is now the single answer (a leaf module, so anything
+   can import it): app name and version always, plus an optional contact
+   stored in settings and editable on the Settings page. The checked-in
+   default carries no address, because this file is published. A
+   regression test walks the AST of `esi_client`, `market_universe`,
+   `sde_import` and `lp_store` and fails if any `requests`/`aiohttp` call
+   site passes no headers, so the next one cannot be added unidentified.
+
+   Worth filling the contact in before handing a build to anyone: under a
+   shared application ID it is the only way CCP could reach whoever is
+   actually running the traffic.
+8. ~~Handle the hardcoded ports (item 10).~~ **Flask half done 2026-09-16;
+   the probe FIXED and covered 2026-12-11** -- `_select_app_port()` with an
+   `EVE_TRADER_PORT` override.
+
+   The open question was whether the `SO_REUSEADDR` probe actually detects
+   a busy port on Windows. It does not. On Windows that option permits
+   binding to an address and port another socket already holds -- which is
+   the opposite of what a probe wants, and Microsoft's own documentation
+   recommends `SO_EXCLUSIVEADDRUSE` for exactly this case. A busy port
+   could therefore be reported free, the app would announce itself
+   listening there, and requests would land on whichever server won. The
+   option is gone from the probe and `SO_EXCLUSIVEADDRUSE` is requested
+   where it exists (`getattr`, since it is Windows-only).
+
+   Note on the coverage, because it is weaker than it looks: this cannot
+   be reproduced on Linux, where `SO_REUSEADDR` only affects `TIME_WAIT`
+   sockets and the probe fails on a live listener either way. So
+   `test_packaged_launch.py` asserts the socket options the probe ASKS
+   FOR, which is where the bug lived, and says so rather than implying it
+   has reproduced the Windows behaviour. One run on Windows with something
+   already on port 5000 would settle it properly.
+
+   Still open: whether CCP's portal allows more than one callback URL (the
+   `localhost:8080` half).
 9. ~~Cap or prune `etag_cache.json` growth.~~ **Capped 2026-09-16, and the
    cap made O(n) rather than O(n²) on 2026-09-17** -- see item 8's tail;
    the first version would have hung the first scan for ~16 minutes.
-10. ~~PyInstaller packaging.~~ **Done 2026-09-16** -- `requirements.txt`,
-    `eve_trader.spec`, and a working `dist/EveTrader.exe`. Remaining polish
-    (browser auto-open, `upx`, icon) is listed under item 3.
+10. ~~PyInstaller packaging.~~ **Done 2026-09-16; the remaining polish done
+    2026-12-11** -- `requirements.txt`, `eve_trader.spec`, and an .exe.
+    * **Browser auto-open** -- `app.open_browser_when_ready`, started in a
+      daemon thread beside `app.run()`. It POLLS the port rather than
+      sleeping a fixed delay: a first launch runs schema migrations before
+      Werkzeug binds, so a timer loses a race it cannot see and drops the
+      user on a connection error while the app is starting normally fine.
+      The address is still printed first and unconditionally, because that
+      is the fallback for every way opening a window can fail, and
+      `EVE_TRADER_NO_BROWSER` switches it off for a headless run.
+    * **`upx` off.** It was buying a few MB at the cost of more antivirus
+      false positives on an unsigned onefile that already attracts
+      SmartScreen. Worth revisiting only alongside code signing.
+    * **Icon** -- `eve_trader.ico` at the project root (next to the .spec
+      that names it), drawn for this app: three ascending bars, nothing
+      from EVE or CCP. Published via `publish.py`'s `BINARY_ALLOWED`,
+      which lists binaries by exact name so each is a decision rather than
+      a widening category.
+    * **Installer** -- `installer.iss` for Inno Setup: Start Menu entry,
+      uninstaller, a fixed `AppId` so upgrades replace rather than stack,
+      and `PrivilegesRequired=lowest` because the app writes nothing to
+      its own directory. `[UninstallDelete]` is deliberately empty, and a
+      test parses that section to keep it that way -- uninstalling must
+      not destroy the database, the saved logins and months of market
+      history.
+    * **Console stays on.** It is where a startup failure, a port clash
+      and the fallback address appear, and the browser opening by itself
+      means nobody has to read it to use the app. Revisit with pywebview,
+      or `console=False` plus a log file, once failures are rare.
+
+    Still open here: **rebuild the exe** (the one in `dist/` is from
+    2026-09-16 and predates months of work), and **code signing**.
 11. ~~Clean up the credential-hygiene items (`Test_auth.py`,
     `ESI_CLIENT_ID.env`).~~ **Both deleted 2026-09-16**, along with
     `test_quick_scan.py` and the `diagnose_*.py` scripts. What's left is
@@ -691,18 +802,61 @@ review)
     distributing" for which of the remaining root-level `test_*.py` files
     are real tests to keep and which are scratch.
 
-Rough sizing, updated 2026-09-17: **steps 1-6 and 8-10 are done, and there
-is a working .exe.** Every one of them turned out to be the same shape --
-small on its own, a real prerequisite rather than polish, and invisible on
-the maintainer's own dev machine until someone else tried a fresh install. Step 7
-(paste the real application ID into `auth.DEFAULT_CLIENT_ID`) is one line
-and is now the single most load-bearing thing left, since without it the exe
-can't log anyone in. Step 11 is an hour.
+Rough sizing, updated 2026-12-11: **every step 1-10 is now done**, and the
+polish that used to sit under "what's left after that" is done with them --
+browser auto-open, `upx` off, an icon, and an installer script. Every one
+turned out to be the same shape: small on its own, a real prerequisite
+rather than polish, and invisible on a dev machine until someone else
+tried a fresh install.
 
-What's left after that is no longer "make it work" but "make it something
-you'd hand over": open a browser on launch, drop `upx`, an icon, an
-installer, and code signing. Only the last of those is genuinely
-open-ended -- see item 3. Also worth doing before anyone else runs this: the
-two stale debug logs (`blueprint_sync_debug.log`,
-`structure_name_debug.log`) still sitting in `%APPDATA%\EveTrader\` from
-past diagnostic sessions, which no fresh install should be creating.
+What is actually left, in order:
+
+1. **Rebuild the exe.** The one in `dist/` is from 2026-09-16 and predates
+   the LP store, public contracts, the Contracts page, two trade hubs, the
+   WAL fix, the sellability work and both items above it here.
+   `pyinstaller eve_trader.spec`, then `iscc installer.iss`.
+2. **Decide the application ID question** (step 7). No longer a blocker in
+   either direction: Settings can supply one, so the only decision is
+   whether a zero-setup first run is wanted enough to bake a default in.
+3. **Fill in the ESI contact** on the Settings page before handing a build
+   to anyone -- under a shared application ID it is the only way CCP could
+   reach whoever is running the traffic.
+4. **Step 11 tidiness** -- an hour.
+5. ~~**Code signing.**~~ **DECIDED 2026-12-11: not doing it.** the maintainer, asked
+   what would cost money: "I'm not paying for anything." It was the only
+   item on this list that cost money rather than time, so the list is now
+   entirely free.
+
+   The decision is also better supported than it looks. Checking current
+   prices turned up that the usual reason to buy the expensive tier no
+   longer applies: SmartScreen reputation now builds by file hash and
+   download volume regardless of certificate type, and EV no longer
+   grants instant trust. So a certificate would buy a slightly different
+   warning rather than no warning. (Both sources for that were
+   vendor-adjacent; Microsoft's own page refused an automated read. It
+   does not change the decision, but it is secondhand.)
+
+   For the record, what was declined: OV roughly $129-400/yr, EV
+   $287-685/yr, plus a hardware token or cloud HSM since the 2023
+   CA/Browser Forum rule -- one vendor's token is $379 on its own.
+
+   WHAT UNSIGNED ACTUALLY COSTS: one "Windows protected your PC" screen
+   per user on first run (More info -> Run anyway), and some chance of an
+   antivirus false positive. For a handful of people who know the maintainer, that
+   is a sentence of warning in advance.
+
+   The free mitigations are worth more here than a certificate, and the
+   biggest one is already done -- `upx=False` in the spec, which was the
+   main unforced contributor to AV false positives. The others, if
+   wanted: publish the source (already set up), publish a SHA-256 of the
+   installer so a download can be checked against what was built, and
+   tell people what the warning looks like before they meet it.
+
+Housekeeping, checked 2026-12-11: the two stale debug logs
+(`blueprint_sync_debug.log`, `structure_name_debug.log`) are still sitting
+in `%APPDATA%\EveTrader\` from past diagnostic sessions. Nothing in the
+code writes them any more -- that was verified, not assumed -- so they are
+leftovers on one machine rather than something a fresh install would
+create. Delete them whenever. The dead `industry_calculator.py` beside the
+package is likewise harmless (a package always wins the import) and still
+wants removing.

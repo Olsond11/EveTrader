@@ -48,7 +48,10 @@ class FakeResponse:
                                  "bisectable status must never reach here")
 
 
-def fake_post(url, json=None, timeout=None):
+# **kwargs, not a mirrored signature: esi_client now sends a User-Agent
+# on every call (app_identity), and a stub that lists each parameter
+# breaks on any addition without testing anything.
+def fake_post(url, json=None, **kwargs):
     batch = list(json)
     calls.append(tuple(batch))
     if any(i not in REAL for i in batch):
@@ -123,7 +126,7 @@ print("=" * 72)
 # Splitting on a 503 would turn one ESI outage into hundreds of requests
 # against a service already struggling -- and would report healthy ids as
 # unresolvable, poisoning the cache above for the rest of the process.
-def flaky_post(url, json=None, timeout=None):
+def flaky_post(url, json=None, **kwargs):
     calls.append(tuple(json))
     return FakeResponse(503)
 

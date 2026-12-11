@@ -997,7 +997,15 @@ def calculate_arbitrage_from_cache(type_id, sell_orders, buy_orders, cargo_m3, f
         estimated_fees = total_revenue * (fee_rate + broker_fee_rate)
     else:
         estimated_fees = total_revenue * fee_rate
-    freight_fee = hauler_config.estimate_hauler_fee(total_cost) if freight_mode else 0.0
+    # NO COURIER FEE (2026-12-01). freight_mode used to subtract an
+    # estimated third-party haulage charge here. The maintainer flies his own
+    # goods and asked for the courier fee model to go, so the fee is
+    # zero and freight_mode now means only what its other half always
+    # did: CAP THE TRADE SIZE AT WHAT ACTUALLY FITS, using
+    # max_cargo_m3 and the per-unit volume this function has on hand
+    # (see max_units_by_cargo above). That cap is a physical fact, not a
+    # service you buy, which is why it stays.
+    freight_fee = 0.0
     net_profit = total_revenue - total_cost - estimated_fees - freight_fee
 
     # Only worth surfacing if the route remains profitable after execution

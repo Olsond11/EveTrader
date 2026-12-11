@@ -90,13 +90,121 @@ def daily_volume(region_id, type_id, window_days=VOLUME_WINDOW_DAYS):
     unknown". An item with no history is usually one that barely trades,
     which is precisely when assuming a volume would flatter it most.
     """
+    return daily_volume_detail(region_id, type_id, window_days=window_days)["volume"]
+
+
+def daily_volume_detail(region_id, type_id, window_days=VOLUME_WINDOW_DAYS):
+    """
+    {volume, checked, days} -- average units traded per day, AND whether
+    anyone has ever looked.
+
+    WHY THIS EXISTS SEPARATELY. peek_history deliberately returns None
+    for "nothing has ever been stored" and [] for "we looked and it
+    trades nothing" -- its own docstring says so, because those are
+    different facts. daily_volume above then collapsed both into None,
+    throwing the distinction away at the boundary.
+
+    That cost something real. The maintainer, 2026-11-29, on the LP store ranking:
+    "A lot of these are ranked high, but they have virtually no sales
+    history, I'm guessing they are mostly not used often and so they
+    don't sell." An item with no recorded sales should sink. An item
+    nobody has SYNCED should not be treated as if it had been measured
+    and found dead -- the app has simply never asked, and saying "this
+    doesn't sell" on that basis would be a claim the data cannot support.
+
+    checked is True when history has been stored for this (region, item)
+    at all, so a caller can tell "measured at zero" from "never
+    measured". volume is None in both cases, and the caller decides what
+    that means.
+    """
     history = market_history.peek_history(region_id, type_id, days=window_days)
-    if not history:
-        return None
+    if history is None:
+        return {"volume": None, "checked": False, "days": 0}
     volumes = [day.get("volume") or 0 for day in history]
     if not volumes:
-        return None
-    return sum(volumes) / len(volumes)
+        return {"volume": None, "checked": True, "days": 0}
+    return {"volume": sum(volumes) / len(volumes), "checked": True,
+            "days": len(volumes)}
+
+
+# ---------------------------------------------------------------------------
+# Sellability bands -- this module's opening question, asked coarsely
+# ---------------------------------------------------------------------------
+# The maintainer, 2026-12-11, about the Production page's Opportunities tab: "There
+# are high margin % items that rarely sell and some items may not sell for
+# a lot but they sell a large quantity."
+#
+# That is the sentence at the top of this file, asked about manufacturing
+# instead of about a standing order. The full answer is a rate -- margin
+# times units per day, the same shape as return per day above. A band is
+# the coarse form: it cannot say how FAST something sells, only whether
+# anything is known to have sold at all. That is still enough to stop an
+# item nothing buys from heading a margin ranking, which is what it is for.
+#
+# WHY A BAND RATHER THAN ONE BLENDED NUMBER. A blended figure has to
+# multiply margin by a volume, and the volume is unknown for any item
+# whose history nothing has synced yet. Multiplying by an unknown forces a
+# choice between defaulting it to zero -- condemning an item the app has
+# simply never asked about -- and dropping the row, which is the behaviour
+# the Opportunities scanner is moving away from. A band has somewhere
+# honest to put "unknown".
+#
+# WHY "not checked" RANKS ABOVE "no recorded sales". A measured zero is a
+# fact about the item; an unmeasured one is a fact about us. Sorting
+# something the app has never looked at BELOW something it looked at and
+# found dead would present our own gap as the item's failing. Same order,
+# and the same reasoning, as lp_store.LIQUIDITY_ORDER -- which is a
+# separate copy of this vocabulary that predates it, and wants folding in
+# here once something needs to change in both.
+SELLABILITY_SELLS = "sells"
+SELLABILITY_UNCHECKED = "not checked"
+SELLABILITY_NO_SALES = "no recorded sales"
+
+SELLABILITY_ORDER = {
+    SELLABILITY_SELLS: 0,
+    SELLABILITY_UNCHECKED: 1,
+    SELLABILITY_NO_SALES: 2,
+}
+
+
+def sellability(region_id, type_id, window_days=VOLUME_WINDOW_DAYS):
+    """
+    {band, volume, checked, days} -- which sellability band one item falls
+    into in one region, and the volume figure the band came from.
+
+    Deliberately a thin wrapper over daily_volume_detail rather than a
+    second reading of market_history: the three bands ARE that function's
+    three return shapes, named.
+
+        checked, volume > 0      -> SELLABILITY_SELLS
+        checked, volume 0 / None -> SELLABILITY_NO_SALES
+        never checked            -> SELLABILITY_UNCHECKED
+
+    A checked average of exactly 0.0 bands as NO_SALES, not SELLS. ESI
+    publishes a history row only for a day an item actually traded, so a
+    stored run of zero-volume days is a genuine measurement of nothing
+    selling.
+
+    Reads only stored history, because daily_volume_detail reads only
+    stored history (peek_history, never get_history). That is what makes
+    this safe to call once per row of a scan over every owned blueprint:
+    it can never be the thing that turns a cold cache into hundreds of
+    ESI round-trips. The cost of that choice is that a cold cache bands
+    everything as UNCHECKED, which is why anything calling this needs a
+    way to go and fetch the history the band is missing.
+
+    A region_id of None lands in UNCHECKED rather than raising --
+    peek_history finds nothing stored for it, which is the truth: no
+    history has been read for a region we can't name.
+    """
+    detail = daily_volume_detail(region_id, type_id, window_days=window_days)
+    if not detail["checked"]:
+        band = SELLABILITY_UNCHECKED
+    elif detail["volume"]:
+        band = SELLABILITY_SELLS
+    else:
+        band = SELLABILITY_NO_SALES
+    return {"band": band, **detail}
 
 
 def net_margin_per_unit(buy_price, sell_price, fee_rate=None, sales_tax=None,

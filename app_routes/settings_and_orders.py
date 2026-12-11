@@ -30,6 +30,9 @@ resolves to that one real, shared module object.
 """
 from arbitrage_calculator import TRADE_HUBS
 import db
+import auth
+import app_identity
+import update_check
 from arbitrage_calculator import get_default_broker_fee_rate
 from arbitrage_calculator import get_default_sales_tax_rate
 from undercut_check import get_order_statuses, get_orders_cache_status
@@ -227,8 +230,6 @@ def settings():
     market_venue_rows, skill_broker_pct, scc_surcharge_pct = _market_venue_rows()
     hauler_rates = hauler_config.get_hauler_rates()
     values = {
-        "hauler_base_fee": _clean_settings_number(hauler_rates["base_fee"]),
-        "hauler_collateral_pct": _clean_settings_number(hauler_rates["collateral_pct"] * 100),
         "hauler_max_cargo_m3": _clean_settings_number(hauler_rates["max_cargo_m3"]),
         "facility_tax_rate_pct": _clean_settings_number(industry_calculator.get_facility_tax_rate() * 100),
         "scc_surcharge_rate_pct": _clean_settings_number(industry_calculator.get_scc_surcharge_rate() * 100),
@@ -247,7 +248,20 @@ def settings():
         skill_broker_pct=skill_broker_pct,
         scc_surcharge_pct=scc_surcharge_pct,
         refining_default_rate_pct=_clean_settings_number(db.DEFAULT_REFINING_BASE_RATE * 100),
-        error=None,
+        blueprint_costs=db.list_blueprint_acquisition_costs(),
+        lp_isk_rate=_clean_settings_number(db.get_lp_isk_rate()),
+        # The ID typed HERE, not the effective one -- the box has to show
+        # what this screen stored, so clearing it is possible. Which
+        # source actually wins is reported separately, just below.
+        esi_client_id=db.get_setting(auth.CLIENT_ID_SETTING_KEY, ""),
+        esi_client_id_source=auth.effective_client_id_source()[1],
+        esi_client_id_configured=bool(auth.effective_client_id()),
+        esi_contact=db.get_setting(app_identity.CONTACT_SETTING_KEY, ""),
+        esi_user_agent=app_identity.user_agent(),
+        esi_callback_url=auth.REDIRECT_URI,
+        esi_scope_count=len(auth.SCOPES),
+        update_check_enabled=update_check.is_enabled(),
+        error=request.args.get("error"),
         saved=request.args.get("saved") == "1",
         active_page="settings",
     )
@@ -265,8 +279,6 @@ def settings_save():
     """
     form = request.form
     values = {
-        "hauler_base_fee": form.get("hauler_base_fee", ""),
-        "hauler_collateral_pct": form.get("hauler_collateral_pct", ""),
         "hauler_max_cargo_m3": form.get("hauler_max_cargo_m3", ""),
         "facility_tax_rate_pct": form.get("facility_tax_rate_pct", ""),
         "scc_surcharge_rate_pct": form.get("scc_surcharge_rate_pct", ""),
@@ -287,8 +299,6 @@ def settings_save():
     }
 
     errors = []
-    hauler_base_fee = _parse_settings_float(values["hauler_base_fee"], "Hauler base fee", errors)
-    hauler_collateral_pct = _parse_settings_float(values["hauler_collateral_pct"], "Hauler collateral %", errors)
     hauler_max_cargo_m3 = _parse_settings_float(values["hauler_max_cargo_m3"], "Hauler max cargo (m3)", errors, allow_zero=False)
     facility_tax_rate_pct = _parse_settings_float(values["facility_tax_rate_pct"], "Facility tax rate %", errors)
     scc_surcharge_rate_pct = _parse_settings_float(values["scc_surcharge_rate_pct"], "SCC surcharge rate %", errors)
@@ -313,8 +323,6 @@ def settings_save():
         )
 
     hauler_config.set_hauler_rates(
-        base_fee=hauler_base_fee,
-        collateral_pct=hauler_collateral_pct / 100,
         max_cargo_m3=hauler_max_cargo_m3,
     )
     industry_calculator.set_facility_tax_rate(facility_tax_rate_pct / 100)
@@ -503,6 +511,155 @@ def open_in_game_route(buy_location_id, sell_location_id):
         return jsonify({"ok": True})
     except Exception as exc:
         return jsonify({"ok": False, "message": _esi_remote_ui_error(exc, "set the route")}), 502
+
+
+def _settings_with_error(message):
+    """
+    Back to Settings with a message explaining what didn't save.
+
+    The older POST routes here just redirect on bad input, which is
+    survivable when the field is a number -- a blank box is its own
+    explanation. It is NOT survivable for a blueprint NAME: typing one
+    that doesn't resolve would look identical to saving successfully,
+    and the cost would silently never be applied to any build.
+    """
+    return redirect(url_for("settings", error=message))
+
+
+@_app.app.route("/settings/blueprint_cost", methods=["POST"])
+def settings_blueprint_cost():
+    """
+    Record, change or remove what one COPY of a blueprint costs to
+    obtain -- for copies bought rather than invented (the maintainer, 2026-11-26:
+    faction BPCs from loyalty-point stores).
+
+    Keyed by blueprint type, because the copies themselves are consumed
+    by the jobs that use them; a record tied to an owned instance would
+    vanish at exactly the moment the resulting lot still needed costing.
+
+    The blueprint is identified by name so this doesn't require looking
+    up type ids by hand. An ambiguous or unknown name is reported rather
+    than guessed at -- picking the first of several matches would
+    silently attach a price to the wrong blueprint, and nothing
+    downstream would ever reveal it.
+    """
+    action = request.form.get("action", "save")
+    if action == "delete":
+        try:
+            db.delete_blueprint_acquisition_cost(int(request.form.get("blueprint_type_id")))
+        except (TypeError, ValueError):
+            pass
+        return redirect("/settings?saved=1")
+
+    name = (request.form.get("blueprint_name") or "").strip()
+    if not name:
+        return _settings_with_error("Enter the blueprint's name.")
+
+    conn = db.get_connection()
+    try:
+        matches = conn.execute(
+            "SELECT type_id, name FROM items WHERE name LIKE ? ORDER BY LENGTH(name), name LIMIT 6",
+            (f"%{name}%",)).fetchall()
+    finally:
+        conn.close()
+    exact = [m for m in matches if m[1].lower() == name.lower()]
+    if exact:
+        matches = exact
+    if not matches:
+        return _settings_with_error(
+            f"No item called {name!r} is known yet -- it has to have been synced or "
+            f"imported before its copy cost can be recorded.")
+    if len(matches) > 1:
+        names = ", ".join(m[1] for m in matches)
+        return _settings_with_error(
+            f"{name!r} matches more than one item ({names}). Use the full name.")
+
+    type_id, resolved = matches[0]
+    try:
+        db.set_blueprint_acquisition_cost(
+            type_id,
+            lp_cost=float(request.form.get("lp_cost") or 0),
+            isk_cost=float(request.form.get("isk_cost") or 0),
+            runs_per_copy=int(request.form.get("runs_per_copy") or 0),
+            # Defaulted to 0 because bought copies usually are, and
+            # because ME 0 costs MORE than any other value -- so the
+            # default errs toward understating profit rather than
+            # overstating it.
+            material_efficiency=int(request.form.get("material_efficiency") or 0),
+            source=(request.form.get("source") or "").strip() or None)
+    except (TypeError, ValueError) as exc:
+        return _settings_with_error(f"Couldn't save {resolved}: {exc}")
+    return redirect("/settings?saved=1")
+
+
+@_app.app.route("/settings/lp_rate", methods=["POST"])
+def settings_lp_rate():
+    """
+    How many ISK one loyalty point is worth, for cost basis only.
+
+    Stored rather than hardcoded because it is a judgement, not a fact,
+    and because lp_cost is kept separate from isk_cost -- so changing
+    this re-costs every affected build instead of leaving figures that
+    were only right on the day they were typed.
+    """
+    try:
+        rate = float(request.form.get("lp_isk_rate"))
+    except (TypeError, ValueError):
+        return _settings_with_error("ISK per LP must be a number.")
+    if rate < 0:
+        return _settings_with_error("ISK per LP can't be negative.")
+    db.set_lp_isk_rate(rate)
+    return redirect("/settings?saved=1")
+
+
+@_app.app.route("/settings/update_check", methods=["POST"])
+def settings_update_check():
+    """
+    Turn the daily "is there a newer version" check on or off.
+
+    An unchecked checkbox sends no field at all, which is why this reads
+    presence rather than a value -- the usual HTML form trap, and the
+    reason a missing field here means OFF rather than "leave it alone".
+    """
+    update_check.set_enabled(bool(request.form.get("update_check_enabled")))
+    return redirect("/settings?saved=1")
+
+
+@_app.app.route("/settings/esi_identity", methods=["POST"])
+def settings_esi_identity():
+    """
+    The EVE application (ESI) ID this app logs in with, and the contact it
+    identifies itself by.
+
+    ITS OWN ROUTE rather than fields on the main /settings form: that form
+    validates a block of numbers together and re-renders everything on a
+    single bad entry, and these two are free text with nothing to
+    validate numerically. Same reasoning as settings_lp_rate above.
+
+    NO FORMAT VALIDATION ON THE ID, deliberately. CCP's application IDs
+    are opaque strings and the format is not documented anywhere this app
+    could rely on, so a regex here would eventually reject a legitimate
+    ID and there would be no way around it. A wrong ID fails at the login
+    attempt with EVE's own error, which is a better place to find out than
+    a guess made here.
+
+    Blank clears, rather than storing an empty string -- see
+    auth.set_client_id and db.delete_setting for why those differ.
+    """
+    auth.set_client_id(request.form.get("esi_client_id", ""))
+
+    contact = (request.form.get("esi_contact") or "").strip()
+    if contact:
+        db.set_setting(app_identity.CONTACT_SETTING_KEY, contact)
+    else:
+        db.delete_setting(app_identity.CONTACT_SETTING_KEY)
+    # The User-Agent is memoised, so without this the next request would
+    # keep sending the old contact until a restart -- which is exactly the
+    # "I changed it and nothing happened" puzzle this whole screen is
+    # meant to avoid.
+    app_identity.invalidate()
+
+    return redirect("/settings?saved=1")
 
 
 @_app.app.route("/settings/refining_station", methods=["POST"])

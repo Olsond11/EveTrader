@@ -1,4 +1,19 @@
 """
+CARGO CAPACITY ONLY, since 2026-12-01.
+
+This module used to hold a third-party courier fee model as well -- a
+flat base fee plus a percentage of cargo value, the shape a real freight
+contract is priced by -- and estimate_hauler_fee() applied it in the
+shopping list's cheapest-hub sourcing and in Arbitrage's freight mode.
+The maintainer asked for it to go: he moves his own goods, so it priced a service
+he never buys, and a fee that does not apply is worse than no fee
+because it silently penalised sourcing that was actually fine.
+
+What is left is max_cargo_m3, which is NOT a fee. It is how much fits in
+the hold, and arbitrage_calculator's freight_mode uses it to cap trade
+sizes at something physically possible. That cap survives the removal
+because capacity is a fact about ships, not a service.
+
 hauler_config.py -- manual courier/freight rate config for the
 "cheapest hub per material, hauled in" sourcing option in
 industry_calculator.price_materials_cheapest_hub (surfaced on the
@@ -25,13 +40,12 @@ fallback default for a fresh install that hasn't visited Settings yet.
 from db import get_setting, set_setting
 
 HAULER_RATES = {
-    "base_fee": 1_000_000,      # flat ISK per contract -- fallback default, overridden by app_settings once set via the Settings page
-    "collateral_pct": 0.005,    # % of collateral value -- fallback default, overridden by app_settings once set via the Settings page
-    "max_cargo_m3": 60000,      # contract size cap for the service tier you use -- enforced by arbitrage_calculator.calculate_arbitrage_from_cache's freight_mode (per-unit volume available there); NOT enforced by estimate_hauler_fee below (see its docstring)
+    # How much you can move in one trip. Enforced by
+    # arbitrage_calculator.calculate_arbitrage_from_cache's freight_mode,
+    # which has per-unit volume on hand and caps trade size with it.
+    "max_cargo_m3": 60000,
 }
 
-HAULER_BASE_FEE_SETTING_KEY = "hauler_base_fee"
-HAULER_COLLATERAL_PCT_SETTING_KEY = "hauler_collateral_pct"
 HAULER_MAX_CARGO_M3_SETTING_KEY = "hauler_max_cargo_m3"
 
 
@@ -53,42 +67,13 @@ def get_hauler_rates():
             return default
 
     return {
-        "base_fee": _read(HAULER_BASE_FEE_SETTING_KEY, HAULER_RATES["base_fee"]),
-        "collateral_pct": _read(HAULER_COLLATERAL_PCT_SETTING_KEY, HAULER_RATES["collateral_pct"]),
         "max_cargo_m3": _read(HAULER_MAX_CARGO_M3_SETTING_KEY, HAULER_RATES["max_cargo_m3"]),
     }
 
 
-def set_hauler_rates(base_fee=None, collateral_pct=None, max_cargo_m3=None):
+def set_hauler_rates(max_cargo_m3=None):
     """Writes whichever of the three rates are given (not None); omitted
     ones are left at whatever they're currently set to (or the shipped
     default, if never set)."""
-    if base_fee is not None:
-        set_setting(HAULER_BASE_FEE_SETTING_KEY, str(base_fee))
-    if collateral_pct is not None:
-        set_setting(HAULER_COLLATERAL_PCT_SETTING_KEY, str(collateral_pct))
     if max_cargo_m3 is not None:
         set_setting(HAULER_MAX_CARGO_M3_SETTING_KEY, str(max_cargo_m3))
-
-
-def estimate_hauler_fee(cargo_value_isk):
-    """
-    Flat base fee + a % of the cargo's ISK value, used as the collateral
-    basis -- the same base_fee + collateral_pct shape a real courier
-    contract is actually priced by.
-
-    Charged PER MATERIAL sourced from a hub other than the build
-    location (see price_materials_cheapest_hub), not once for the whole
-    shopping list -- in reality you'd likely consolidate everything
-    hauled from the same hub into one contract, so this is a
-    conservative (upper-bound) per-material estimate rather than a
-    precise one. HAULER_RATES["max_cargo_m3"] isn't enforced here (no
-    per-item volume data threaded through this call) -- a known
-    simplification, same spirit as this app's other documented
-    approximations; large shopping lists should be spot-checked against
-    a real contract calculator before committing. (Contrast with
-    arbitrage_calculator's freight_mode, which DOES have per-unit volume
-    on hand and enforces this same cap directly on trade size.)
-    """
-    rates = get_hauler_rates()
-    return rates["base_fee"] + (cargo_value_isk * rates["collateral_pct"])

@@ -20,15 +20,18 @@ client = flaskapp.app.test_client()
 resp = client.get("/settings")
 assert resp.status_code == 200, resp.status_code
 html = resp.get_data(as_text=True)
-assert 'value="1000000.0"' in html or 'value="1000000"' in html  # hauler_base_fee default
+# COURIER FEE REMOVED (2026-12-01). hauler_config now carries only
+# max_cargo_m3 -- a fact about ships, not a service -- after the maintainer
+# dropped the third-party-hauling model he wasn't using. These
+# assertions covered base_fee/collateral_pct and have been rewritten
+# rather than deleted: what survived still needs testing.
+assert 'name="hauler_max_cargo_m3"' in html  # the one hauler setting left
 assert 'name="default_hub"' in html
 assert "Dodixie" in html
 print("OK: GET /settings renders with the shipped defaults on a fresh install")
 
 # --- 2. POST /settings with valid values saves and redirects with saved=1 ---
 form = {
-    "hauler_base_fee": "2000000",
-    "hauler_collateral_pct": "1.5",
     "hauler_max_cargo_m3": "50000",
     "facility_tax_rate_pct": "1.0",
     "scc_surcharge_rate_pct": "5.0",
@@ -43,9 +46,8 @@ print("OK: POST /settings with valid values redirects to /settings?saved=1")
 
 # --- 3. The saved values actually flow into the underlying modules ---
 rates = hauler_config.get_hauler_rates()
-assert rates["base_fee"] == 2000000.0, rates
-assert rates["collateral_pct"] == 0.015, rates  # 1.5% stored as fraction
 assert rates["max_cargo_m3"] == 50000.0, rates
+assert "base_fee" not in rates and "collateral_pct" not in rates, rates
 assert industry_calculator.get_facility_tax_rate() == 0.01
 assert industry_calculator.get_scc_surcharge_rate() == 0.05
 assert arbitrage_calculator.get_default_sales_tax_rate() == 0.08
@@ -57,14 +59,21 @@ print("OK: saved form values land in app_settings as fractions and are read back
 resp3 = client.get("/settings?saved=1")
 html3 = resp3.get_data(as_text=True)
 assert "Settings saved." in html3
-assert 'value="2000000"' in html3  # clean whole number, not 2000000.0 (see _clean_settings_number)
-assert 'value="1.5"' in html3  # collateral shown back as a percentage, not a fraction
+assert 'value="50000"' in html3  # clean whole number, not 50000.0 (see _clean_settings_number)
+# (collateral_pct was echoed back here as a percentage; it went with the
+# courier fee model. The percentage-not-fraction round trip is still
+# covered by the tax and broker fields below.)
+assert 'value="8"' in html3 or 'value="8.0"' in html3  # sales tax, as a percentage
 assert '<option value="Jita" selected>' in html3
 print("OK: GET /settings?saved=1 shows the saved banner and echoes the new values (percentages, not fractions, no float noise)")
 
 # --- 5. A validation error re-renders the form with the error banner and preserves ALL typed values ---
 bad_form = dict(form)
-bad_form["hauler_base_fee"] = "not-a-number"
+# hauler_base_fee until 2026-12-01. That field went with the courier
+# fee model, so posting rubbish into it validated nothing and the form
+# sailed through with a 302 -- this case was asserting against a field
+# the route had stopped looking at.
+bad_form["sales_tax_rate_pct"] = "not-a-number"
 bad_form["default_hub"] = "Jita"  # keep this one valid to confirm it's still preserved verbatim
 resp4 = client.post("/settings", data=bad_form)
 assert resp4.status_code == 200, resp4.status_code
@@ -75,7 +84,7 @@ assert '<option value="Jita" selected>' in html4
 print("OK: an invalid field re-renders the form with an error banner and preserves every typed value, including the valid ones")
 
 # Confirm nothing was actually written on the failed submission (still the values from step 2/3)
-assert hauler_config.get_hauler_rates()["base_fee"] == 2000000.0
+assert hauler_config.get_hauler_rates()["max_cargo_m3"] == 50000.0
 print("OK: a validation failure writes nothing -- previous valid settings are untouched")
 
 # --- 6. Negative / non-positive values are rejected with a specific message ---
@@ -105,7 +114,7 @@ print("OK: an unknown default_hub is rejected")
 # and neither is caught by a plain < 0 / <= 0 comparison (every nan
 # comparison is False, and inf is not negative) -- must be rejected
 # explicitly, not sail through as "valid".
-for bad_value, field in [("inf", "hauler_base_fee"), ("-inf", "hauler_collateral_pct"),
+for bad_value, field in [("inf", "hauler_max_cargo_m3"), ("-inf", "sales_tax_rate_pct"),
                           ("nan", "facility_tax_rate_pct"), ("Infinity", "scc_surcharge_rate_pct")]:
     bad_form5 = dict(form)
     bad_form5[field] = bad_value
@@ -116,7 +125,7 @@ for bad_value, field in [("inf", "hauler_base_fee"), ("-inf", "hauler_collateral
 print("OK: inf/-inf/nan/Infinity are all rejected as non-finite, not silently accepted")
 
 # Confirm nothing from the inf/nan attempts got persisted.
-assert hauler_config.get_hauler_rates()["base_fee"] == 2000000.0
+assert hauler_config.get_hauler_rates()["max_cargo_m3"] == 50000.0
 assert industry_calculator.get_facility_tax_rate() == 0.01
 print("OK: rejected inf/nan submissions wrote nothing -- prior valid settings still stand")
 
@@ -125,7 +134,7 @@ print("OK: rejected inf/nan submissions wrote nothing -- prior valid settings st
 # percent conversion.
 noisy_form = dict(form)
 noisy_form["facility_tax_rate_pct"] = "3.7"
-noisy_form["hauler_base_fee"] = "1500000"
+noisy_form["hauler_max_cargo_m3"] = "1500000"
 resp9 = client.post("/settings", data=noisy_form)
 assert resp9.status_code in (301, 302), resp9.status_code
 resp10 = client.get("/settings")

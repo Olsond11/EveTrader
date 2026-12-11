@@ -372,6 +372,173 @@ CREATE INDEX IF NOT EXISTS idx_character_blueprints_character_id ON character_bl
 -- of the maintainer's own characters is one row seen twice, not two rows.
 -- seen_by_character_id records whichever of his characters the app read
 -- it through, which is not the same as who issued it.
+-- What a blueprint COPY cost to obtain, for copies that weren't
+-- invented (2026-11-26). The maintainer buys faction BPCs -- Dominix Navy Issue,
+-- Vexor Navy Issue -- from NPC loyalty-point stores.
+--
+-- WHY THIS HAS TO EXIST. get_build_vs_buy amortises an INVENTED BPC's
+-- cost over its runs, specifically so an invented copy isn't treated as
+-- if it fell out of the sky. A copy obtained any other way had no such
+-- treatment: invention_cost was literally `... if is_invented else
+-- 0.0`, so an LP-store BPC was costed at nothing. Builds from it showed
+-- inflated margins, and -- worse -- looked better than the invented
+-- ones they were competing against in the same ranked table.
+--
+-- Keyed by blueprint TYPE, not by owned instance: the copies get
+-- consumed by the jobs that use them, so an instance-keyed record would
+-- be deleted exactly when the resulting lot still needed costing. One
+-- row describes "a copy of this blueprint, as I buy it".
+--
+-- lp_cost is kept SEPARATE from isk_cost rather than pre-converted, so
+-- changing the ISK-per-LP rate later re-costs everything instead of
+-- being baked irreversibly into one number the day it was typed.
+--
+-- runs_per_copy is also what the LP store comparison needs: ESI's
+-- /loyalty/stores/{corp}/offers/ gives type_id, lp_cost and isk_cost
+-- but NOT how many runs a blueprint offer grants, so this is the only
+-- place that figure can come from.
+CREATE TABLE IF NOT EXISTS blueprint_acquisition_costs (
+    blueprint_type_id INTEGER PRIMARY KEY,
+    lp_cost           REAL NOT NULL DEFAULT 0,
+    isk_cost          REAL NOT NULL DEFAULT 0,
+    runs_per_copy     INTEGER NOT NULL,
+    -- The copy's ME, for costing an LP-store offer you haven't bought
+    -- yet. A copy you already own carries its own ME in
+    -- character_blueprints, which is always preferred; this is only
+    -- consulted for a hypothetical build of an offer, where there is no
+    -- owned instance to read. 0 is the safe default: it overstates
+    -- material cost slightly rather than understating it.
+    material_efficiency INTEGER NOT NULL DEFAULT 0,
+    source            TEXT,
+    updated_at        REAL NOT NULL
+);
+
+-- NPC corporations that run loyalty-point stores (2026-11-26).
+--
+-- ESI has no endpoint listing which corporations have a store -- only
+-- /loyalty/stores/{corporation_id}/offers/, which needs an id you
+-- already know. Fuzzwork publishes the list, so it is fetched once and
+-- kept here: the feature then works whether or not that site is up, and
+-- nothing load-bearing depends on a third party.
+--
+-- The OFFERS themselves come from ESI, not from Fuzzwork. ESI is
+-- authoritative and public, and Fuzzwork's own ISK/LP figures assume a
+-- Jita buy and ME 5, which would disagree with this app's costing using
+-- the real hub, ME and fee rates.
+CREATE TABLE IF NOT EXISTS lp_corporations (
+    corporation_id INTEGER PRIMARY KEY,
+    name           TEXT NOT NULL,
+    fetched_at     REAL NOT NULL
+);
+
+-- Runs (and ME) granted by ONE loyalty-store offer.
+--
+-- Keyed by (corporation_id, offer_id), NOT by blueprint type, because a
+-- store sells the same blueprint as several distinct offers at different
+-- LP prices which grant DIFFERENT NUMBERS OF RUNS -- the maintainer, 2026-11-26:
+-- "They would have different run counts, some require other items to be
+-- turn in as well as LP". Federation Navy sells the Comet blueprint at
+-- 30,000 and at 50,000 LP. A single row per blueprint type would have
+-- described one of those and silently mispriced the other, which is
+-- worse than not pricing it, because a wrong ranking looks exactly like
+-- a right one.
+--
+-- Separate from blueprint_acquisition_costs on purpose. That table
+-- answers "what did the copy I own cost me", and feeds build costing.
+-- This one answers "what would this offer give me", and feeds the LP
+-- ranking. The LP and ISK prices are NOT stored here: ESI publishes
+-- those and they can change, so they are read live every time. Runs is
+-- here only because ESI does not publish it.
+CREATE TABLE IF NOT EXISTS lp_offer_runs (
+    corporation_id     INTEGER NOT NULL,
+    offer_id           INTEGER NOT NULL,
+    blueprint_type_id  INTEGER NOT NULL,
+    runs_per_copy      INTEGER NOT NULL,
+    material_efficiency INTEGER NOT NULL DEFAULT 0,
+    updated_at         REAL NOT NULL,
+    PRIMARY KEY (corporation_id, offer_id)
+);
+
+-- Public contracts, for what a BLUEPRINT COPY actually sells for.
+--
+-- The maintainer, 2026-11-26: a copy that isn't worth building may still be worth
+-- selling, and copies can only be sold by contract -- there is no market
+-- order for them. So the only honest source for a copy's resale value
+-- is the contract market, and ESI publishes it: the public items
+-- endpoint carries is_blueprint_copy, runs and ME, which the
+-- character-contracts items endpoint does NOT.
+--
+-- Separate from `contracts`, which holds contracts this account is a
+-- party to. These are everyone's. They are kept apart because the two
+-- have different lifetimes and different trust: `contracts` is a
+-- permanent record of what happened to the maintainer and is never pruned,
+-- whereas these are a market snapshot that churns as contracts expire.
+CREATE TABLE IF NOT EXISTS public_contracts (
+    contract_id        INTEGER PRIMARY KEY,
+    region_id          INTEGER NOT NULL,
+    type               TEXT,
+    price              REAL,
+    volume             REAL,
+    date_issued        TEXT,
+    date_expired       TEXT,
+    start_location_id  INTEGER,
+    first_seen_at      REAL NOT NULL,
+    -- Updated every time the region listing includes this contract.
+    -- THIS IS WHAT MAKES AN OBSERVATION CURRENT. A contract that has
+    -- been accepted stops appearing in the listing immediately, without
+    -- its date_expired having passed, so expiry alone cannot tell a
+    -- live ask from a completed sale. Stored contracts outnumbered the
+    -- live listing by about 4,000 on the first real scan, and every one
+    -- of those was pricing a copy nobody could still buy.
+    last_listed_at     REAL,
+    -- NULL until the contents have been read. Contents cannot change
+    -- after a contract is created, so this is what keeps the expensive
+    -- per-contract items call a ONE-OFF per contract rather than a cost
+    -- paid on every scan.
+    items_fetched_at   REAL,
+    -- Set when the items call returned 404: the contract finished or
+    -- expired between the region list and the items read. An ordinary
+    -- race, recorded so it is not asked about again on every scan.
+    items_unavailable  INTEGER NOT NULL DEFAULT 0
+);
+
+-- When each region's contract listing was last read in full.
+--
+-- An observation only counts if its contract was present in that pass,
+-- which is how a contract that has already been ACCEPTED stops pricing
+-- a copy: it vanishes from the listing at once, while its date_expired
+-- is still in the future.
+--
+-- This exists as its own row rather than being derived from
+-- MAX(last_listed_at) because the derived version was fragile in
+-- exactly the way that matters: storing a PARTIAL listing bumped the
+-- maximum and silently invalidated every contract from the real pass,
+-- turning a full set of observations into none. A recorded pass time
+-- with a >= comparison cannot do that -- a later partial write adds
+-- contracts without disqualifying the others.
+CREATE TABLE IF NOT EXISTS public_contract_passes (
+    region_id  INTEGER PRIMARY KEY,
+    listed_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS public_contract_items (
+    contract_id         INTEGER NOT NULL,
+    record_id           INTEGER NOT NULL,
+    type_id             INTEGER NOT NULL,
+    quantity            INTEGER,
+    is_included         INTEGER,
+    is_blueprint_copy   INTEGER,
+    runs                INTEGER,
+    material_efficiency INTEGER,
+    time_efficiency     INTEGER,
+    PRIMARY KEY (contract_id, record_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_public_contract_items_type
+    ON public_contract_items(type_id);
+CREATE INDEX IF NOT EXISTS idx_public_contracts_pending
+    ON public_contracts(region_id, items_fetched_at);
+
 CREATE TABLE IF NOT EXISTS contracts (
     contract_id          INTEGER PRIMARY KEY,
     seen_by_character_id INTEGER,

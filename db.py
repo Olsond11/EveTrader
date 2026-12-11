@@ -1,3 +1,4 @@
+import datetime as _dt
 import os
 import shutil
 import sqlite3
@@ -160,9 +161,81 @@ def migrate_legacy_data_directory():
     print(f"Migrated database from {legacy_db_path} to {db_path}.")
 
 
+# How long a connection waits for a lock before giving up. SQLite's
+# Python default is 5 seconds, which is generous for one process and not
+# nearly enough for two: a shopping-list build reads for several seconds
+# while a contracts scan writes in a tight loop, and whichever one
+# arrives second used to die with "database is locked".
+BUSY_TIMEOUT_SECONDS = 30
+
+# WAL is attempted ONCE per process, not per connection. It is a
+# persistent property of the database file, so re-asserting it on every
+# connect would be a wasted round trip on every query in the app.
+#
+# None = not yet attempted, True = on, False = attempted and refused.
+_WAL_STATE = None
+
+
+def _enable_wal(conn):
+    """
+    Switch the database to write-ahead logging, if it will have it.
+
+    WHY. Under SQLite's default rollback journal a WRITER BLOCKS EVERY
+    READER for the length of its transaction. That was survivable while
+    only the Flask app touched the database. It stopped being survivable
+    when the public-contracts scan started doing thousands of small
+    write transactions from a SECOND process: a page that reads for a
+    few seconds, running at the same time, waits behind every one of
+    them and eventually fails with "database is locked" (the maintainer,
+    2026-12-01, building a shopping list).
+
+    Under WAL, readers and a writer do not block each other at all, which
+    is exactly the shape of this app: one long-lived reader (the pages)
+    and bursty writers (the syncs and scans).
+
+    MAY LEGITIMATELY FAIL. WAL needs a filesystem with working shared
+    memory, so it is refused on network shares and some synced folders.
+    The database lives in %APPDATA% precisely because that is local, but
+    a user can move it -- so a refusal is caught and the app carries on
+    in the default mode rather than failing to start. It will be slower
+    under contention, not broken, and the longer busy timeout above
+    still applies.
+    """
+    global _WAL_STATE
+    if _WAL_STATE is not None:
+        return _WAL_STATE
+    try:
+        mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+        _WAL_STATE = bool(mode) and str(mode[0]).lower() == "wal"
+    except sqlite3.Error:
+        _WAL_STATE = False
+    if _WAL_STATE:
+        # WAL's standard companion. FULL fsyncs on every commit, which
+        # WAL does not need for durability against process crashes --
+        # only against OS crashes -- and the write churn of a contracts
+        # scan makes that cost real. Not set when WAL was refused, where
+        # it WOULD weaken the guarantee that the rollback journal gives.
+        try:
+            conn.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.Error:
+            pass
+    return _WAL_STATE
+
+
+def journal_mode_state():
+    """
+    Whether WAL is on, for the diagnostics to report. None until the
+    first connection has been opened.
+    """
+    return _WAL_STATE
+
+
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+    # timeout is the BUSY timeout: how long to wait for a lock rather
+    # than raise "database is locked" immediately.
+    conn = sqlite3.connect(DB_PATH, timeout=BUSY_TIMEOUT_SECONDS)
     conn.execute("PRAGMA foreign_keys = ON")  # SQLite doesn't enforce FKs by default
+    _enable_wal(conn)
     return conn
 
 def init_db():
@@ -311,6 +384,24 @@ def run_schema_migrations():
     # existing database until that character's next successful sync,
     # which is correct: it has genuinely never been recorded.
     add_column_if_missing("characters", "contracts_synced_at", "REAL")
+
+    # 2026-11-29: added after the first real scan showed ~4,000 stored
+    # contracts no longer in the live listing. Without it, a contract
+    # that had already been accepted still priced a copy, because its
+    # date_expired was still in the future. NULL on an existing database
+    # until the next listing pass, and blueprint_copy_observations
+    # requires a match against the latest pass, so a database mid-upgrade
+    # reports no observations rather than stale ones -- the safe
+    # direction, since "nothing observed" is already handled honestly
+    # everywhere it is consumed.
+    add_column_if_missing("public_contracts", "last_listed_at", "REAL")
+
+    # 2026-11-26: the copy's ME, added a day after the table itself, so a
+    # database created in between has the table WITHOUT this column --
+    # which CREATE TABLE IF NOT EXISTS would never add. See the column's
+    # note in Schema.sql for why it is only used for offers.
+    add_column_if_missing("blueprint_acquisition_costs", "material_efficiency",
+                          "INTEGER NOT NULL DEFAULT 0")
 
     # 2026-11-06: contract tracking (the maintainer: "Is there a way to track
     # contracts?"). The contracts/contract_items tables need NO entry
@@ -577,6 +668,544 @@ def remove_character(character_id):
         conn.close()
 
 
+# ISK value of one loyalty point, used ONLY to fold an LP-store
+# blueprint's LP price into a build's cost basis. The maintainer, 2026-11-26:
+# "Treat 1LP as 1000isk for conversion."
+#
+# A setting rather than a constant because it is a judgement, not a
+# fact: LP isn't fungible with ISK, and what a point is worth depends on
+# which corp's store you shop at. Keeping it adjustable, and keeping
+# lp_cost stored separately from isk_cost, means changing this re-costs
+# every affected build instead of leaving numbers that were right only
+# on the day they were entered.
+LP_ISK_RATE_SETTING_KEY = "lp_isk_rate"
+DEFAULT_LP_ISK_RATE = 1000.0
+
+
+def get_lp_isk_rate():
+    """ISK per loyalty point, for costing LP-bought blueprints."""
+    raw = get_setting(LP_ISK_RATE_SETTING_KEY)
+    if raw in (None, ""):
+        return DEFAULT_LP_ISK_RATE
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_LP_ISK_RATE
+    return value if value >= 0 else DEFAULT_LP_ISK_RATE
+
+
+def set_lp_isk_rate(value):
+    set_setting(LP_ISK_RATE_SETTING_KEY, str(float(value)))
+
+
+def store_public_contracts(rows, region_id, full_listing=True):
+    """
+    Upsert the region's public contract list.
+
+    full_listing says whether `rows` is the WHOLE region listing. Only a
+    full listing records a pass, because the pass is what
+    blueprint_copy_observations uses to decide a contract is still on
+    offer: "present in the last complete listing". Recording one from a
+    partial write would raise the bar past every contract the real pass
+    saw and silently reduce a full set of observations to none -- which
+    is exactly what happened before this flag existed, so it is a
+    demonstrated failure rather than a hypothetical one.
+
+    INSERT OR IGNORE on the identity, then a narrow UPDATE of the
+    mutable columns -- deliberately NOT a replace, because
+    items_fetched_at and items_unavailable are ours, not ESI's, and a
+    wholesale upsert would clear them on every scan and make the
+    expensive per-contract items call a recurring cost instead of a
+    one-off.
+    """
+    if not rows:
+        return 0
+    now = time.time()
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        for r in rows:
+            cid = r.get("contract_id")
+            if cid is None:
+                continue
+            cur.execute("""
+                INSERT OR IGNORE INTO public_contracts
+                    (contract_id, region_id, type, price, volume, date_issued,
+                     date_expired, start_location_id, first_seen_at,
+                     last_listed_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?)
+            """, (int(cid), int(region_id), r.get("type"), r.get("price"),
+                  r.get("volume"), r.get("date_issued"), r.get("date_expired"),
+                  r.get("start_location_id"), now, now))
+            cur.execute("""
+                UPDATE public_contracts
+                   SET price = ?, date_expired = ?, region_id = ?,
+                       last_listed_at = ?
+                 WHERE contract_id = ?
+            """, (r.get("price"), r.get("date_expired"), int(region_id), now,
+                  int(cid)))
+        if full_listing:
+            cur.execute("""
+                INSERT INTO public_contract_passes (region_id, listed_at)
+                VALUES (?, ?)
+                ON CONFLICT(region_id) DO UPDATE SET listed_at = excluded.listed_at
+            """, (int(region_id), now))
+        conn.commit()
+        return cur.rowcount if cur.rowcount and cur.rowcount > 0 else len(rows)
+    finally:
+        conn.close()
+
+
+def public_contracts_needing_items(region_id, volume_ceiling, limit=500):
+    """
+    Candidate contracts whose contents haven't been read yet.
+
+    Ordered NEWEST FIRST. A scan that runs out of budget should have
+    spent it on the contracts most likely to still be open, and an
+    oldest-first order would spend the whole first run on contracts
+    about to expire.
+
+    volume_ceiling is the filter that makes this affordable at all --
+    see public_contracts.sync_region for why volume identifies blueprint
+    contracts, and why it is only a candidate filter and never the test
+    for whether a contract actually holds a copy.
+    """
+    conn = get_connection()
+    try:
+        rows = conn.execute("""
+            SELECT contract_id, price, volume, date_issued
+            FROM public_contracts
+            WHERE region_id = ?
+              AND items_fetched_at IS NULL
+              AND items_unavailable = 0
+              AND type = 'item_exchange'
+              AND volume IS NOT NULL
+              AND volume > 0
+              AND volume <= ?
+              -- PRESENT IN THE LATEST LISTING. Without this the
+              -- candidate set accumulated every blueprint contract ever
+              -- seen, including thousands that had since been accepted
+              -- or expired. Asking ESI for a vanished contract's items
+              -- is a GUARANTEED 404, and ESI counts 404s against a
+              -- budget of 100 errors per 60 seconds -- so a large scan
+              -- spent its way to an HTTP 420 block that stopped every
+              -- other ESI call the app makes. The fix is not to
+              -- tolerate those errors but to stop generating them.
+              AND last_listed_at >= (
+                    SELECT pcp.listed_at FROM public_contract_passes pcp
+                    WHERE pcp.region_id = public_contracts.region_id)
+            ORDER BY date_issued DESC
+            LIMIT ?
+        """, (int(region_id), float(volume_ceiling), int(limit))).fetchall()
+    finally:
+        conn.close()
+    return [{"contract_id": r[0], "price": r[1], "volume": r[2],
+             "date_issued": r[3]} for r in rows]
+
+
+def store_public_contract_items(contract_id, items):
+    """
+    Record one contract's contents and stamp it as read.
+
+    The stamp is written even when `items` is empty: an item_exchange
+    contract with no readable contents is still a contract we have now
+    paid to look at, and leaving items_fetched_at NULL would make the
+    next scan pay again, forever.
+    """
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        for it in items:
+            record_id = it.get("record_id")
+            if record_id is None:
+                continue
+            cur.execute("""
+                INSERT OR REPLACE INTO public_contract_items
+                    (contract_id, record_id, type_id, quantity, is_included,
+                     is_blueprint_copy, runs, material_efficiency, time_efficiency)
+                VALUES (?,?,?,?,?,?,?,?,?)
+            """, (int(contract_id), int(record_id), int(it.get("type_id") or 0),
+                  it.get("quantity"),
+                  1 if it.get("is_included") else 0,
+                  1 if it.get("is_blueprint_copy") else 0,
+                  it.get("runs"), it.get("material_efficiency"),
+                  it.get("time_efficiency")))
+        cur.execute("UPDATE public_contracts SET items_fetched_at = ? WHERE contract_id = ?",
+                    (time.time(), int(contract_id)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def mark_public_contract_items_unavailable(contract_id):
+    """The items call 404'd -- finished or expired since the list was read."""
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE public_contracts SET items_unavailable = 1 WHERE contract_id = ?",
+            (int(contract_id),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def blueprint_copy_observations(blueprint_type_id, runs=None, region_id=None):
+    """
+    Observed asking prices for ONE blueprint copy, from public contracts.
+
+    ONLY SINGLE-ITEM CONTRACTS COUNT. A contract holding a copy plus
+    anything else has a price that says nothing about the copy on its
+    own, and apportioning it would be inventing a number. The HAVING
+    clause below enforces that: exactly one included row, quantity 1,
+    and that row a blueprint copy of the requested type.
+
+    runs, when given, must match exactly. A 1-run copy and a 10-run copy
+    of the same blueprint are different goods at different prices, so
+    pooling them would produce an average that describes neither.
+
+    A contract that ASKS for items as well as ISK is excluded too: its
+    price is only part of what the seller wants. That is what the
+    is_included check does -- an item_exchange contract's requested
+    items come back with is_included = 0.
+    """
+    # STILL ON OFFER, two independent ways.
+    #
+    # last_listed_at against the recorded pass: a contract that has been
+    # accepted vanishes from the region listing at once, while its
+    # date_expired is still in the future -- so expiry alone would keep
+    # pricing copies that have already sold. Only contracts present in
+    # their region's last full listing count.
+    #
+    # The comparison is >= a RECORDED pass time, not equality with
+    # MAX(last_listed_at). The latter looked equivalent and was not:
+    # storing a partial listing raised the maximum and disqualified
+    # every contract from the genuine pass, so a full set of
+    # observations silently became none. A region with no recorded pass
+    # yields NULL here and therefore no observations, which is the safe
+    # direction -- "nothing observed" is handled honestly by every
+    # caller, a stale price is not.
+    #
+    # date_expired: catches a contract that timed out between that
+    # listing pass and this query. NULL is treated as current, because
+    # an unknown expiry is not evidence of expiry.
+    now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sql = """
+        SELECT pc.contract_id, pc.price, pci.runs, pci.material_efficiency,
+               pc.date_issued, pc.start_location_id
+        FROM public_contracts pc
+        JOIN public_contract_items pci ON pci.contract_id = pc.contract_id
+        WHERE pc.type = 'item_exchange'
+          AND pc.price IS NOT NULL AND pc.price > 0
+          AND (pc.date_expired IS NULL OR pc.date_expired > ?)
+          AND pc.last_listed_at >= (
+                SELECT pcp.listed_at FROM public_contract_passes pcp
+                WHERE pcp.region_id = pc.region_id)
+          AND pci.is_included = 1
+          AND pci.is_blueprint_copy = 1
+          AND pci.type_id = ?
+          AND pci.quantity = 1
+    """
+    params = [now_iso, int(blueprint_type_id)]
+    if runs is not None:
+        sql += " AND pci.runs = ?"
+        params.append(int(runs))
+    if region_id is not None:
+        sql += " AND pc.region_id = ?"
+        params.append(int(region_id))
+    # EXACTLY ONE ITEM ROW IN THE WHOLE CONTRACT, and it is the row
+    # joined above. Counting only is_included = 1 rows was not enough:
+    # an item_exchange contract that ASKS for items in return records
+    # them with is_included = 0, so such a contract passed an
+    # included-rows-only count while its price covered the copy plus
+    # whatever the seller also wanted. Requiring one row overall
+    # excludes both the "copy plus something else" case and the "copy
+    # but also hand me these" case, which are the same problem wearing
+    # different hats: the price does not describe the copy alone.
+    sql += """
+          AND (SELECT COUNT(*) FROM public_contract_items x
+               WHERE x.contract_id = pc.contract_id) = 1
+        ORDER BY pc.price ASC
+    """
+    conn = get_connection()
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+    return [{"contract_id": r[0], "price": r[1], "runs": r[2],
+             "material_efficiency": r[3], "date_issued": r[4],
+             "start_location_id": r[5]} for r in rows]
+
+
+def public_contract_scan_status(region_id, volume_ceiling=None):
+    """
+    How much of a region's candidate set has been read, for the CLI.
+
+    volume_ceiling, when given, adds candidates_remaining -- the number
+    of contracts still worth reading. Reporting only "35,285 contracts,
+    797 read" was actively misleading: it reads as 34,000 left to go,
+    when the overwhelming majority are ships and minerals that this scan
+    will never open. The number a user needs in order to decide whether
+    to run it again is how many CANDIDATES are left, not how many
+    contracts exist.
+    """
+    conn = get_connection()
+    try:
+        row = conn.execute("""
+            SELECT COUNT(*),
+                   SUM(CASE WHEN items_fetched_at IS NOT NULL THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN items_unavailable = 1 THEN 1 ELSE 0 END),
+                   MAX(items_fetched_at)
+            FROM public_contracts WHERE region_id = ?
+        """, (int(region_id),)).fetchone()
+        remaining = None
+        if volume_ceiling is not None:
+            remaining = conn.execute("""
+                SELECT COUNT(*) FROM public_contracts
+                WHERE region_id = ?
+                  AND items_fetched_at IS NULL
+                  AND items_unavailable = 0
+                  AND type = 'item_exchange'
+                  AND volume IS NOT NULL AND volume > 0 AND volume <= ?
+                  -- Same freshness rule as the candidate query itself,
+                  -- or the count would promise work the scan will not do.
+                  AND last_listed_at >= (
+                        SELECT pcp.listed_at FROM public_contract_passes pcp
+                        WHERE pcp.region_id = public_contracts.region_id)
+            """, (int(region_id), float(volume_ceiling))).fetchone()[0]
+        copies = conn.execute("""
+            SELECT COUNT(*) FROM public_contract_items WHERE is_blueprint_copy = 1
+        """).fetchone()[0]
+    finally:
+        conn.close()
+    return {"contracts": row[0] or 0, "items_read": row[1] or 0,
+            "unavailable": row[2] or 0, "last_read_at": row[3],
+            "blueprint_copies_seen": copies,
+            "candidates_remaining": remaining}
+
+
+def get_lp_offer_runs(corporation_id, offer_id):
+    """
+    What one loyalty-store offer grants, or None if nobody has recorded
+    it. None means NOT RECORDED and must be reported as such -- never
+    defaulted to a 1-run copy, which would be the difference between a
+    good buy and a bad one.
+    """
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT runs_per_copy, COALESCE(material_efficiency, 0), "
+            "blueprint_type_id, updated_at FROM lp_offer_runs "
+            "WHERE corporation_id = ? AND offer_id = ?",
+            (int(corporation_id), int(offer_id))).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return {"runs_per_copy": row[0], "material_efficiency": row[1],
+            "blueprint_type_id": row[2], "updated_at": row[3]}
+
+
+def set_lp_offer_runs(corporation_id, offer_id, blueprint_type_id,
+                      runs_per_copy, material_efficiency=0):
+    """
+    Record what one offer grants.
+
+    runs_per_copy must be positive: it MULTIPLIES the output and divides
+    the copy cost, so zero or negative is not a quantity, it is a bug
+    waiting to produce a nonsense ranking.
+    """
+    runs_per_copy = int(runs_per_copy)
+    if runs_per_copy <= 0:
+        raise ValueError("runs per copy must be at least 1")
+    me = int(material_efficiency or 0)
+    if not 0 <= me <= 10:
+        raise ValueError("material efficiency must be between 0 and 10")
+    conn = get_connection()
+    try:
+        conn.execute("""
+            INSERT INTO lp_offer_runs
+                (corporation_id, offer_id, blueprint_type_id, runs_per_copy,
+                 material_efficiency, updated_at)
+            VALUES (?,?,?,?,?,?)
+            ON CONFLICT(corporation_id, offer_id) DO UPDATE SET
+                blueprint_type_id = excluded.blueprint_type_id,
+                runs_per_copy = excluded.runs_per_copy,
+                material_efficiency = excluded.material_efficiency,
+                updated_at = excluded.updated_at
+        """, (int(corporation_id), int(offer_id), int(blueprint_type_id),
+              runs_per_copy, me, time.time()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def list_lp_offer_runs(corporation_id=None):
+    """Every recorded offer, newest first, for review and for the UI."""
+    conn = get_connection()
+    try:
+        if corporation_id is None:
+            rows = conn.execute("""
+                SELECT lor.corporation_id, lor.offer_id, lor.blueprint_type_id,
+                       COALESCE(i.name, 'type_id ' || lor.blueprint_type_id),
+                       lor.runs_per_copy, COALESCE(lor.material_efficiency, 0),
+                       lor.updated_at
+                FROM lp_offer_runs lor
+                LEFT JOIN items i ON i.type_id = lor.blueprint_type_id
+                ORDER BY lor.updated_at DESC
+            """).fetchall()
+        else:
+            rows = conn.execute("""
+                SELECT lor.corporation_id, lor.offer_id, lor.blueprint_type_id,
+                       COALESCE(i.name, 'type_id ' || lor.blueprint_type_id),
+                       lor.runs_per_copy, COALESCE(lor.material_efficiency, 0),
+                       lor.updated_at
+                FROM lp_offer_runs lor
+                LEFT JOIN items i ON i.type_id = lor.blueprint_type_id
+                WHERE lor.corporation_id = ?
+                ORDER BY lor.updated_at DESC
+            """, (int(corporation_id),)).fetchall()
+    finally:
+        conn.close()
+    return [{"corporation_id": r[0], "offer_id": r[1], "blueprint_type_id": r[2],
+             "name": r[3], "runs_per_copy": r[4], "material_efficiency": r[5],
+             "updated_at": r[6]} for r in rows]
+
+
+def delete_lp_offer_runs(corporation_id, offer_id):
+    conn = get_connection()
+    try:
+        conn.execute("DELETE FROM lp_offer_runs WHERE corporation_id = ? AND offer_id = ?",
+                     (int(corporation_id), int(offer_id)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def store_lp_corporations(rows):
+    """
+    Replace the stored list of corporations that run LP stores.
+
+    Wholesale replacement rather than upsert: this IS the list as the
+    source publishes it, and a corporation that disappears from it has
+    no store any more. Nothing else references these rows, so there is
+    no history to protect -- unlike contracts, which can never be
+    re-fetched and so are never pruned.
+    """
+    if not rows:
+        return 0
+    now = time.time()
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM lp_corporations")
+        cur.executemany(
+            "INSERT INTO lp_corporations (corporation_id, name, fetched_at) VALUES (?,?,?)",
+            [(int(r["corporation_id"]), str(r["name"]), now) for r in rows])
+        conn.commit()
+    finally:
+        conn.close()
+    return len(rows)
+
+
+def list_lp_corporations():
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT corporation_id, name, fetched_at FROM lp_corporations ORDER BY name"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [{"corporation_id": r[0], "name": r[1], "fetched_at": r[2]} for r in rows]
+
+
+def get_blueprint_acquisition_cost(blueprint_type_id):
+    """
+    What one copy of this blueprint cost to obtain, or None if nothing
+    has been recorded for it.
+
+    None means "not recorded", and every caller must treat it as exactly
+    that -- NOT as zero. A copy whose cost is unknown is the situation
+    this table exists to stop being invisible, so reporting it as free
+    would reintroduce the bug while looking like a fix.
+    """
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT blueprint_type_id, lp_cost, isk_cost, runs_per_copy, source, "
+            "updated_at, COALESCE(material_efficiency, 0) "
+            "FROM blueprint_acquisition_costs WHERE blueprint_type_id = ?",
+            (blueprint_type_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    return {"blueprint_type_id": row[0], "lp_cost": row[1], "isk_cost": row[2],
+            "runs_per_copy": row[3], "source": row[4], "updated_at": row[5],
+            "material_efficiency": row[6]}
+
+
+def list_blueprint_acquisition_costs():
+    """Every recorded copy cost, with blueprint names, for the settings page."""
+    conn = get_connection()
+    try:
+        rows = conn.execute("""
+            SELECT bac.blueprint_type_id, COALESCE(i.name, 'type_id ' || bac.blueprint_type_id),
+                   bac.lp_cost, bac.isk_cost, bac.runs_per_copy, bac.source, bac.updated_at,
+                   COALESCE(bac.material_efficiency, 0)
+            FROM blueprint_acquisition_costs bac
+            LEFT JOIN items i ON i.type_id = bac.blueprint_type_id
+            ORDER BY 2
+        """).fetchall()
+    finally:
+        conn.close()
+    return [{"blueprint_type_id": r[0], "name": r[1], "lp_cost": r[2], "isk_cost": r[3],
+             "runs_per_copy": r[4], "source": r[5], "updated_at": r[6],
+             "material_efficiency": r[7]} for r in rows]
+
+
+def set_blueprint_acquisition_cost(blueprint_type_id, lp_cost, isk_cost,
+                                   runs_per_copy, source=None,
+                                   material_efficiency=0):
+    """
+    Record (or replace) what one copy of this blueprint costs.
+
+    runs_per_copy must be positive: it is a DIVISOR when the cost is
+    spread across the copy's runs, and a zero would either blow up or
+    silently produce an infinite per-run cost depending on where it
+    landed. Rejected here rather than guarded at every use.
+    """
+    runs_per_copy = int(runs_per_copy)
+    if runs_per_copy <= 0:
+        raise ValueError("runs per copy must be at least 1")
+    conn = get_connection()
+    try:
+        conn.execute("""
+            INSERT INTO blueprint_acquisition_costs
+                (blueprint_type_id, lp_cost, isk_cost, runs_per_copy, source,
+                 updated_at, material_efficiency)
+            VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(blueprint_type_id) DO UPDATE SET
+                lp_cost = excluded.lp_cost, isk_cost = excluded.isk_cost,
+                runs_per_copy = excluded.runs_per_copy, source = excluded.source,
+                updated_at = excluded.updated_at,
+                material_efficiency = excluded.material_efficiency
+        """, (blueprint_type_id, float(lp_cost or 0), float(isk_cost or 0),
+              runs_per_copy, source, time.time(), int(material_efficiency or 0)))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def delete_blueprint_acquisition_cost(blueprint_type_id):
+    conn = get_connection()
+    try:
+        conn.execute("DELETE FROM blueprint_acquisition_costs WHERE blueprint_type_id = ?",
+                     (blueprint_type_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def get_setting(key, default=None):
     """
     Reads one value from app_settings (see Schema.sql) -- a small generic
@@ -603,6 +1232,29 @@ def set_setting(key, value):
         INSERT INTO app_settings (key, value) VALUES (?, ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
     """, (key, value))
+    conn.commit()
+    conn.close()
+
+
+def delete_setting(key):
+    """
+    Removes one key from app_settings, so get_setting falls back to its
+    `default` again.
+
+    Distinct from set_setting(key, "") on purpose. An empty stored value
+    is a real value: it says "this setting IS the empty string", which for
+    anything with a non-empty fallback (see auth.set_client_id, where the
+    fallback chain is an environment variable, a file and a baked-in
+    default) means a cleared text box would pin the override to nothing
+    rather than releasing it. Deleting the row is what "I no longer want
+    to override this" actually means.
+
+    Silently does nothing when the key was never set -- the end state the
+    caller wants is identical either way, so there is nothing for a caller
+    to handle differently.
+    """
+    conn = get_connection()
+    conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
     conn.commit()
     conn.close()
 

@@ -1,6 +1,7 @@
 import time
 
 import requests
+import app_identity
 from auth import get_token, get_character_id  # noqa: F401 -- get_character_id re-exported, see auth.py's docstring on it
 from db import get_connection
 
@@ -41,7 +42,22 @@ ESI_REQUEST_TIMEOUT = 15
 
 
 def get_headers(token):
-    return {"Authorization": f"Bearer {token['access_token']}"}
+    """
+    Authorization plus the app's User-Agent (app_identity.request_headers).
+
+    THE USER-AGENT WAS MISSING HERE UNTIL 2026-12-11, and this is the
+    function every authenticated call in this file routes through -- 21
+    request sites covering the wallet, market orders, blueprints, industry
+    jobs, assets, contracts and the loyalty store. All of them went out as
+    a plain `python-requests/x.y`, which is exactly what ESI's
+    best-practices page asks callers not to do and which it says can get
+    an app banned from the resources. market_universe and sde_import had
+    each noticed the problem and fixed it for their own traffic with their
+    own copy of the string; this file, carrying most of the volume, had
+    not. app_identity is now the single answer for all three.
+    """
+    return app_identity.request_headers(
+        {"Authorization": f"Bearer {token['access_token']}"})
 
 
 def fetch_all_pages(url, token, extra_params=None):
@@ -258,7 +274,7 @@ def fetch_item_names(type_ids):
                if i not in _UNRESOLVABLE_TYPE_IDS]
 
     def fetch(batch):
-        resp = requests.post(url, json=batch, timeout=ESI_REQUEST_TIMEOUT)
+        resp = requests.post(url, json=batch, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
         if resp.status_code in (400, 404):
             if len(batch) == 1:
                 unresolved.append(batch[0])
@@ -322,7 +338,7 @@ def fetch_type_ids_by_exact_name(names):
     if not names:
         return []
     url = f"{BASE_URL}/universe/ids/"
-    resp = requests.post(url, json=names, timeout=ESI_REQUEST_TIMEOUT)
+    resp = requests.post(url, json=names, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     resp.raise_for_status()
     data = resp.json()
     return [
@@ -816,7 +832,7 @@ def fetch_character_corporation_id(character_id):
     an error -- a missing corp is a quiet no-op, not a crash).
     """
     url = f"{BASE_URL}/characters/{character_id}/"
-    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT)
+    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     resp.raise_for_status()
     return resp.json().get("corporation_id")
 
@@ -828,7 +844,7 @@ def fetch_corporation_info(corporation_id):
     fetch_character_corporation_id above.
     """
     url = f"{BASE_URL}/corporations/{corporation_id}/"
-    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT)
+    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     resp.raise_for_status()
     return resp.json()
 
@@ -1133,7 +1149,7 @@ def fetch_industry_cost_indices():
     Used to estimate job install cost; does NOT need any new scope.
     """
     url = f"{BASE_URL}/industry/systems/"
-    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT)
+    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     resp.raise_for_status()
     return resp.json()
 
@@ -1150,9 +1166,196 @@ def fetch_market_prices():
     (eve-industry.org) while building that feature.
     """
     url = f"{BASE_URL}/markets/prices/"
-    resp = requests.get(url, timeout=20)
+    resp = requests.get(url, timeout=20, headers=app_identity.request_headers())
     resp.raise_for_status()
     return resp.json()
+
+
+def fetch_loyalty_store_offers(corporation_id):
+    """
+    One NPC corporation's loyalty-point store offers.
+
+    PUBLIC -- no token, no scope, no re-login. Each offer carries
+    offer_id, type_id, quantity, lp_cost, isk_cost and required_items.
+
+    It does NOT carry how many runs a blueprint offer's copy grants, nor
+    its ME. That isn't an oversight here: CCP doesn't publish it, and
+    the most complete third-party source doesn't have it either. See
+    lp_store.evaluate_offers for how an offer without a recorded run
+    count is handled -- listed as unrankable, never assumed to be one
+    run.
+
+    There is no companion endpoint listing WHICH corporations have a
+    store; this one needs an id already in hand. lp_store.sync_corporations
+    fills that gap from elsewhere.
+    """
+    url = f"{BASE_URL}/loyalty/stores/{corporation_id}/offers/"
+    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+    resp.raise_for_status()
+    return resp.json()
+
+
+# ESI's error budget: 100 errors per rolling 60-second window per
+# source. Exceed it and every endpoint returns HTTP 420 until the window
+# resets -- not just the one that misbehaved, which is why this matters
+# to the whole app and not only to whatever was looping.
+#
+# Every response carries the state, including successful ones, so this
+# is read rather than guessed. A 404 counts: a bulk job that asks about
+# things that have been deleted is spending the budget even though
+# nothing is wrong with the code.
+_ERROR_BUDGET = {"remain": None, "reset_in": None, "observed_at": None}
+
+ERROR_BUDGET_FLOOR = 25
+
+
+def note_error_budget(resp):
+    """Record X-ESI-Error-Limit-* from any ESI response."""
+    try:
+        remain = resp.headers.get("X-ESI-Error-Limit-Remain")
+        reset_in = resp.headers.get("X-ESI-Error-Limit-Reset")
+        if remain is not None:
+            _ERROR_BUDGET["remain"] = int(remain)
+        if reset_in is not None:
+            _ERROR_BUDGET["reset_in"] = int(reset_in)
+        _ERROR_BUDGET["observed_at"] = time.time()
+    except (TypeError, ValueError):
+        # A malformed header is not worth failing a working request over.
+        pass
+
+
+def error_budget():
+    """
+    {remain, seconds_until_reset, low} -- or remain None if never seen.
+
+    seconds_until_reset decays with real time rather than reporting the
+    figure from whenever the header was read, which would stay stale for
+    a whole window and make any wait computed from it far too long.
+    """
+    remain = _ERROR_BUDGET["remain"]
+    reset_in = _ERROR_BUDGET["reset_in"]
+    observed = _ERROR_BUDGET["observed_at"]
+    seconds = None
+    if reset_in is not None and observed is not None:
+        seconds = max(0.0, reset_in - (time.time() - observed))
+    return {"remain": remain, "seconds_until_reset": seconds,
+            "low": remain is not None and remain <= ERROR_BUDGET_FLOOR}
+
+
+def fetch_all_pages_public(url, params=None):
+    """
+    fetch_all_pages for an endpoint that takes NO token.
+
+    Separate from fetch_all_pages rather than making its token optional,
+    because that function builds an Authorization header unconditionally
+    and every one of its callers has a token. A public endpoint sent an
+    Authorization header it didn't ask for still works, but it would make
+    these calls count against the character's error budget for no reason.
+    """
+    page = 1
+    results = []
+    while True:
+        query = {"page": page}
+        if params:
+            query.update(params)
+        resp = requests.get(url, params=query, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+        # BEFORE raise_for_status, so an error response's budget headers
+        # are recorded too. Those are the ones that matter: a stream of
+        # 404s is exactly how the budget gets spent, and reading the
+        # headers only on success would leave the app blind to it.
+        note_error_budget(resp)
+        resp.raise_for_status()
+        results.extend(resp.json())
+        total_pages = int(resp.headers.get("X-Pages", 1))
+        if page >= total_pages:
+            break
+        page += 1
+    return results
+
+
+def resolve_universe_ids(names):
+    """
+    Names -> ids, via ESI's /universe/ids/. PUBLIC, no token.
+
+    Returns the whole response, which buckets matches by kind
+    (`systems`, `stations`, `regions`, ...). The buckets matter: a name
+    can match more than one kind, and a caller that wants a station id
+    must not accept a system that happens to share the name.
+
+    Exists so that adding a trade hub does not mean typing three ids in
+    from memory. A wrong STATION id in particular does not fail loudly
+    -- industry_calculator.pricing._sell_orders_at_hub_station falls
+    open and prices against the whole region instead -- so these are
+    numbers worth having the game tell us.
+    """
+    url = f"{BASE_URL}/universe/ids/"
+    resp = requests.post(url, json=list(names), timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+    note_error_budget(resp)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def fetch_universe_system(system_id):
+    """One solar system: name, constellation, security, its stations. PUBLIC."""
+    resp = requests.get(f"{BASE_URL}/universe/systems/{system_id}/",
+                        timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+    note_error_budget(resp)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def fetch_universe_constellation(constellation_id):
+    """One constellation, which is the only thing that names its REGION. PUBLIC."""
+    resp = requests.get(f"{BASE_URL}/universe/constellations/{constellation_id}/",
+                        timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+    note_error_budget(resp)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def fetch_universe_station(station_id):
+    """One NPC station: name, system, owner. PUBLIC."""
+    resp = requests.get(f"{BASE_URL}/universe/stations/{station_id}/",
+                        timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+    note_error_budget(resp)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def fetch_public_contracts(region_id):
+    """
+    Every public contract in one region.
+
+    PUBLIC -- no token, no scope. Each row carries contract_id, type,
+    price, volume, date_issued, date_expired, start_location_id and the
+    issuer, but NOT its contents: items need a call per contract.
+
+    This is the whole region, tens of thousands of contracts in a trade
+    hub, so callers filter this list down BEFORE spending a call per
+    contract on items. public_contracts.sync_region does that filtering
+    and documents the basis for it.
+    """
+    url = f"{BASE_URL}/contracts/public/{region_id}/"
+    return fetch_all_pages_public(url)
+
+
+def fetch_public_contract_items(contract_id):
+    """
+    One public contract's contents.
+
+    PUBLIC, and richer than the character-contract items endpoint: this
+    one publishes is_blueprint_copy, runs, material_efficiency and
+    time_efficiency, which /characters/{id}/contracts/{id}/items/ does
+    not. That is the whole reason this path exists -- a blueprint copy's
+    run count is not available anywhere else in ESI.
+
+    Raises requests.HTTPError with a 404 when the contract has finished
+    or expired since the region list was read. That is an ordinary race,
+    not an error worth retrying, and the caller records it so the
+    contract is not asked about again.
+    """
+    url = f"{BASE_URL}/contracts/public/items/{contract_id}/"
+    return fetch_all_pages_public(url)
 
 
 def fetch_market_history(region_id, type_id, timeout=15):
@@ -1170,7 +1373,7 @@ def fetch_market_history(region_id, type_id, timeout=15):
     filter.
     """
     url = f"{BASE_URL}/markets/{region_id}/history/"
-    resp = requests.get(url, params={"type_id": type_id}, timeout=timeout)
+    resp = requests.get(url, params={"type_id": type_id}, timeout=timeout, headers=app_identity.request_headers())
     if resp.status_code == 404:
         return []
     resp.raise_for_status()

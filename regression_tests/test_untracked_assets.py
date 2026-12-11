@@ -178,10 +178,18 @@ assert li5["qty_from_untracked_assets"] == 15
 assert abs(li5["untracked_unit_cost"] - 60.0) < 0.001, "should value untracked stock at the CHEAPEST hub (Amarr, 60), not the build hub"
 assert li5["qty_from_market"] == 15
 assert li5["source_hub"] == "Amarr"
-assert abs(li5["hauler_fee"]) > 0, "the REAL 15-unit purchase from Amarr should still get a hauler fee"
+# COURIER FEE REMOVED (2026-12-01). hauler_config now carries only
+# max_cargo_m3 -- a fact about ships, not a service -- after the maintainer
+# dropped the third-party-hauling model he wasn't using. These
+# assertions covered base_fee/collateral_pct and have been rewritten
+# rather than deleted: what survived still needs testing.
+assert "hauler_fee" not in li5, (
+    f"a hauler fee is back on the line item: {li5.get('hauler_fee')!r}. Transport is NOT "
+    "costed -- see price_materials_cheapest_hub's docstring -- so a fee here would inflate "
+    "every build estimate with a charge for a service that is not bought.")
 expected_line_cost = 20 * 10.0 + 15 * 60.0 + 15 * 60.0
 assert abs(li5["line_cost"] - expected_line_cost) < 0.01, (li5["line_cost"], expected_line_cost)
-print(f"OK: untracked valued @ cheapest hub (60.0), hauler_fee={li5['hauler_fee']:.2f} charged only for the real purchase")
+print(f"OK: untracked valued @ cheapest hub (60.0), line cost is materials only")
 
 print("=" * 70)
 print("price_materials_at_hubs -- untracked valuation differs by hub, cheaper_hub reflects it")

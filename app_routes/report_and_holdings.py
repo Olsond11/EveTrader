@@ -28,6 +28,8 @@ app.py registers itself in `sys.modules["app"]` before importing any of
 these files (see the comment there), so `import app as _app` here always
 resolves to that one real, shared module object.
 """
+import time
+
 import report as report_module
 from report import get_broker_fees_by_type_id
 from report import get_holdings_with_cost_basis
@@ -398,6 +400,70 @@ def report():
         order_alerts=order_alerts,
         arbitrage_alerts=_app.ALERTS[:6],
         character_data_status=_app.get_character_data_status(),
+    )
+
+
+@_app.app.route("/contracts")
+def contracts_page():
+    """
+    What the contract capture layer has got (the maintainer, 2026-11-30: "Where is
+    the contract section in the app?").
+
+    The capture has been running since the scope was granted and was
+    readable only through `diagnose_blueprint.py --contracts` until now.
+    This page shows the same figures from the same place --
+    contracts.summary() -- rather than querying again here: the totals
+    include a reconciliation check on each other, and two
+    implementations of numbers that check each other is exactly the
+    arrangement that lets them disagree.
+
+    TIMESTAMPS ARE FORMATTED HERE, not in the template. Same reason the
+    rest of this app formats server-side: a view that does its own
+    arithmetic or date handling drifts from the code that produced the
+    value, and the drift is invisible until someone reads two screens
+    side by side.
+    """
+    import contracts as _contracts
+
+    summary = _contracts.summary()
+
+    # Epoch seconds to something readable, in local time, because that
+    # is the clock the user is looking at when they ask "did this run?".
+    for row in summary.get("sync") or []:
+        synced = row.get("synced_at")
+        row["synced_text"] = (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(synced))
+            if synced else None)
+
+    kind = (request.args.get("kind") or "").strip() or None
+    status = (request.args.get("status") or "").strip() or None
+    # Filter values come from what is actually STORED, not a hardcoded
+    # list: ESI can add a contract type or state, and a dropdown that
+    # cannot select a row the table contains is worse than no dropdown.
+    kinds = sorted({r["type"] for r in summary.get("by_type_status") or []
+                    if r["type"] and r["type"] != "?"})
+    statuses = sorted({r["status"] for r in summary.get("by_type_status") or []
+                       if r["status"] and r["status"] != "?"})
+    if kind and kind not in kinds:
+        kind = None
+    if status and status not in statuses:
+        status = None
+
+    limit = 200
+    rows = _contracts.recent(limit=limit, kind=kind, status=status)
+
+    return render_template(
+        "contracts.html",
+        active_page="contracts",
+        summary=summary,
+        rows=rows,
+        limit=limit,
+        kinds=kinds,
+        statuses=statuses,
+        selected_kind=kind,
+        selected_status=status,
+        any_copies=any(i.get("is_copy") or i.get("is_original")
+                       for r in rows for i in r["items"]),
     )
 
 

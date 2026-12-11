@@ -77,13 +77,12 @@ from arbitrage_calculator import TRADE_HUBS, get_effective_fee_components
 # double-checks the resolved name against the expected hub name the first
 # time each hub is scanned, so a wrong/stale ID here fails loudly instead
 # of silently scanning the wrong station.
-HUB_STATIONS = {
-    "Jita": 60003760,      # Jita IV - Moon 4 - Caldari Navy Assembly Plant
-    "Amarr": 60008494,     # Amarr VIII (Oris) - Emperor Family Academy
-    "Dodixie": 60011866,   # Dodixie IX - Moon 20 - Federation Navy Assembly Plant
-    "Rens": 60004588,      # Rens VI - Moon 8 - Brutor Tribe Treasury
-    "Hek": 60005686,       # Hek VIII - Moon 12 - Boundless Creation Factory
-}
+# DERIVED from market_universe.TRADE_HUB_IDS, which is the single place
+# a hub is defined. This used to be its own list, which meant adding a
+# hub here and forgetting the region or system map elsewhere produced a
+# hub that worked on some screens and was silently missing from others.
+HUB_STATIONS = {name: ids["station"]
+                for name, ids in market_universe.TRADE_HUB_IDS.items()}
 
 MIN_ORDER_INCREMENT = 0.01  # ISK -- smallest amount you can outbid/undercut an existing order by
 

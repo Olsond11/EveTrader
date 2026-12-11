@@ -29,13 +29,19 @@ these files (see the comment there), so `import app as _app` here always
 resolves to that one real, shared module object.
 """
 from arbitrage_calculator import TRADE_HUBS
+import requests
 import db
 import report
 import industry_calculator
+import esi_client
+import market_history
+import market_universe
 from flask import jsonify
+from flask import redirect
 from flask import render_template
 from flask import request
 import station_trading
+import standing_orders
 import app as _app
 
 
@@ -123,6 +129,143 @@ def _sell_fee_context(hub_name=None):
     }
 
 
+def _sort_by_band_then(rows, measure):
+    """
+    Sellability band first, the chosen margin measure second, descending.
+
+    BOTH Production scanners rank this way (Opportunities and Potential
+    Inventions), so it is one function rather than two copies -- two
+    copies of a ranking rule is how one tab ends up ordering rows
+    differently from the other and neither looks wrong on its own.
+
+    The maintainer, 2026-12-11: "I would still select between margin % and margin
+    isk, but have for them to be ranked at sell ability and profit." The
+    measure still decides the order of everything compared side by side;
+    it just does so within a band instead of across all of them, so no
+    choice of measure can put something nothing buys above something that
+    sells.
+
+    Not reverse=True: the band ascends (0 = sells) while the measure
+    descends, so the measure is negated instead. Every row carries a
+    float for both scanners' measures by construction -- neither emits a
+    row until its total cost is above zero -- so there is no None to
+    guard. A measure that COULD be None would need one, since -None
+    raises rather than sorting last.
+    """
+    band_rank = standing_orders.SELLABILITY_ORDER
+    unknown_band = len(band_rank)
+    return sorted(
+        rows,
+        key=lambda o: (band_rank.get(o["sellability"], unknown_band), -o[measure]),
+    )
+
+
+def _band_counts(opportunities):
+    """
+    How many rows fall in each sellability band, in display order.
+
+    Returned as a list of (band, count) rather than a dict so the template
+    renders the bands in SELLABILITY_ORDER without re-deriving that order
+    itself -- two places deciding which band comes first is exactly how
+    the page and the ranking would drift apart.
+
+    Bands with no rows are included, with a count of 0. The page needs to
+    be able to say "17 that sell, 0 never looked at" -- an absent band and
+    an empty one read identically on screen, and only one of them is a
+    statement about the data.
+
+    Any band this module doesn't know about is still counted, under its
+    own name, after the known ones. The sum of the counts therefore always
+    equals the number of rows scanned -- which is the property the
+    "nothing hidden" line on the page depends on. Dropping an unexpected
+    band would make that line quietly wrong, which is the same class of
+    bug as the silent skip this whole change removed.
+    """
+    counts = {band: 0 for band in standing_orders.SELLABILITY_ORDER}
+    for o in opportunities:
+        counts[o.get("sellability")] = counts.get(o.get("sellability"), 0) + 1
+    unknown_rank = len(standing_orders.SELLABILITY_ORDER)
+    return [(band, counts[band])
+            for band in sorted(
+                counts,
+                key=lambda b: (standing_orders.SELLABILITY_ORDER.get(b, unknown_rank), str(b)))]
+
+
+def _ranked_opportunities(hub, opp_sort, opp_limit, character_id):
+    """
+    (rows, band_counts, opp_limit) -- the Opportunities table exactly as
+    the page shows it: scanned, combined, banded, ranked and truncated.
+
+    rows is None when the shared market snapshot is cold (the scan's own
+    "I can't answer" signal), in which case band_counts is empty -- "the
+    scan never ran" has to be distinguishable from "it ran and found
+    nothing", and a row of confident zeros would not do that.
+
+    opp_limit comes back because an unparseable one is replaced with the
+    default here, and the caller has to render the value that was actually
+    applied rather than the one that was asked for.
+
+    FACTORED OUT so the fetch-history route below produces the same rows
+    this render does. That route's whole job is "fill in the history for
+    the rows on screen", which is only true if it computes the same set --
+    and a second copy of the scan/sort/truncate sequence would be one
+    edit away from quietly disagreeing with what the user is looking at.
+    """
+    opportunities = industry_calculator.scan_manufacturing_opportunities(
+        hub, exclude_abyssal=_app.is_abyssal_excluded(), character_id=character_id)
+    if opportunities is None:
+        return None, [], opp_limit
+
+    opportunities = industry_calculator.combine_opportunities_by_blueprint(opportunities)
+    opportunities = _sort_by_band_then(opportunities, opp_sort)
+    # Counted over the WHOLE scan, before the Show-N truncation, so the
+    # page reports what it found rather than what fits on screen.
+    band_counts = _band_counts(opportunities)
+    if opp_limit != "all":
+        try:
+            limit_value = max(1, int(opp_limit))
+        except (TypeError, ValueError):
+            limit_value = int(_app.OPPORTUNITIES_DEFAULT_LIMIT)
+            opp_limit = _app.OPPORTUNITIES_DEFAULT_LIMIT
+        opportunities = opportunities[:limit_value]
+    return opportunities, band_counts, opp_limit
+
+
+def _ranked_potential_inventions(hub, pi_sort, pi_limit, character_id,
+                                 install_cost_overrides=None):
+    """
+    (rows, band_counts, pi_limit) -- the Potential Inventions table as the
+    page shows it: scanned, banded, ranked and truncated.
+
+    The Opportunities twin of this is _ranked_opportunities above, and
+    both exist for the same reason: the fetch-history route has to produce
+    the same rows the render does, or "fill in the history for the rows on
+    screen" is a claim about a different set of rows than the user is
+    looking at.
+
+    No combine step here -- scan_potential_inventions already returns one
+    row per distinct owned BPO type_id, so this tab never needed the
+    copy-collapsing pass the Opportunities one does.
+    """
+    rows = industry_calculator.scan_potential_inventions(
+        hub, install_cost_overrides=install_cost_overrides or {}, character_id=character_id)
+    if rows is None:
+        return None, [], pi_limit
+
+    rows = _sort_by_band_then(rows, pi_sort)
+    # Before the Show-N truncation, so the page reports what the scan
+    # found rather than what fits on screen.
+    band_counts = _band_counts(rows)
+    if pi_limit != "all":
+        try:
+            limit_value = max(1, int(pi_limit))
+        except (TypeError, ValueError):
+            limit_value = int(_app.OPPORTUNITIES_DEFAULT_LIMIT)
+            pi_limit = _app.OPPORTUNITIES_DEFAULT_LIMIT
+        rows = rows[:limit_value]
+    return rows, band_counts, pi_limit
+
+
 def _render_production_opportunities(hub, opp_sort, opp_limit, shopping_list=None,
                                      error=None, compare_hub=None, plan_notice=None):
     """
@@ -150,19 +293,9 @@ def _render_production_opportunities(hub, opp_sort, opp_limit, shopping_list=Non
 
     exclude_abyssal = _app.is_abyssal_excluded()
     characters, selected_character_id, selected_character_name = _production_character_context()
-    opportunities = industry_calculator.scan_manufacturing_opportunities(
-        hub, exclude_abyssal=exclude_abyssal, character_id=selected_character_id)
+    opportunities, opportunity_band_counts, opp_limit = _ranked_opportunities(
+        hub, opp_sort, opp_limit, selected_character_id)
     cache_cold = opportunities is None
-    if opportunities is not None:
-        opportunities = industry_calculator.combine_opportunities_by_blueprint(opportunities)
-        opportunities = sorted(opportunities, key=lambda o: o[opp_sort], reverse=True)
-        if opp_limit != "all":
-            try:
-                limit_value = max(1, int(opp_limit))
-            except (TypeError, ValueError):
-                limit_value = int(_app.OPPORTUNITIES_DEFAULT_LIMIT)
-                opp_limit = _app.OPPORTUNITIES_DEFAULT_LIMIT
-            opportunities = opportunities[:limit_value]
 
     warm_status = _app.OPPORTUNITIES_WARM_JOB.status_only()
 
@@ -175,6 +308,8 @@ def _render_production_opportunities(hub, opp_sort, opp_limit, shopping_list=Non
         activity="opportunities",
         job_slots=_get_job_slots_for_active_characters(selected_character_id),
         opportunities=opportunities,
+        opportunity_band_counts=opportunity_band_counts,
+        sellability_order=standing_orders.SELLABILITY_ORDER,
         cache_cold=cache_cold,
         opp_sort=opp_sort,
         opp_limit=opp_limit,
@@ -192,6 +327,7 @@ def _render_production_opportunities(hub, opp_sort, opp_limit, shopping_list=Non
         actual_install_cost=None,
         result=None,
         potential_inventions=None,
+        pi_band_counts=[],
         pi_sort="net_margin_pct",
         pi_limit=_app.OPPORTUNITIES_DEFAULT_LIMIT,
         install_cost_overrides={},
@@ -218,7 +354,8 @@ def _render_production_opportunities(hub, opp_sort, opp_limit, shopping_list=Non
 
 
 def _render_production_potential_inventions(hub, pi_sort, pi_limit, install_cost_overrides=None,
-                                              pi_shopping_list=None, compare_hub=None, error=None):
+                                              pi_shopping_list=None, compare_hub=None, error=None,
+                                              plan_notice=None):
     """
     Shared render for the Production page's "Potential Inventions" tab --
     same "sort/limit over a shared-cache-backed scan" shape as
@@ -266,18 +403,9 @@ def _render_production_potential_inventions(hub, pi_sort, pi_limit, install_cost
     exclude_abyssal = _app.is_abyssal_excluded()
     characters, selected_character_id, selected_character_name = _production_character_context()
 
-    potential_inventions = industry_calculator.scan_potential_inventions(
-        hub, install_cost_overrides=install_cost_overrides, character_id=selected_character_id)
+    potential_inventions, pi_band_counts, pi_limit = _ranked_potential_inventions(
+        hub, pi_sort, pi_limit, selected_character_id, install_cost_overrides)
     cache_cold = potential_inventions is None
-    if potential_inventions is not None:
-        potential_inventions = sorted(potential_inventions, key=lambda o: o[pi_sort], reverse=True)
-        if pi_limit != "all":
-            try:
-                limit_value = max(1, int(pi_limit))
-            except (TypeError, ValueError):
-                limit_value = int(_app.OPPORTUNITIES_DEFAULT_LIMIT)
-                pi_limit = _app.OPPORTUNITIES_DEFAULT_LIMIT
-            potential_inventions = potential_inventions[:limit_value]
 
     warm_status = _app.OPPORTUNITIES_WARM_JOB.status_only()
 
@@ -290,6 +418,7 @@ def _render_production_potential_inventions(hub, pi_sort, pi_limit, install_cost
         activity="potential_inventions",
         job_slots=_get_job_slots_for_active_characters(selected_character_id),
         opportunities=None,
+        opportunity_band_counts=[],
         cache_cold=cache_cold,
         opp_sort="net_margin_pct",
         opp_limit=_app.OPPORTUNITIES_DEFAULT_LIMIT,
@@ -307,6 +436,8 @@ def _render_production_potential_inventions(hub, pi_sort, pi_limit, install_cost
         actual_install_cost=None,
         result=None,
         potential_inventions=potential_inventions,
+        pi_band_counts=pi_band_counts,
+        plan_notice=plan_notice,
         pi_sort=pi_sort,
         pi_limit=pi_limit,
         install_cost_overrides=install_cost_overrides,
@@ -440,6 +571,7 @@ def _render_production_buildable(selected_location_id, error=None):
         activity="buildable",
         job_slots=_get_job_slots_for_active_characters(selected_character_id),
         opportunities=None,
+        opportunity_band_counts=[],
         cache_cold=False,
         opp_sort="net_margin_pct",
         opp_limit=_app.OPPORTUNITIES_DEFAULT_LIMIT,
@@ -457,6 +589,7 @@ def _render_production_buildable(selected_location_id, error=None):
         actual_install_cost=None,
         result=None,
         potential_inventions=None,
+        pi_band_counts=[],
         pi_sort="net_margin_pct",
         pi_limit=_app.OPPORTUNITIES_DEFAULT_LIMIT,
         install_cost_overrides={},
@@ -500,6 +633,7 @@ def _production_context_defaults(**overrides):
         "selected_hub": _app.get_default_hub(),
         "job_slots": None,
         "opportunities": None,
+        "opportunity_band_counts": [],
         "cache_cold": False,
         "opp_sort": "net_margin_pct",
         "opp_limit": _app.OPPORTUNITIES_DEFAULT_LIMIT,
@@ -517,6 +651,7 @@ def _production_context_defaults(**overrides):
         "actual_install_cost": None,
         "result": None,
         "potential_inventions": None,
+        "pi_band_counts": [],
         "pi_sort": "net_margin_pct",
         "pi_limit": _app.OPPORTUNITIES_DEFAULT_LIMIT,
         "install_cost_overrides": {},
@@ -535,10 +670,146 @@ def _production_context_defaults(**overrides):
         "subtract_committed": db.is_subtract_committed_enabled(),
         "material_buying": None,
         "material_window_days": 30,
+        "lp_result": None,
+        "lp_corporations": [],
+        "selected_lp_corporation_id": None,
+        "selected_lp_corporation_name": None,
+        "lp_isk_rate": None,
+        "lp_ranked_scan": False,
         "error": None,
     }
     context.update(overrides)
     return context
+
+
+@_app.app.route("/production/lp_corporations/refresh", methods=["POST"])
+def production_lp_corporations_refresh():
+    """
+    Re-fetch the list of NPC corporations that run loyalty stores.
+
+    ESI has no endpoint for this at all -- /loyalty/stores/ needs an id
+    you must already know -- so the list comes from Fuzzwork and is
+    stored. A failure here must leave the stored list alone rather than
+    blanking a working picker, which is why sync_corporations raises
+    instead of returning an empty list.
+    """
+    import lp_store
+
+    try:
+        lp_store.sync_corporations()
+    except Exception:
+        # Reported on the page rather than as a 500: the stored list is
+        # still usable and the user is mid-task.
+        return redirect("/production?activity=lp_store&lp_refresh_failed=1")
+    return redirect("/production?activity=lp_store")
+
+
+@_app.app.route("/production/lp_runs", methods=["POST"])
+def production_lp_runs():
+    """
+    Record how many runs one loyalty-store offer's blueprint copy grants.
+
+    PER OFFER. A store sells the same blueprint as several offers at
+    different LP prices granting different run counts, so one figure per
+    blueprint would misprice all but one of them.
+
+    The blueprint type is resolved from the live store rather than taken
+    from the form. It is already published, and a type id accepted from
+    a posted field is a number nothing has checked -- it would write a
+    run count against whatever blueprint that id happened to name.
+    """
+    import lp_store
+
+    # The HUB has to survive the round trip. Redirecting without it
+    # sends the user back to the app's DEFAULT hub, which on this
+    # machine is not the one they were looking at -- so saving a run
+    # count silently re-priced the whole store somewhere else.
+    hub = request.form.get("hub") or _app.get_default_hub()
+    if hub not in TRADE_HUBS:
+        hub = _app.get_default_hub()
+
+    try:
+        corporation_id = int(request.form.get("lp_corporation_id") or 0)
+        offer_id = int(request.form.get("offer_id") or 0)
+        runs = int(request.form.get("runs") or 0)
+        me = int(request.form.get("material_efficiency") or 0)
+    except (TypeError, ValueError):
+        return redirect(f"/production?activity=lp_store&hub={hub}&lp_runs_error=1")
+
+    try:
+        offers = lp_store.describe_blueprint_offers(corporation_id)
+        match = next((o for o in offers if o["offer_id"] == offer_id), None)
+        if match is None:
+            return redirect(f"/production?activity=lp_store&hub={hub}"
+                            f"&lp_corporation_id={corporation_id}&lp_runs_error=1")
+        db.set_lp_offer_runs(corporation_id, offer_id, match["type_id"], runs, me)
+    except Exception:
+        return redirect(f"/production?activity=lp_store&hub={hub}"
+                        f"&lp_corporation_id={corporation_id}&lp_runs_error=1")
+
+    # Straight back to a ranked view: the whole point of recording the
+    # runs is to see the offer ranked, and making the user press the
+    # button again would be a step with no decision in it.
+    return redirect(f"/production?activity=lp_store&hub={hub}"
+                    f"&lp_corporation_id={corporation_id}&rank=1")
+
+
+def _render_production_lp_store(hub, corporation_id, run_scan):
+    """
+    "Which loyalty-store offer is actually worth buying?" (the maintainer,
+    2026-11-26).
+
+    BUTTON, THEN RENDER. Ranking a store prices every offer -- around
+    320 for Federation Navy -- and where the shared hub snapshot is cold
+    that is a live ESI call each. Seconds, not milliseconds. Doing that
+    on navigation would make the tab feel broken and would fire the
+    whole scan again every time the hub dropdown changed, so the page
+    loads with a picker and ranks only when asked. Same bargain as the
+    Calculate buttons elsewhere on this page.
+
+    Best-effort, like the material-buying tab: a store that fails to
+    rank costs its own table and an error line, not the page.
+    """
+    import lp_store
+
+    corporations = db.list_lp_corporations()
+    selected_name = None
+    if corporation_id is not None:
+        match = next((c for c in corporations
+                      if c["corporation_id"] == corporation_id), None)
+        selected_name = match["name"] if match else None
+
+    result, error = None, None
+    if run_scan and corporation_id is not None:
+        try:
+            result = lp_store.evaluate_offers(corporation_id, hub)
+        except Exception as exc:
+            error = f"Could not rank that store: {type(exc).__name__}: {exc}"
+
+    characters, selected_character_id, selected_character_name = \
+        _production_character_context()
+
+    return render_template(
+        "production.html",
+        **_production_context_defaults(
+            activity="lp_store",
+            selected_hub=hub,
+            job_slots=_get_job_slots_for_active_characters(selected_character_id),
+            production_characters=characters,
+            selected_production_character_id=selected_character_id,
+            selected_production_character_name=selected_character_name,
+            corp_sync_health=_corp_sync_health_context(selected_character_id),
+            lp_result=result,
+            lp_corporations=corporations,
+            selected_lp_corporation_id=corporation_id,
+            selected_lp_corporation_name=selected_name,
+            # Read here rather than in the template so the page and the
+            # ranking are judged against the same number even if the
+            # setting changed between them.
+            lp_isk_rate=db.get_lp_isk_rate(),
+            lp_ranked_scan=bool(run_scan and corporation_id is not None),
+            error=error,
+        ))
 
 
 def _render_production_material_buying(hub, window_days):
@@ -682,6 +953,14 @@ def production():
         except (TypeError, ValueError):
             window_days = 30
         return _render_production_material_buying(hub, max(1, min(365, window_days)))
+    if activity == "lp_store":
+        corporation_id = request.args.get("lp_corporation_id", type=int)
+        # The scan runs only on an explicit ask. "rank" is set by the
+        # button, so changing the hub or the corporation re-renders the
+        # picker without spending seconds of ESI calls on a store the
+        # user may not have meant to select.
+        run_scan = request.args.get("rank") == "1"
+        return _render_production_lp_store(hub, corporation_id, run_scan)
     if activity not in _app.PRODUCTION_ACTIVITIES:
         activity = "manufacturing"
     activity_id = _app.PRODUCTION_ACTIVITIES[activity]
@@ -771,11 +1050,13 @@ def production():
         actual_install_cost=actual_install_cost,
         result=result,
         potential_inventions=None,
+        pi_band_counts=[],
         pi_sort="net_margin_pct",
         pi_limit=_app.OPPORTUNITIES_DEFAULT_LIMIT,
         install_cost_overrides={},
         pi_shopping_list=None,
         opportunities=None,
+        opportunity_band_counts=[],
         cache_cold=False,
         opp_sort="net_margin_pct",
         opp_limit=_app.OPPORTUNITIES_DEFAULT_LIMIT,
@@ -915,6 +1196,142 @@ def production_shopping_list():
         hub, opp_sort, opp_limit, shopping_list=shopping_list, error=error, compare_hub=compare_hub)
 
 
+@_app.app.route("/production/opportunities/fetch_history", methods=["POST"])
+def production_opportunities_fetch_history():
+    """
+    Fill in the sales history behind the "Not checked" band, for the rows
+    currently on screen only, then re-render so they re-band.
+
+    WHY THIS IS A BUTTON AND NOT PART OF THE SCAN. The scan reads stored
+    history only (standing_orders.sellability -> daily_volume_detail ->
+    peek_history), so it can run over every owned blueprint without
+    becoming an ESI burst -- the same discipline the rest of this scanner
+    already follows for order books. The cost is that a cold history cache
+    bands everything "not checked", and the only honest way out is to go
+    and ask. Asking is what spends ESI's error budget, so the user starts
+    it deliberately and it stops itself.
+
+    BOUNDED THREE WAYS:
+      * only the not-checked rows the page is currently showing, so the
+        "Show" setting caps the work the same way it caps the table;
+      * MAX_HISTORY_FETCH as a hard ceiling regardless of that;
+      * the error budget, re-read after every item. ESI answers HTTP 420
+        on EVERY endpoint once an app overruns 100 errors in 60 seconds,
+        so a bulk loop that spends the budget doesn't just fail itself, it
+        takes the rest of the app down with it for the remainder of the
+        window. Stopping at ERROR_BUDGET_FLOOR leaves headroom for
+        whatever else is mid-flight.
+
+    Partial completion is a normal outcome, not an error, and the notice
+    says exactly how far it got: a run that stopped early has told the
+    truth about some rows and left the others honestly unmeasured, which
+    is the whole point of keeping those two states apart.
+    """
+    MAX_HISTORY_FETCH = 200
+
+    hub = request.form.get("hub", _app.get_default_hub())
+    if hub not in TRADE_HUBS:
+        hub = _app.get_default_hub()
+    _characters, selected_character_id, _name = _production_character_context()
+
+    # ONE ROUTE FOR BOTH TABS. Opportunities and Potential Inventions have
+    # the same gap for the same reason and the budget arithmetic below is
+    # the delicate part, so `tab` selects which ranked set to read rather
+    # than there being a second copy of this loop to keep in step.
+    tab = request.form.get("tab", "opportunities")
+    if tab == "potential_inventions":
+        pi_sort = request.form.get("pi_sort", "net_margin_pct")
+        if pi_sort not in _app.OPPORTUNITIES_SORT_FIELDS:
+            pi_sort = "net_margin_pct"
+        pi_limit = request.form.get("pi_limit", _app.OPPORTUNITIES_DEFAULT_LIMIT)
+        # install_cost_overrides deliberately not carried through: they
+        # change cost figures, never which rows exist or which band they
+        # land in, and this route only needs the row set.
+        rows, _counts, pi_limit = _ranked_potential_inventions(
+            hub, pi_sort, pi_limit, selected_character_id)
+
+        def _again(**kw):
+            return _render_production_potential_inventions(hub, pi_sort, pi_limit, **kw)
+    else:
+        opp_sort = request.form.get("opp_sort", "net_margin_pct")
+        if opp_sort not in _app.OPPORTUNITIES_SORT_FIELDS:
+            opp_sort = "net_margin_pct"
+        opp_limit = request.form.get("opp_limit", _app.OPPORTUNITIES_DEFAULT_LIMIT)
+        rows, _counts, opp_limit = _ranked_opportunities(
+            hub, opp_sort, opp_limit, selected_character_id)
+
+        def _again(**kw):
+            return _render_production_opportunities(hub, opp_sort, opp_limit, **kw)
+
+    if rows is None:
+        return _again(
+            error="The market snapshot is cold, so there are no rows to fetch history for yet. "
+                  "Warm it first, then try again.")
+
+    region_id = market_universe.HUBS.get(hub)
+    if region_id is None:
+        # Can't happen via the UI (hub is validated against TRADE_HUBS
+        # above) but it is the difference between a clear message and a
+        # stack trace if a hub is ever added to one map and not the other
+        # -- the exact half-added-hub failure market_universe.TRADE_HUB_IDS
+        # exists to prevent.
+        return _again(
+            error=f"No region is recorded for {hub}, so its sales history can't be looked up.")
+
+    # Deduplicated: two blueprints can make the same product, and asking
+    # ESI the same question twice would spend budget for nothing.
+    wanted = []
+    for row in rows:
+        if row.get("sellability") != standing_orders.SELLABILITY_UNCHECKED:
+            continue
+        if row["product_type_id"] not in wanted:
+            wanted.append(row["product_type_id"])
+
+    if not wanted:
+        return _again(
+            plan_notice="Nothing to fetch -- every row on screen already has its sales history.")
+
+    capped_at_ceiling = len(wanted) > MAX_HISTORY_FETCH
+    wanted = wanted[:MAX_HISTORY_FETCH]
+
+    fetched = 0
+    failed = 0
+    stopped_on_budget = False
+    for type_id in wanted:
+        budget = esi_client.error_budget()
+        if budget.get("remain") is not None and budget["remain"] <= esi_client.ERROR_BUDGET_FLOOR:
+            stopped_on_budget = True
+            break
+        try:
+            market_history.get_history(region_id, type_id, days=standing_orders.VOLUME_WINDOW_DAYS)
+            fetched += 1
+        except requests.RequestException:
+            # Narrow on purpose: a network or HTTP failure is this loop's
+            # expected failure and is counted. Anything else is a bug in
+            # the code and must not be swallowed into a cheerful "3 of 40
+            # fetched" -- see diagnose_blueprint's --find-hub, where a
+            # broad except reported a NameError as a missing hub name and
+            # cost an afternoon.
+            failed += 1
+
+    parts = []
+    if fetched:
+        parts.append(f"Fetched sales history for {fetched} "
+                     f"{'item' if fetched == 1 else 'items'}.")
+    if failed:
+        parts.append(f"{failed} could not be fetched (network or ESI error); "
+                     "those stay in Not checked.")
+    if stopped_on_budget:
+        parts.append("Stopped early to stay inside ESI's error budget -- run it again in a minute "
+                     "to continue.")
+    if capped_at_ceiling:
+        parts.append(f"Capped at {MAX_HISTORY_FETCH} items per run.")
+    if not parts:
+        parts.append("Nothing was fetched.")
+
+    return _again(plan_notice=" ".join(parts))
+
+
 @_app.app.route("/production/shopping_list/plan", methods=["POST"])
 def production_shopping_list_to_plan():
     """
@@ -995,6 +1412,101 @@ def production_shopping_list_to_plan():
         hub, opp_sort, opp_limit, shopping_list=shopping_list,
         compare_hub=compare_hub, error=list_error,
         plan_notice=" ".join(parts))
+
+
+@_app.app.route("/production/potential_inventions/recost", methods=["POST"])
+def production_potential_inventions_recost():
+    """
+    Recost ONE Potential Inventions row for a typed install cost, as
+    JSON, so the page can update in place instead of reloading.
+
+    The maintainer, 2026-11-25: "I was expecting the total to update when I tabbed
+    ... Why does it require a separate load?" It didn't need to; the
+    overrides were wired as a plain GET form, which reloaded the page
+    and threw away his ticked rows and the shopping list with them.
+
+    WHY THIS CALLS THE WHOLE SCAN rather than recomputing one row
+    directly: an install cost does not simply add to a total. It feeds
+    the invention AMORTISATION -- divided by the success chance, so it
+    carries the cost of failed attempts -- which then composes with the
+    T2 manufacturing cost and drives margin and net margin. Reproducing
+    that chain here, or worse in JavaScript, would be a second
+    implementation of the same money arithmetic, drifting from this one
+    the first time either changes and showing wrong ISK silently. This
+    app has paid for that mistake more than once.
+
+    So it reuses scan_potential_inventions with a one-entry override
+    dict and picks the matching row out. That is exactly what the
+    existing "Apply install cost overrides" button already does on the
+    server, minus rendering the entire Production page -- so it can only
+    be faster than the thing it replaces.
+
+    Every figure is returned PRE-FORMATTED, for the same reason: the
+    template's "{:,.2f}" and "{:+.1f}%" would otherwise be reimplemented
+    in JavaScript and drift in their own smaller way.
+    """
+    try:
+        type_id = int(request.json.get("type_id"))
+    except (TypeError, ValueError, AttributeError):
+        return jsonify({"error": "bad type_id"}), 400
+
+    raw = request.json.get("install_cost")
+    override = None
+    if raw not in (None, ""):
+        try:
+            override = float(raw)
+        except (TypeError, ValueError):
+            return jsonify({"error": "install cost must be a number"}), 400
+        if override < 0:
+            return jsonify({"error": "install cost can't be negative"}), 400
+
+    hub = request.json.get("hub") or _app.get_default_hub()
+    if hub not in TRADE_HUBS:
+        hub = _app.get_default_hub()
+    _characters, selected_character_id, _name = _production_character_context()
+
+    try:
+        rows = industry_calculator.scan_potential_inventions(
+            hub,
+            install_cost_overrides=({type_id: override} if override is not None else {}),
+            character_id=selected_character_id)
+    except Exception as exc:
+        return jsonify({"error": f"couldn't recost: {exc}"}), 500
+
+    # None means the shared hub cache has gone cold since the table was
+    # drawn. Reported rather than rendered as zeros -- a row that
+    # silently reads 0.00 ISK is worse than one that says it can't say.
+    if rows is None:
+        return jsonify({"error": "market cache is cold -- reload the page"}), 503
+
+    row = next((r for r in rows if r["source_blueprint_type_id"] == type_id), None)
+    if row is None:
+        # It was priceable a moment ago and isn't now (a material lost
+        # its price, the product stopped being liquid). Saying so beats
+        # leaving the old number on screen looking current.
+        return jsonify({"error": "this row can no longer be priced"}), 404
+
+    return jsonify({
+        "invention_cost": f"{row['invention_cost']:,.2f}",
+        "is_override": bool(row.get("invention_install_cost_is_override")),
+        # The marker TEXT comes from here rather than being a literal in
+        # the page's script. Partly for the same one-place-for-formatting
+        # reason as the figures above, and partly because a literal
+        # "(override)" sitting in the JavaScript appears in the rendered
+        # HTML of every page -- which broke
+        # test_invention_install_override_route's check that no row shows
+        # the marker when nothing is overridden. The test was right.
+        "override_tag": " (override)" if row.get("invention_install_cost_is_override") else "",
+        "manufacturing_cost": f"{row['manufacturing_material_cost'] + row['manufacturing_install_cost']:,.2f}",
+        "total_build_cost": f"{row['total_build_cost']:,.2f}",
+        "total_revenue": f"{row['total_revenue']:,.2f}",
+        "net_margin": f"{row['net_margin']:,.2f}",
+        "margin": f"{row['margin']:,.2f}",
+        "net_margin_pct": f"{row['net_margin_pct']:+.1f}%",
+        "margin_pct": f"{row['margin_pct']:+.1f}%",
+        "net_margin_good": row["net_margin"] >= 0,
+        "net_margin_pct_good": row["net_margin_pct"] >= 0,
+    })
 
 
 @_app.app.route("/production/potential_inventions/shopping_list", methods=["POST"])

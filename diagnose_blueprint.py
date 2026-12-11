@@ -32,6 +32,21 @@ rewards, prices and collateral are your own money, and a courier
 contract's endpoints say where you move goods. It prints them because
 that is the whole question being asked. Think before pasting this one.
 
+--find-hub (added 2026-11-30) looks up the region, system and station
+ids a trade hub needs. Public universe data only, safe to paste.
+
+--contracts-scan and --copy-price (added 2026-11-27) read EVERYONE's
+public contracts to learn what blueprint copies sell for, so they print
+no personal data and are safe to paste.
+
+--lp-detail and --lp-runs (added 2026-11-26) are safe to paste: the
+first lists what ESI publishes about a store's blueprint offers, the
+second records how many runs one offer grants.
+
+--lp (added 2026-11-26) ranks a loyalty-point store's offers by ISK per
+LP. It prints prospective profit on purchases you might make, so treat
+it like --contracts rather than the safe-to-paste modes.
+
 --standing (added 2026-10-30) is the second exception and a milder one:
 it prints PUBLIC market prices from the hub order book -- the same
 numbers anyone can read in-game -- plus item names and the distribution
@@ -1863,6 +1878,626 @@ def standing_screen(hub_name="Jita", isk_budget=None):
               f"{str(r['buy_order_count']) + '/' + str(r['sell_order_count']):>12}")
 
 
+def lp_store_report(*args):
+    """
+    Rank one NPC corporation's loyalty-point offers by ISK per LP.
+
+        python diagnose_blueprint.py --lp Federation Navy
+        python diagnose_blueprint.py --lp 1000120
+        python diagnose_blueprint.py --lp            (lists the corporations)
+
+    ISK PER LP, not margin. Margin ranks by how efficiently ISK is used,
+    and ISK is not what is scarce when spending a loyalty balance. A
+    high-margin offer costing 50,000 LP can be a far worse use of points
+    than a thin-margin one costing 3,000.
+
+    Offers whose blueprint run count isn't recorded are listed but NOT
+    ranked. ESI doesn't publish how many runs a blueprint offer grants
+    and nor does any third-party source, so the number has to come from
+    Settings -> Bought blueprint copies. Assuming one run would be the
+    difference between a good buy and a bad one.
+
+    Prints real ISK figures for your own prospective purchases, so it
+    belongs with --standing and --contracts rather than the
+    safe-to-paste modes.
+    """
+    import lp_store
+
+    corps = db.list_lp_corporations()
+    if not corps:
+        print("No loyalty-store corporations known yet. Fetching the list...")
+        try:
+            count = lp_store.sync_corporations()
+        except Exception as exc:
+            print(f"  couldn't fetch it: {exc}")
+            print("  (the list comes from Fuzzwork -- ESI has no endpoint for it)")
+            return
+        print(f"  stored {count} corporations.")
+        corps = db.list_lp_corporations()
+
+    query = " ".join(args).strip()
+    if not query:
+        print(f"{len(corps)} corporations run loyalty stores. Name part or id, e.g.:")
+        for corp in corps[:15]:
+            print(f"  {corp['corporation_id']:<10} {corp['name']}")
+        if len(corps) > 15:
+            print(f"  ... and {len(corps) - 15} more")
+        return
+
+    if query.isdigit():
+        matches = [c for c in corps if c["corporation_id"] == int(query)]
+    else:
+        matches = [c for c in corps if query.lower() in c["name"].lower()]
+    if not matches:
+        print(f"Nothing matches {query!r}.")
+        return
+    if len(matches) > 1:
+        print(f"{query!r} matches {len(matches)} corporations -- be more specific:")
+        for corp in matches[:10]:
+            print(f"  {corp['corporation_id']:<10} {corp['name']}")
+        return
+
+    corp = matches[0]
+    hub = db.get_setting("default_hub") or "Jita"
+    print(f"{corp['name']} ({corp['corporation_id']}), priced at {hub}")
+    print("")
+
+    # No cold-cache bail-out. The shared snapshot lives in the running
+    # app's memory and a separate process like this one can never see
+    # it, so "warm the cache first" would be advice that cannot be
+    # followed. evaluate_offers fetches live prices instead; this just
+    # warns that it will take a moment.
+    print("Pricing live from ESI (this takes a few seconds)...")
+    result = lp_store.evaluate_offers(corp["corporation_id"], hub)
+    print("")
+
+    ranked = result["ranked"]
+    if ranked:
+        rate = result.get("lp_isk_rate") or 0
+        print(f"  Your configured LP value: {rate:,.0f} ISK per point.")
+        print(f"  An offer has to clear that to be worth spending points on.")
+        print("")
+        print(f"{'item':<28}{'ISK/LP':>9}{'profit':>14}{'LP':>9}"
+              f"{'runs':>5}{'route':>14}{'sells?':>18}{'offer':>8}")
+        for row in ranked:
+            # best_profit, not profit: the figure has to match the route
+            # named beside it, or the row contradicts itself.
+            print(f"  {row['name'][:26]:<28}{row['isk_per_lp']:>7,.0f}"
+                  f"{row['best_profit']:>14,.0f}{row['lp_cost']:>9,}"
+                  f"{str(row['runs_per_copy'] or '-'):>5}{row['route']:>14}"
+                  f"{row.get('liquidity') or '?':>18}{row['offer_id']:>8}"
+                  + ("  BEATS YOUR LP RATE"
+                     if row["beats_lp_rate"] and row.get("liquidity") == "trades"
+                     else ""))
+        # THE LIQUIDITY CAVEAT, next to the rows it applies to. A huge
+        # ISK/LP on a 5,000-unit lot of something that trades 50 a day is
+        # the single most inviting trap on this screen: the arithmetic is
+        # right and the trade is not available. The profit is not
+        # discounted for it -- a guess at slippage would be a worse
+        # number -- so the caveat has to be stated instead.
+        slow = [r for r in ranked
+                if r.get("days_of_volume") and r["days_of_volume"] > 1]
+        unknown = [r for r in ranked
+                   if r.get("route") == "sell it on" and r.get("daily_volume") is None]
+        if slow or unknown:
+            print("")
+            print("  How long the lot would take to shift, at recent traded volume:")
+            for r in slow:
+                print(f"    {r['name'][:34]:<36}{r['units']:>8,} units"
+                      f"  ~{r['days_of_volume']:,.0f} days")
+            for r in unknown:
+                print(f"    {r['name'][:34]:<36}{r['units']:>8,} units"
+                      "  no traded history -- unknown")
+            print("  The profit above is not discounted for this. Selling into a")
+            print("  thin book is slower and cheaper than the top ask suggests.")
+
+        counts = result.get("liquidity_counts") or {}
+        if counts.get("no recorded sales") or counts.get("not checked"):
+            print("")
+            print("  Rows are grouped by whether the item actually SELLS, then by")
+            print("  ISK/LP within each group. ISK per LP is worked out from the")
+            print("  cheapest sell order, and that order exists whether or not")
+            print("  anybody ever buys at it -- so without this the offers that")
+            print("  look best are the ones nobody wants.")
+            if counts.get("trades"):
+                print(f"    trades            {counts['trades']:>4}  "
+                      "recorded sales -- act on these")
+            if counts.get("not checked"):
+                print(f"    not checked       {counts['not checked']:>4}  "
+                      "no sales history stored; nobody has looked")
+            if counts.get("no recorded sales"):
+                print(f"    no recorded sales {counts['no recorded sales']:>4}  "
+                      "history IS stored and nothing moved")
+
+        if not result.get("any_beats_rate"):
+            print("")
+            if result.get("any_beats_rate_unverified"):
+                print(f"  NOTHING WITH RECORDED SALES CLEARS {rate:,.0f} ISK/LP.")
+                print("  Some unchecked rows do clear it on paper. That is not a")
+                print("  yes and not a no -- their items have no sales history")
+                print("  stored, so nobody has established they sell at all.")
+            else:
+                best = ranked[0]
+                print(f"  NOTHING HERE CLEARS {rate:,.0f} ISK/LP. The best is "
+                      f"{best['isk_per_lp']:,.0f}, which is")
+                print(f"  {best['isk_per_lp'] / rate * 100:.0f}% of what you say a "
+                      "point is worth. Ranking tells you which of")
+                print("  these is least bad; it does not make any of them a good buy.")
+        if any(r["resale_price"] is None for r in ranked):
+            missing = sum(1 for r in ranked if r["resale_price"] is None)
+            print("")
+            print(f"  {missing} of these have no contract observation for the copy,")
+            print("  so only the build route was costed. Run --contracts-scan to")
+            print("  fill that in; until then 'build it' may just mean 'the only")
+            print("  route anyone has priced'.")
+    else:
+        print("Nothing could be ranked.")
+    print("")
+
+    if result["unrankable"]:
+        print(f"Not ranked ({len(result['unrankable'])}) -- shown because an offer missing")
+        print("from a ranked list looks exactly like one that isn't worth buying:")
+        for row in result["unrankable"][:15]:
+            print(f"  {row['name'][:36]:<38}{row['lp_cost']:>8,} LP  {row['reason']}")
+        if len(result["unrankable"]) > 15:
+            print(f"  ... and {len(result['unrankable']) - 15} more")
+        print("")
+
+    print(f"{result['skipped']} offer(s) weren't manufacturable blueprints at all.")
+
+
+def find_hub(*args):
+    """
+    The three ids a trade hub needs, looked up from ESI by name.
+
+        python diagnose_blueprint.py --find-hub Intaki
+
+    A hub needs a REGION id (market orders), a SOLAR SYSTEM id (industry
+    cost indices) and a STATION id (station trading, and filtering
+    prices to the hub's own station). Typing those in from memory is how
+    a hub gets added wrong, and the station one does not fail loudly:
+    industry_calculator.pricing._sell_orders_at_hub_station falls open
+    when a hub has no station id and prices against the whole region
+    instead. So they are read from the game.
+
+    Lists every station in the system rather than picking one, because
+    which station is "the hub" is a judgement -- several systems have
+    more than one, and the busy one is not always the obvious one.
+
+    All public endpoints: no token, no scope. Prints nothing personal.
+    """
+    # Imported HERE, like the other diagnostics in this file import
+    # lp_store and public_contracts. It was missing entirely on the
+    # first version, and the broad `except Exception` below turned the
+    # resulting NameError into "Couldn't resolve 'Intaki'" -- a
+    # programming error wearing the costume of a lookup failure. The
+    # except is now narrowed to network errors for exactly that reason.
+    import esi_client
+    import requests as _requests
+
+    query = " ".join(args).strip()
+    if not query:
+        print("Usage: --find-hub <system name>")
+        return
+
+    try:
+        resolved = esi_client.resolve_universe_ids([query])
+    except _requests.RequestException as exc:
+        print(f"Couldn't reach ESI to resolve {query!r}: {exc}")
+        return
+
+    systems = resolved.get("systems") or []
+    if not systems:
+        print(f"ESI knows no solar system called {query!r}.")
+        other = {k: v for k, v in resolved.items() if v and k != "systems"}
+        if other:
+            print(f"  It does match: {', '.join(other)}")
+            print("  A hub has to be named by its SOLAR SYSTEM.")
+        return
+    if len(systems) > 1:
+        print(f"{query!r} matches {len(systems)} systems -- be more specific:")
+        for sysrec in systems[:10]:
+            print(f"  {sysrec['id']:<12}{sysrec['name']}")
+        return
+
+    system_id = systems[0]["id"]
+    system_name = systems[0]["name"]
+    try:
+        system = esi_client.fetch_universe_system(system_id)
+        constellation = esi_client.fetch_universe_constellation(
+            system["constellation_id"])
+    except _requests.RequestException as exc:
+        print(f"Resolved the system but not its region: {exc}")
+        return
+
+    region_id = constellation["region_id"]
+    print(f"{system_name}")
+    print(f"  system id  {system_id}")
+    print(f"  region id  {region_id}   (constellation {constellation.get('name')})")
+    security = system.get("security_status")
+    if security is not None:
+        print(f"  security   {security:.2f}")
+    print("")
+
+    station_ids = system.get("stations") or []
+    if not station_ids:
+        print("  NO NPC STATIONS in this system.")
+        print("  Station trading and hub-station price filtering both need one,")
+        print("  so this system cannot be a trade hub as this app defines one.")
+        return
+
+    print(f"  {len(station_ids)} NPC station(s) -- pick the one you trade at:")
+    for station_id in station_ids:
+        try:
+            station = esi_client.fetch_universe_station(station_id)
+            print(f"    {station_id:<12}{station.get('name')}")
+        except _requests.RequestException as exc:
+            # One station's name failing must not cost the other rows:
+            # the ID is what gets copied into TRADE_HUB_IDS, and it is
+            # already in hand.
+            print(f"    {station_id:<12}(couldn't fetch its name: {exc})")
+    print("")
+    print("  To add it, market_universe.TRADE_HUB_IDS needs one entry:")
+    print(f'    "{system_name}": {{"region": {region_id}, '
+          f'"system": {system_id}, "station": <chosen station id>}},')
+    print("  That one entry feeds all three maps -- there is nowhere else to")
+    print("  add it, which is the point.")
+
+
+def contracts_scan(*args):
+    """
+    Read public contracts to learn what blueprint COPIES sell for.
+
+        python diagnose_blueprint.py --contracts-scan           (Jita)
+        python diagnose_blueprint.py --contracts-scan Amarr
+        python diagnose_blueprint.py --contracts-scan Jita 1000  (bigger budget)
+
+    Copies can only be sold by contract, so the contract market is the
+    only place a copy's resale value exists. This populates it.
+
+    THE FIRST RUN IS THE EXPENSIVE ONE. A trade hub has tens of
+    thousands of public contracts and reading a contract's contents is
+    one call each -- but a blueprint is 0.01 m3 and the region list
+    publishes volume, so only contracts that could hold a lone blueprint
+    are read. Contents never change once a contract exists, so later
+    runs only pay for contracts that have appeared since. Run it again
+    while it says there is more to read.
+
+    Spends ESI calls on everyone's contracts, not yours, so it prints no
+    personal data and is safe to paste.
+    """
+    import public_contracts
+
+    hub = (args[0] if args else "Jita")
+    region_id = public_contracts.REGION_IDS.get(hub)
+    if region_id is None:
+        if hub.isdigit():
+            region_id = int(hub)
+        else:
+            print(f"Don't know a region for {hub!r}. "
+                  f"Known: {', '.join(public_contracts.REGION_IDS)}")
+            return
+    limit = public_contracts.DEFAULT_SCAN_LIMIT
+    if len(args) > 1:
+        try:
+            limit = int(args[1])
+        except ValueError:
+            print("The budget must be a whole number of contracts.")
+            return
+
+    print(f"Scanning public contracts in region {region_id} ({hub})...")
+    try:
+        result = public_contracts.sync_region(
+            region_id, limit=limit, progress=lambda m: print(f"  {m}"))
+    except Exception as exc:
+        print(f"  the scan failed: {exc}")
+        return
+
+    print("")
+    print(f"  read the contents of {result['items_read']:,} contract(s)")
+    print(f"  {result['copies_found']:,} blueprint copy/copies found in them")
+    if result["expired"]:
+        print(f"  {result['expired']:,} had finished or expired mid-scan "
+              "(normal; they won't be asked about again)")
+    if result["failed"]:
+        print(f"  {result['failed']:,} failed and will be retried next run")
+
+    if result.get("stopped_early") == "error_limited":
+        print("")
+        print("  STOPPED: ESI error limited this app (HTTP 420). Every ESI")
+        print("  call is blocked until the window resets -- including the app's")
+        wait = result.get("error_budget_reset_in")
+        if wait:
+            print(f"  own. Wait about {wait:.0f}s, then run this again.")
+        else:
+            print("  own. Wait a minute, then run this again.")
+        print("  What was read before the stop has been kept.")
+    elif result.get("stopped_early") == "error_budget_low":
+        print("")
+        remain = result.get("error_budget_remain")
+        print(f"  STOPPED EARLY: only {remain} ESI errors left in this window,")
+        print("  so the scan stopped rather than risk blocking the whole app.")
+        wait = result.get("error_budget_reset_in")
+        if wait:
+            print(f"  Run it again in about {wait:.0f}s.")
+    elif result["more_to_read"]:
+        print("")
+        print("  There is more to read -- run this again to continue.")
+
+    status = db.public_contract_scan_status(
+        region_id, volume_ceiling=public_contracts.BLUEPRINT_VOLUME_CEILING)
+    print("")
+    # Candidates remaining, NOT total contracts: the region holds tens of
+    # thousands of contracts this scan will never open, and reporting
+    # that total made it look like the job had barely started.
+    print(f"  blueprint-sized contracts still to read: "
+          f"{status['candidates_remaining']:,}")
+    print(f"  blueprint copies on record: {status['blueprint_copies_seen']:,}")
+    print(f"  ({status['items_read']:,} contract(s) read so far, out of "
+          f"{status['contracts']:,} in the region)")
+
+
+def copy_price(*args):
+    """
+    What one blueprint copy is being asked for on contract.
+
+        python diagnose_blueprint.py --copy-price Vexor Navy Issue Blueprint 1
+
+    The trailing number is the run count, because a 1-run and a 10-run
+    copy of the same blueprint are different goods at different prices.
+    Only contracts holding NOTHING BUT that copy are counted -- a
+    contract's price describes its whole contents, so a copy bundled
+    with anything else, or one whose seller also wants items handed
+    over, tells you nothing about the copy alone.
+    """
+    import public_contracts
+
+    if len(args) < 2:
+        print("Usage: --copy-price <blueprint name> <runs>")
+        return
+    try:
+        runs = int(args[-1])
+    except ValueError:
+        print("Put the run count last: --copy-price <blueprint name> <runs>")
+        return
+    name = " ".join(args[:-1]).strip()
+
+    conn = db.get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT type_id, name FROM items WHERE name LIKE ? ORDER BY name",
+            (f"%{name}%",)).fetchall()
+    finally:
+        conn.close()
+    if not rows:
+        print(f"No item matches {name!r}.")
+        return
+    if len(rows) > 1:
+        exact = [r for r in rows if r[1].lower() == name.lower()]
+        if len(exact) != 1:
+            print(f"{name!r} matches {len(rows)} items -- be more specific:")
+            for r in rows[:10]:
+                print(f"  {r[1]}")
+            return
+        rows = exact
+
+    type_id, resolved = rows[0]
+    est = public_contracts.estimate_copy_price(type_id, runs)
+    if est is None:
+        print(f"No {runs}-run copy of {resolved} seen on contract.")
+        print("That is 'nobody has looked or nobody is selling', NOT 'worthless'")
+        print("-- run --contracts-scan first, and check it says nothing is left")
+        print("to read.")
+        return
+
+    print(f"{resolved}, {runs}-run copy")
+    print(f"  cheapest ask      {est['price']:>18,.2f}")
+    print(f"  median ask        {est['median']:>18,.2f}")
+    print(f"  spread            {est['low']:>18,.2f} to {est['high']:,.2f}")
+    print(f"  observations      {est['observations']:>18,}")
+    print("")
+    print("  The cheapest is the figure used, because to sell you have to beat")
+    print("  it. The contract listing broker fee is not subtracted anywhere.")
+
+
+def lp_store_why(*args):
+    """
+    Show the arithmetic behind one offer's ISK-per-LP figure.
+
+        python diagnose_blueprint.py --lp-why 1000120 4337
+
+    Exists because the first real run of --lp returned a loss on every
+    single offer, which is exactly the situation where a number is
+    useless without its working: a genuine bad deal and a pricing bug
+    look identical at one figure per row. This prints revenue, the fee,
+    every cost component and the materials driving the build cost, all
+    taken from the SAME pass that produced the ranking rather than
+    recomputed -- so what is shown cannot disagree with what was ranked.
+    """
+    import lp_store
+
+    if len(args) < 2:
+        print("Usage: --lp-why <corporation_id> <offer_id>")
+        return
+    try:
+        corporation_id, offer_id = int(args[0]), int(args[1])
+    except ValueError:
+        print("Corporation id and offer id must be whole numbers.")
+        return
+
+    hub = db.get_setting("default_hub") or "Jita"
+    print(f"Pricing live from ESI at {hub}...")
+    result = lp_store.evaluate_offers(corporation_id, hub)
+    row = next((r for r in result["ranked"] if r["offer_id"] == offer_id), None)
+    if row is None:
+        blocked = next((u for u in result["unrankable"] if u["offer_id"] == offer_id), None)
+        if blocked:
+            print(f"Offer {offer_id} isn't ranked: {blocked['reason']}")
+        else:
+            print(f"Offer {offer_id} isn't a ranked blueprint offer here.")
+        return
+
+    b = row["breakdown"]
+    print("")
+    print(f"{row['name']}  (offer {offer_id})")
+    print(f"  {row['lp_cost']:,} LP, {row['runs_per_copy']} run(s) per copy at "
+          f"ME {row['material_efficiency']}, {row['quantity']} copy/copies")
+    print("")
+    print(f"  PRODUCT   {row['product_name']}")
+    print(f"    cheapest sell at {hub:<10}{b['sell_price']:>18,.2f}")
+    print(f"    x {b['units']} unit(s){'':<16}{b['revenue']:>18,.2f}")
+    print(f"    less sell fees ({b['sell_fee_rate'] * 100:.2f}%){'':<5}"
+          f"{b['net_revenue'] - b['revenue']:>18,.2f}")
+    print(f"    net revenue{'':<20}{b['net_revenue']:>18,.2f}")
+    print("")
+    print("  COSTS")
+    print(f"    materials{'':<22}{b['material_cost']:>18,.2f}")
+    print(f"    install (job fees){'':<13}{b['install_cost']:>18,.2f}")
+    if b["isk_cost"]:
+        print(f"    ISK paid to the store{'':<10}{b['isk_cost']:>18,.2f}")
+    if b["required_cost"]:
+        print(f"    items turned in{'':<16}{b['required_cost']:>18,.2f}")
+    print(f"    total{'':<26}{b['total_cost']:>18,.2f}")
+    print("")
+    print(f"  PROFIT{'':<25}{row['profit']:>18,.2f}")
+    print(f"  per LP spent{'':<19}{row['isk_per_lp']:>18,.2f}")
+    print("")
+
+    lines = sorted(b["material_line_items"],
+                   key=lambda m: m.get("line_cost") or 0, reverse=True)
+    if lines:
+        print("  BIGGEST MATERIALS")
+        for m in lines[:8]:
+            line_cost = m.get("line_cost") or 0
+            share = (line_cost / b["material_cost"] * 100) if b["material_cost"] else 0
+            name = m.get("name") or f"type_id {m.get('type_id')}"
+            # from_stock matters: a material priced off YOUR cost basis
+            # is not a figure the market can be checked against.
+            held = m.get("qty_from_cost_basis") or 0
+            note = f"  ({held:,} from your own stock)" if held else ""
+            print(f"    {name[:30]:<32}{line_cost:>16,.2f}  {share:>5.1f}%{note}")
+    print("")
+    print("  If the product's sell price looks wrong, that is the figure to")
+    print("  check first -- it is read from the cheapest sell order at the")
+    print("  hub station only, not region-wide, and not from history.")
+
+
+def lp_store_detail(*args):
+    """
+    What ESI publishes about each blueprint offer in one LP store.
+
+        python diagnose_blueprint.py --lp-detail Federation Navy
+
+    No prices, no profit -- just the fields that tell two same-named
+    offers apart, so it is safe to paste anywhere. Exists because the
+    same blueprint is sold as several offers granting different run
+    counts, some demanding items turned in alongside the LP.
+    """
+    import lp_store
+
+    corps = db.list_lp_corporations()
+    query = " ".join(args).strip()
+    if query.isdigit():
+        matches = [c for c in corps if c["corporation_id"] == int(query)]
+    else:
+        matches = [c for c in corps if query and query.lower() in c["name"].lower()]
+    if len(matches) != 1:
+        print(f"{query!r} matches {len(matches)} corporations. "
+              "Run --lp with no arguments to list them.")
+        return
+
+    corp = matches[0]
+    rows = lp_store.describe_blueprint_offers(corp["corporation_id"])
+    print(f"{corp['name']} ({corp['corporation_id']}): "
+          f"{len(rows)} blueprint offer(s)")
+    print("")
+
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(row["name"], []).append(row)
+
+    for name, group in grouped.items():
+        marker = "   <-- SAME BLUEPRINT, MULTIPLE OFFERS" if len(group) > 1 else ""
+        print(f"{name}{marker}")
+        for row in group:
+            runs = (f"{row['recorded_runs']} runs recorded"
+                    if row["recorded_runs"] else "RUNS NOT RECORDED")
+            print(f"    offer {row['offer_id']:<9}{row['lp_cost']:>9,} LP  "
+                  f"{row['isk_cost']:>14,.0f} ISK  qty {row['quantity']}  {runs}")
+            for req in row["required_items"]:
+                print(f"        turn in {req['quantity']:>6,} x {req['name']}")
+        print("")
+
+    missing = [r for r in rows if not r["recorded_runs"]]
+    if missing:
+        print(f"{len(missing)} offer(s) still need a run count. For each one:")
+        print(f"  python diagnose_blueprint.py --lp-runs {corp['corporation_id']} "
+              "<offer_id> <runs> [ME]")
+
+
+def lp_store_set_runs(*args):
+    """
+    Record how many runs one loyalty-store offer grants.
+
+        python diagnose_blueprint.py --lp-runs 1000120 123456 3
+        python diagnose_blueprint.py --lp-runs 1000120 123456 3 4   (ME 4)
+        python diagnose_blueprint.py --lp-runs                      (list what's recorded)
+
+    Per OFFER, not per blueprint: the same blueprint is sold as several
+    offers granting different run counts, so one figure per blueprint
+    would misprice all but one of them. Offer ids come from --lp or
+    --lp-detail.
+
+    ESI doesn't publish runs and nor does any third-party source, so
+    this number has to be read off the offer in game. It is the only
+    hand-entered figure the LP ranking needs -- LP and ISK prices are
+    read live from ESI every time, so they are never stale here.
+    """
+    if not args:
+        recorded = db.list_lp_offer_runs()
+        if not recorded:
+            print("Nothing recorded yet. Run --lp <corporation> to see which "
+                  "offers need a run count.")
+            return
+        print(f"{len(recorded)} offer(s) recorded:")
+        for row in recorded:
+            print(f"  corp {row['corporation_id']:<10} offer {row['offer_id']:<10}"
+                  f"{row['runs_per_copy']:>4} runs  ME {row['material_efficiency']:<3}"
+                  f" {row['name']}")
+        return
+
+    if len(args) < 3:
+        print("Usage: --lp-runs <corporation_id> <offer_id> <runs> [ME]")
+        return
+
+    try:
+        corporation_id, offer_id, runs = int(args[0]), int(args[1]), int(args[2])
+        me = int(args[3]) if len(args) > 3 else 0
+    except ValueError:
+        print("Corporation id, offer id, runs and ME must all be whole numbers.")
+        return
+
+    # The blueprint type is looked up from the live store rather than
+    # asked for: it is already published, and asking for a figure that
+    # can be derived is how a typo becomes a wrong row.
+    import lp_store
+    offers = lp_store.describe_blueprint_offers(corporation_id)
+    match = next((o for o in offers if o["offer_id"] == offer_id), None)
+    if match is None:
+        print(f"Corporation {corporation_id} has no blueprint offer {offer_id}.")
+        print("Run --lp-detail <corporation> to see the offer ids.")
+        return
+
+    try:
+        db.set_lp_offer_runs(corporation_id, offer_id, match["type_id"], runs, me)
+    except ValueError as exc:
+        print(f"Couldn't save: {exc}")
+        return
+    print(f"{match['name']}: offer {offer_id} grants {runs} run(s) at ME {me}.")
+    print(f"  ({match['lp_cost']:,} LP + {match['isk_cost']:,.0f} ISK)")
+    print("Re-run --lp to see it ranked.")
+
+
 def _print_sync_status(cur, empty=False):
     """
     Who has successfully synced contracts, and when.
@@ -1974,41 +2609,25 @@ def contract_report(*args):
         print(f"  {ctype:<22}{status:<18}{count:>6}")
     print("")
 
-    # EVERY contract counted above must appear in exactly one line below,
-    # and `reported` tallies them so that claim is checked rather than
-    # asserted. The first version of this section filtered finished item
-    # exchanges to price > 0, which silently dropped free transfers --
-    # one contract in the table above, zero in the detail, and nothing
-    # saying why. A figure that disappears without a stated reason is
-    # this codebase's most expensive recurring bug.
-    reported = 0
+    # THE FIGURES COME FROM contracts.summary(), not from SQL written
+    # again here. This section used to hold its own copy of every total,
+    # and the Contracts page needed the same ones -- two implementations
+    # of numbers that include a reconciliation check on each other is
+    # precisely the arrangement that lets them disagree.
+    #
+    # EVERY contract counted above must appear in exactly one line below.
+    # summary() tallies them so that claim is checked rather than
+    # asserted: its first version filtered finished item exchanges to
+    # price > 0 and silently dropped free transfers -- one contract in
+    # the table above, zero in the detail, and nothing saying why. A
+    # figure that disappears without a stated reason is this codebase's
+    # most expensive recurring bug.
+    import contracts as _contracts
+
+    data = _contracts.summary()
+    ie = data["item_exchange"]
 
     print("Item exchange:")
-    sold = cur.execute("""
-        SELECT COUNT(*), COALESCE(SUM(price), 0), COALESCE(SUM(volume), 0)
-        FROM contracts
-        WHERE type = 'item_exchange' AND status = 'finished'
-          AND COALESCE(price, 0) > 0
-    """).fetchone()
-    # price = 0 is not a non-event: moving stock between your own
-    # characters is a free item exchange, and the m3 moved is the whole
-    # point of it. Reported as its own line rather than folded into the
-    # sold total, which would invent revenue that was never earned.
-    moved = cur.execute("""
-        SELECT COUNT(*), COALESCE(SUM(volume), 0)
-        FROM contracts
-        WHERE type = 'item_exchange' AND status = 'finished'
-          AND COALESCE(price, 0) = 0
-    """).fetchone()
-    outstanding = cur.execute("""
-        SELECT COUNT(*), COALESCE(SUM(price), 0) FROM contracts
-        WHERE type = 'item_exchange' AND status = 'outstanding'
-    """).fetchone()
-    other_ie = cur.execute("""
-        SELECT COUNT(*) FROM contracts
-        WHERE type = 'item_exchange'
-          AND COALESCE(status, '?') NOT IN ('finished', 'outstanding')
-    """).fetchone()[0]
 
     # Values are formatted to strings FIRST and then padded, so the
     # columns hold their width whatever the magnitude. Right-padding a
@@ -2018,50 +2637,43 @@ def contract_report(*args):
     def _row(label, count, money, vol):
         print(f"  {label:<24}{count:>5}  {money:>22}  {vol:>16}".rstrip())
 
-    _row("finished, sold", sold[0], f"{sold[1]:,.0f} ISK", f"{sold[2]:,.0f} m3")
-    _row("finished, free transfer", moved[0], "--", f"{moved[1]:,.0f} m3")
-    _row("outstanding", outstanding[0], f"{outstanding[1]:,.0f} ISK asked", "")
-    if other_ie:
-        _row("other states", other_ie, "cancelled/expired", "")
-    reported += sold[0] + moved[0] + outstanding[0] + other_ie
+    _row("finished, sold", ie["sold"]["count"],
+         f"{ie['sold']['isk']:,.0f} ISK", f"{ie['sold']['volume']:,.0f} m3")
+    _row("finished, free transfer", ie["free_transfer"]["count"], "--",
+         f"{ie['free_transfer']['volume']:,.0f} m3")
+    _row("outstanding", ie["outstanding"]["count"],
+         f"{ie['outstanding']['isk']:,.0f} ISK asked", "")
+    if ie["other"]:
+        _row("other states", ie["other"], "cancelled/expired", "")
     print("")
 
     print("Courier:")
-    courier = cur.execute("""
-        SELECT COALESCE(status, '?'), COUNT(*),
-               COALESCE(SUM(reward), 0), COALESCE(SUM(collateral), 0),
-               COALESCE(SUM(volume), 0)
-        FROM contracts WHERE type = 'courier'
-        GROUP BY status ORDER BY COUNT(*) DESC
-    """).fetchall()
-    if not courier:
+    if not data["courier"]:
         print("  none stored.")
-    for status, count, reward, collateral, volume in courier:
-        print(f"  {status:<16}{count:>5}  reward {reward:>14,.0f}"
-              f"  collateral {collateral:>16,.0f}  {volume:>12,.0f} m3")
-        reported += count
+    for c in data["courier"]:
+        print(f"  {c['status']:<16}{c['count']:>5}  reward {c['reward']:>14,.0f}"
+              f"  collateral {c['collateral']:>16,.0f}  {c['volume']:>12,.0f} m3")
     print("")
 
-    others = cur.execute("""
-        SELECT COALESCE(type, '?'), COALESCE(status, '?'), COUNT(*)
-        FROM contracts
-        WHERE COALESCE(type, '?') NOT IN ('item_exchange', 'courier')
-        GROUP BY type, status ORDER BY COUNT(*) DESC
-    """).fetchall()
-    if others:
+    if data["other_types"]:
         print("Other contract types:")
+        others = cur.execute("""
+            SELECT COALESCE(type, '?'), COALESCE(status, '?'), COUNT(*)
+            FROM contracts
+            WHERE COALESCE(type, '?') NOT IN ('item_exchange', 'courier')
+            GROUP BY type, status ORDER BY COUNT(*) DESC
+        """).fetchall()
         for ctype, status, count in others:
             print(f"  {ctype:<22}{status:<18}{count:>6}")
-            reported += count
         print("")
 
     # The self-check. If this ever fails a contract is being counted in
     # the type/status table and shown nowhere, which is the bug this
     # section was rewritten to kill -- so it is reported loudly rather
     # than left for someone to notice by subtracting columns by hand.
-    if reported != total:
-        print(f"  !! {total} stored but {reported} shown above -- "
-              f"{abs(total - reported)} unaccounted for.")
+    if not data["reconciled"]:
+        print(f"  !! {data['total']} stored but {data['reported']} shown above -- "
+              f"{abs(data['total'] - data['reported'])} unaccounted for.")
         print("     This is a bug in this report, not in the data.")
         print("")
 
@@ -2107,6 +2719,23 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(1)
+
+    # SCHEMA FIRST, every run.
+    #
+    # Only app.py called this before, so a diagnostic that touched a
+    # table added since the last app start failed with a bare
+    # sqlite3.OperationalError -- "no such table: public_contract_passes"
+    # -- which says nothing about the cause and nothing about the fix.
+    # The documented workaround was "restart the app first", i.e. a
+    # manual step, easy to miss, whose only symptom is an opaque error
+    # from four frames down.
+    #
+    # It is idempotent by construction (every statement in Schema.sql is
+    # CREATE ... IF NOT EXISTS, and each ALTER is guarded), so the cost
+    # of calling it here is a few milliseconds and the cost of NOT
+    # calling it is the failure above.
+    db.run_schema_migrations()
+
     if sys.argv[1] == "--sync":
         sync_health()
     elif sys.argv[1] == "--plan":
@@ -2129,6 +2758,20 @@ if __name__ == "__main__":
         scope_audit()
     elif sys.argv[1] == "--contracts":
         contract_report(*sys.argv[2:])
+    elif sys.argv[1] == "--lp":
+        lp_store_report(*sys.argv[2:])
+    elif sys.argv[1] == "--lp-detail":
+        lp_store_detail(*sys.argv[2:])
+    elif sys.argv[1] == "--lp-runs":
+        lp_store_set_runs(*sys.argv[2:])
+    elif sys.argv[1] == "--lp-why":
+        lp_store_why(*sys.argv[2:])
+    elif sys.argv[1] == "--contracts-scan":
+        contracts_scan(*sys.argv[2:])
+    elif sys.argv[1] == "--find-hub":
+        find_hub(*sys.argv[2:])
+    elif sys.argv[1] == "--copy-price":
+        copy_price(*sys.argv[2:])
     elif sys.argv[1] == "--standing":
         standing_screen(*sys.argv[2:])
     elif sys.argv[1] == "--assets":

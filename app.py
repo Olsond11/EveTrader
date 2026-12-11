@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import traceback
+import webbrowser
 from urllib.parse import urlparse
 
 import requests
@@ -42,6 +43,8 @@ from arbitrage_calculator import (
 import hauler_config
 import event_calendar
 import market_browser
+import app_identity
+import update_check
 import market_history
 import market_universe
 import market_volatility
@@ -287,7 +290,35 @@ def _select_app_port(host=DEFAULT_APP_HOST, preferred_port=DEFAULT_APP_PORT):
 
     for port in candidate_ports:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # NO SO_REUSEADDR HERE (removed 2026-12-11 -- PACKAGING_PLAN.md
+            # item 10 listed "verify the SO_REUSEADDR probe actually detects
+            # a busy port on Windows" as open, and the answer is that it
+            # does not).
+            #
+            # This probe asks one question: is anything already using this
+            # port? SO_REUSEADDR makes the answer less likely to be "yes".
+            # On Windows it permits binding to an address and port another
+            # socket is already bound to -- Microsoft's own documentation
+            # recommends SO_EXCLUSIVEADDRUSE instead for exactly this
+            # reason -- so the probe could succeed on a busy port, the app
+            # would report itself listening there, and requests would land
+            # on whichever server won. On POSIX the option only affects
+            # TIME_WAIT sockets, so dropping it costs nothing and makes the
+            # probe stricter. Either way a probe wants the DEFAULT bind
+            # semantics, which is to fail when the port is taken.
+            #
+            # SO_EXCLUSIVEADDRUSE is Windows-only, hence getattr: asking
+            # for it where it doesn't exist would raise AttributeError at
+            # startup on the machine this is developed on.
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is not None:
+                try:
+                    probe.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+                except OSError:
+                    # Refused by the platform: fall through and probe with
+                    # default semantics rather than refusing to start. A
+                    # slightly weaker check still beats no app.
+                    pass
             try:
                 probe.bind((host, port))
             except OSError:
@@ -298,6 +329,74 @@ def _select_app_port(host=DEFAULT_APP_HOST, preferred_port=DEFAULT_APP_PORT):
         f"EVE Trader could not find a free port on {host} starting at {preferred_port}. "
         "Close the application using that port or set EVE_TRADER_PORT to an available port."
     )
+
+
+# How long open_browser_when_ready waits for the server to start accepting
+# before giving up and just printing the address. Generous on purpose: a
+# first launch runs schema migrations before it serves anything, and on a
+# cold disk that is seconds rather than milliseconds. Giving up early would
+# put us back where we started, with a user staring at a console.
+BROWSER_WAIT_SECONDS = 20.0
+BROWSER_POLL_SECONDS = 0.1
+# Set to anything non-empty to stop the browser opening -- for running this
+# headless, under a service wrapper, or on a machine where the default
+# browser is something you don't want launched.
+NO_BROWSER_ENV = "EVE_TRADER_NO_BROWSER"
+
+
+def open_browser_when_ready(url, host, port,
+                            wait_seconds=BROWSER_WAIT_SECONDS,
+                            poll_seconds=BROWSER_POLL_SECONDS):
+    """
+    Wait until the server is actually accepting, then open the browser.
+
+    PACKAGING_PLAN.md item 3 listed this as the one line between "prints
+    an address to a console window" and "behaves like an app". The plan's
+    two options were a pywebview window or the default browser; this is
+    the browser, which is cruder and adds no dependency.
+
+    POLLS RATHER THAN SLEEPING A FIXED DELAY. The obvious version is a
+    timer for a second or two, and it loses a race it cannot see: a first
+    launch runs schema migrations before Werkzeug binds, so the browser
+    can arrive at a port nothing is listening on yet and show a connection
+    error. The user then has a failed tab and no idea the app is fine. A
+    poll costs nothing and is right in both cases.
+
+    Returns True if a browser was opened. Never raises: this is a
+    convenience, and failing to open one must not stop an app that is
+    running perfectly well -- which is also why the caller prints the
+    address regardless of what happens here.
+    """
+    if os.getenv(NO_BROWSER_ENV):
+        return False
+
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=poll_seconds):
+                break
+        except OSError:
+            time.sleep(poll_seconds)
+    else:
+        print(
+            f"EVE Trader is taking longer than {wait_seconds:.0f}s to start listening, so "
+            f"your browser wasn't opened automatically. Once it has started, go to {url}",
+            flush=True,
+        )
+        return False
+
+    try:
+        # webbrowser.open can return False, and can also claim success
+        # without a visible window -- auth.py's login flow already
+        # documents that. Hence the printed address either way: the one
+        # thing that must not happen is a user with no window and no URL.
+        if webbrowser.open(url):
+            return True
+        print(f"Couldn't open a browser automatically. Go to {url}", flush=True)
+        return False
+    except Exception as exc:
+        print(f"Couldn't open a browser automatically ({exc}). Go to {url}", flush=True)
+        return False
 
 # When _DEBUG_MODE is True, Werkzeug's auto-reloader spawns a child
 # subprocess to actually serve requests (marked with WERKZEUG_RUN_MAIN=true
@@ -617,6 +716,35 @@ if _START_BACKGROUND_WATCHERS:
 if _START_BACKGROUND_WATCHERS:
     start_character_data_watcher()
 
+if _START_BACKGROUND_WATCHERS:
+    # Same guard as the two watchers above: one process does this, and a
+    # reloader parent that is about to be replaced does not. Shows the
+    # cached answer immediately and only makes a request if a day has
+    # passed -- see update_check.start_background_check.
+    update_check.start_background_check()
+
+
+@app.context_processor
+def _inject_app_version():
+    """
+    Make the version and the update banner available to EVERY template.
+
+    A context processor rather than a variable threaded through each
+    render: there are dozens of render_template calls across the route
+    files, and the banner belongs in base.html, which all of them extend.
+    Adding an argument to every one of them would mean the banner silently
+    missing from whichever route someone forgot -- and the pages most
+    worth warning on are the ones nobody thinks about.
+
+    update_state is read, never computed, here: the check runs in a
+    background thread and a page render must never wait on the network.
+    """
+    return {
+        "app_version": app_identity.APP_VERSION,
+        "update_state": update_check.state(),
+        "update_download_url": update_check.RELEASES_PAGE_URL,
+    }
+
 
 if __name__ == "__main__":
     # Reuses _START_BACKGROUND_WATCHERS (see its own big comment above) --
@@ -631,5 +759,24 @@ if __name__ == "__main__":
     if _START_BACKGROUND_WATCHERS:
         start_sde_import_if_needed()
     app_port = _select_app_port()
-    print(f"EVE Trader listening at http://{DEFAULT_APP_HOST}:{app_port}", flush=True)
+    app_url = f"http://{DEFAULT_APP_HOST}:{app_port}"
+    print(f"EVE Trader listening at {app_url}", flush=True)
+    # The address is printed FIRST and unconditionally, because it is the
+    # fallback for every way opening a browser can fail.
+    #
+    # In a background thread, and guarded by the same
+    # _START_BACKGROUND_WATCHERS check as everything else above:
+    # app.run() blocks for the life of the process, so this cannot run
+    # after it, and a reloader parent (only if _DEBUG_MODE is flipped back
+    # on for troubleshooting) must not open a second window of its own.
+    # daemon=True so a waiting poll can never keep the process alive after
+    # the server stops -- the same rule every other thread in this app
+    # follows, and the reason closing the window doesn't leave EveTrader
+    # sitting in Task Manager.
+    if _START_BACKGROUND_WATCHERS:
+        threading.Thread(
+            target=open_browser_when_ready,
+            args=(app_url, DEFAULT_APP_HOST, app_port),
+            daemon=True,
+        ).start()
     app.run(host=DEFAULT_APP_HOST, port=app_port, debug=_DEBUG_MODE)

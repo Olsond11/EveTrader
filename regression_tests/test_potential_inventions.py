@@ -138,8 +138,16 @@ assert rows2 == [], f"expected the row to be skipped (invention material unprice
 print("OK: row correctly omitted when the invention material can't be priced")
 
 print("=" * 70)
-print("scan_potential_inventions -- row skipped when product not liquid/no sell orders")
+print("scan_potential_inventions -- an illiquid product is KEPT and flagged (2026-12-11)")
 print("=" * 70)
+# THIS CASE USED TO ASSERT THE OPPOSITE. Until 2026-12-11 an illiquid
+# product meant the candidate was dropped, and this test asserted that
+# drop. The drop is gone: market_universe.is_liquid counts standing orders
+# and ISK depth, so it measures what people are ASKING for rather than
+# what anyone has BOUGHT -- it was screening demand on the wrong signal,
+# silently, with no count and no reason anywhere on the page. A thin book
+# is now a flag on the row, and sellability (traded history) decides where
+# the row sits. See test_potential_inventions_sellability.py for the bands.
 st.peek_full_hub_caches = lambda: {
     "Jita": {
         300: {"liquid": False, "sell": [{"price": 50000.0, "location_id": 60003760, "volume_remain": 99999}], "buy": []},
@@ -148,8 +156,28 @@ st.peek_full_hub_caches = lambda: {
     }
 }
 rows3 = ic.scan_potential_inventions("Jita")
-assert rows3 == [], f"expected the row to be skipped (product not liquid), got {rows3}"
-print("OK: row correctly omitted when the product isn't liquid at this hub")
+assert len(rows3) == 1, f"expected the illiquid product to be KEPT now, got {rows3}"
+assert rows3[0]["thin_order_book"] is True, (
+    f"kept, but not flagged as thin: {rows3[0].get('thin_order_book')!r}. The row has to say its "
+    "sell value may rest on a single stale order -- that is the honest version of what the old "
+    "silent drop was gesturing at")
+print("OK: illiquid product kept, flagged thin_order_book")
+
+print("=" * 70)
+print("scan_potential_inventions -- row skipped when there's NO order book at all")
+print("=" * 70)
+# Still a skip, deliberately: without a sell order there is no price to
+# compute revenue from, and a margin is not optional the way a volume
+# figure is. This asymmetry is what the 2026-12-11 change kept.
+st.peek_full_hub_caches = lambda: {
+    "Jita": {
+        400: {"liquid": True, "sell": [{"price": 1200.0, "location_id": 60003760, "volume_remain": 99999}], "buy": []},
+        500: {"liquid": True, "sell": [{"price": 6000.0, "location_id": 60003760, "volume_remain": 99999}], "buy": []},
+    }
+}
+rows4 = ic.scan_potential_inventions("Jita")
+assert rows4 == [], f"expected the row to be skipped (no order book for the product), got {rows4}"
+print("OK: row correctly omitted when the product has no order book at this hub")
 
 print()
 print("ALL CASES PASSED")

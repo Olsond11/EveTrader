@@ -516,9 +516,17 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
     Alternative to price_materials(): instead of buying every material at
     build_hub_name, source EACH material from whichever of the 5 tracked
     hubs currently has the cheapest sell price, and add an estimated
-    courier fee (hauler_config.estimate_hauler_fee) for any material
-    that's cheapest somewhere other than build_hub_name -- since it has
-    to be shipped in before you can use it. Cost-basis-first still
+    for any material that's cheapest somewhere other than
+    build_hub_name.
+
+    TRANSPORT IS NOT COSTED (2026-12-01). This used to add an estimated
+    third-party courier fee per material. The maintainer moves his own goods, so
+    that fee was modelling a service he does not buy, and he asked for
+    the courier fee model to go. What remains is still worth having --
+    "Isogen is cheaper at Rens" is true whoever flies it -- but the
+    totals below are MATERIALS ONLY and the caller has to say so. A
+    saving shown against the build hub is a saving before you have moved
+    anything. Cost-basis-first still
     applies exactly like price_materials (stock you already hold is never
     re-bought, regardless of hub), so the two functions only ever differ
     on the qty_from_market portion.
@@ -541,12 +549,12 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
     warm right now, so callers can fall back to showing single-hub
     pricing only rather than a comparison built on stale-or-missing data.
 
-    Returns {line_items, total_material_cost, total_hauler_fee,
+    Returns {line_items, total_material_cost,
     total_cost}. Each line item: {type_id, name, quantity,
     qty_from_cost_basis, cost_basis_unit_cost, qty_from_untracked_assets,
     untracked_unit_cost, untracked_price_unavailable, qty_from_market,
     market_unit_cost, market_price_tiers, market_depth_short, source_hub,
-    hauler_fee, line_cost, market_unavailable} -- source_hub/hauler_fee
+    line_cost, market_unavailable} -- source_hub
     are None/0.0 for a line fully covered by cost basis (qty_from_market
     == 0). A material that isn't sellable at ANY of the 5 hubs' own
     trade-hub stations right now (market_unavailable) contributes 0 to
@@ -614,7 +622,6 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
 
     line_items = []
     total_material_cost = 0.0
-    total_hauler_fee = 0.0
     for r in requirements:
         type_id, quantity = r["type_id"], r["quantity"]
         _, held_qty, held_avg_cost, _ = holdings_by_type.get(type_id, (None, 0, 0.0, 0.0))
@@ -631,7 +638,6 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
         market_unit_cost = None
         market_price_tiers = []
         market_depth_short = 0
-        hauler_fee = 0.0
         market_unavailable = False
 
         untracked_unit_cost = None
@@ -655,9 +661,6 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
                 market_price_tiers = tiers
                 market_depth_short = qty_short
                 line_cost += tier_cost
-                if best_hub != build_hub_name:
-                    hauler_fee = hauler_config.estimate_hauler_fee(tier_cost)
-                    total_hauler_fee += hauler_fee
 
         line_items.append({
             "type_id": type_id, "name": r["name"], "quantity": quantity,
@@ -668,7 +671,7 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
             "untracked_price_unavailable": untracked_price_unavailable,
             "qty_from_market": qty_from_market, "market_unit_cost": market_unit_cost,
             "market_price_tiers": market_price_tiers, "market_depth_short": market_depth_short,
-            "source_hub": source_hub, "hauler_fee": hauler_fee,
+            "source_hub": source_hub,
             "line_cost": line_cost, "market_unavailable": market_unavailable,
         })
         total_material_cost += line_cost
@@ -676,8 +679,13 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
     return {
         "line_items": line_items,
         "total_material_cost": total_material_cost,
-        "total_hauler_fee": total_hauler_fee,
-        "total_cost": total_material_cost + total_hauler_fee,
+        # total_cost == total_material_cost now that no courier fee is
+        # added. Kept as its own key rather than removed, because every
+        # caller reads total_cost and an alias is a smaller change than
+        # a rename -- but it is MATERIALS ONLY, and the shopping list
+        # says so beside the figure.
+        "total_cost": total_material_cost,
+        "transport_costed": False,
     }
 
 
