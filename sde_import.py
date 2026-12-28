@@ -136,40 +136,59 @@ async def _fetch_json(session, url, semaphore):
     market_universe._fetch_json_with_etag, minus the ETag conditional
     fetch (nothing here indicated EVE Ref's per-blueprint endpoint
     supports one).
+
+    A server error, a timeout or a dropped connection is asked about again
+    too (2026-12-22). There are about five thousand of these and nothing is
+    saved until all of them are in, so one bad answer threw away the whole
+    import: the first thing a new user is asked to do.
     """
-    delay = _RETRY_FALLBACK_SECONDS
     for attempt in range(_MAX_RETRIES + 1):
-        async with semaphore:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                if resp.status == 429 and attempt < _MAX_RETRIES:
+        delay = _RETRY_FALLBACK_SECONDS
+        last_try = attempt == _MAX_RETRIES
+        try:
+            async with semaphore:
+                async with session.get(url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                    if last_try or (resp.status != 429 and resp.status < 500):
+                        resp.raise_for_status()
+                        return await resp.json()
                     try:
                         delay = float(resp.headers.get("Retry-After"))
                     except (TypeError, ValueError):
-                        delay = _RETRY_FALLBACK_SECONDS
-                    delay += random.uniform(0, 1)
-                else:
-                    resp.raise_for_status()
-                    return await resp.json()
-        await asyncio.sleep(delay)
+                        pass
+        except aiohttp.ClientResponseError:
+            raise                       # an answer, and it was no
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            if last_try:
+                raise
+        await asyncio.sleep(delay + random.uniform(0, 1))
 
 
-async def _fetch_all_blueprints(max_workers=15, on_progress=None):
+async def _fetch_all_blueprints(max_workers=15, on_progress=None, only=None):
     """
     Returns a list of (blueprint_type_id, blueprint_json) for every
     blueprint EVE Ref knows about. Two-step: GET /blueprints for the full
     id list, then GET /blueprints/{id} for each one, up to max_workers
     concurrently. on_progress(done, total), if given, is called every 250
     completions so a ~4,500-request run doesn't look hung.
+
+    With `only`, for those ids and nothing else, and one that EVE Ref says no
+    to comes back empty instead of losing the rest.
     """
     semaphore = asyncio.Semaphore(max_workers)
     async with aiohttp.ClientSession(headers=_request_headers()) as session:
-        blueprint_ids = await _fetch_json(session, f"{REF_DATA_BASE}/blueprints", semaphore)
+        blueprint_ids = (await _fetch_json(session, f"{REF_DATA_BASE}/blueprints", semaphore)
+                         if only is None else list(only))
 
         completed = 0
 
         async def _fetch_one(bp_id):
             nonlocal completed
-            data = await _fetch_json(session, f"{REF_DATA_BASE}/blueprints/{bp_id}", semaphore)
+            try:
+                data = await _fetch_json(session, f"{REF_DATA_BASE}/blueprints/{bp_id}", semaphore)
+            except aiohttp.ClientResponseError:
+                if only is None:
+                    raise
+                data = {}
             completed += 1
             if on_progress and completed % 250 == 0:
                 on_progress(completed, len(blueprint_ids))
@@ -220,6 +239,36 @@ def _rows_from_blueprint(blueprint_type_id, blueprint_json):
 
     return (material_rows, product_rows, skill_rows, unknown_activities,
             max_production_limit)
+
+
+def _times_from_blueprint(blueprint_type_id, blueprint_json):
+    """[(blueprint_type_id, activity_id, seconds for one run)]"""
+    return [(blueprint_type_id, ACTIVITY_NAME_TO_ID[name], activity["time"])
+            for name, activity in (blueprint_json.get("activities") or {}).items()
+            if name in ACTIVITY_NAME_TO_ID and activity.get("time")]
+
+
+def _write_times(cur, rows):
+    cur.executemany("INSERT OR REPLACE INTO sde_activity_times (blueprint_type_id, activity_id, seconds) "
+                    "VALUES (?, ?, ?)", rows)
+
+
+def import_times(blueprint_type_ids):
+    """
+    Only the job times, only for these blueprints. For a database whose
+    recipes came in before the times were kept (0.6.0): asking about the few
+    hundred he has takes seconds, and all five thousand again takes minutes.
+    Returns how many have one now.
+    """
+    run_schema_migrations()
+    blueprints = asyncio.run(_fetch_all_blueprints(only=blueprint_type_ids))
+    rows = [row for type_id, data in blueprints for row in _times_from_blueprint(type_id, data)]
+    conn = get_connection()
+    _write_times(conn.cursor(), rows)
+    conn.commit()
+    conn.close()
+    print(f"Job times: {len(rows)} for {len(blueprints)} blueprints.")
+    return len({row[0] for row in rows})
 
 
 def _backfill_item_names(type_ids):
@@ -443,7 +492,7 @@ def import_sde(on_progress=None):
         on_progress(len(blueprints), len(blueprints))
 
     all_materials, all_products, all_skills = [], [], []
-    all_blueprints = []
+    all_blueprints, all_times = [], []
     all_unknown_activities = set()
     referenced_type_ids = set()
 
@@ -454,6 +503,7 @@ def import_sde(on_progress=None):
         all_products.extend(products)
         all_skills.extend(skills)
         all_blueprints.append((blueprint_type_id, max_production_limit))
+        all_times.extend(_times_from_blueprint(blueprint_type_id, blueprint_json))
         all_unknown_activities |= unknown
 
         referenced_type_ids.add(blueprint_type_id)
@@ -487,6 +537,8 @@ def import_sde(on_progress=None):
     # forever -- a stale recipe silently outliving the game state it came
     # from, with no way to tell it apart from a current one.
     cur.execute("DELETE FROM sde_blueprints")
+    cur.execute("DELETE FROM sde_activity_times")
+    _write_times(cur, all_times)
     cur.execute("DELETE FROM sde_blueprint_materials")
     cur.execute("DELETE FROM sde_blueprint_products")
     cur.execute("DELETE FROM sde_activity_skills")

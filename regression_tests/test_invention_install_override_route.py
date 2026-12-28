@@ -55,13 +55,13 @@ st.get_hub_cache_status = lambda: {"has_data": True, "seconds_remaining": 200}
 import app as flaskapp
 client = flaskapp.app.test_client()
 
-# Baseline (no override): estimated invention cost should appear, no "(override)" tag,
+# Baseline (no override): estimated invention cost should appear, no "(yours)" tag,
 # and the per-row input should be present but empty.
 resp = client.get("/production?activity=potential_inventions&hub=Jita")
 assert resp.status_code == 200, resp.status_code
 html = resp.get_data(as_text=True)
-assert "18,566.18" in html, "expected the estimated invention cost to render"
-assert "(override)" not in html
+assert "17,684" in html, "expected the estimated invention cost to render"
+assert "(yours)" not in html
 assert 'name="install_cost_100"' in html
 assert 'value=""' in html or "value=''" in html
 print("OK: baseline render shows the estimate, no override tag, empty override input present")
@@ -70,9 +70,9 @@ print("OK: baseline render shows the estimate, no override tag, empty override i
 resp2 = client.get("/production?activity=potential_inventions&hub=Jita&install_cost_100=999")
 assert resp2.status_code == 200, resp2.status_code
 html2 = resp2.get_data(as_text=True)
-assert "(override)" in html2, "expected the override tag to render when an override is applied"
+assert "(yours)" in html2, "expected the override tag to render when an override is applied"
 # cost_per_expected_success = (6000 + 999) / 0.34 = 20585.29...
-assert "20,585.29" in html2, "expected the overridden invention cost to appear in the rendered total"
+assert "20,585" in html2, "expected the overridden invention cost to appear in the rendered total"
 assert 'value="999.0"' in html2 or 'value="999"' in html2, "expected the override input to echo back the submitted value"
 print("OK: override applied via query param changes the rendered invention cost and shows the tag")
 
@@ -80,8 +80,8 @@ print("OK: override applied via query param changes the rendered invention cost 
 resp3 = client.get("/production?activity=potential_inventions&hub=Jita&install_cost_100=not-a-number")
 assert resp3.status_code == 200, resp3.status_code
 html3 = resp3.get_data(as_text=True)
-assert "18,566.18" in html3, "a non-numeric override should be ignored, falling back to the estimate"
-assert "(override)" not in html3
+assert "17,684" in html3, "a non-numeric override should be ignored, falling back to the estimate"
+assert "(yours)" not in html3
 print("OK: a non-numeric override value is safely ignored rather than erroring")
 
 print()

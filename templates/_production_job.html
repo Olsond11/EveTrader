@@ -1,0 +1,308 @@
+{#
+   One job on one blueprint: Manufacture, ME research, TE research, Invention.
+
+   THE BLUEPRINTS ARE A LIST, not a dropdown (2026-12-23). Choosing one works
+   the job out straight away, and there is a box to find one by typing. The
+   settings above belong to the same form (form="production-form"), so picking
+   another blueprint keeps the runs and the hub.
+#}
+{% from "_macros.html" import info, rates_from with context %}
+{% from "_production_macros.html" import blueprints_select, high_price_tag, hub_select, overpriced_tag, materials_table, copy_buttons, skill_warning, part_sentence, parts_rule, pays_back, to_get_title with context %}
+<form method="get" action="/production" id="production-form" class="bar">
+    <input type="hidden" name="activity" value="{{ activity }}">
+    {% if activity == "manufacturing" %}
+    <label>Runs <input type="number" name="runs" id="runs" min="1" value="{{ runs }}"></label>
+    {% if result and result.to_get %}
+    <label title="What the blueprint is researched to, or what an invented copy comes out at. A new original is at 0.">ME <input type="number" name="me_{{ selected_blueprint_item_id }}" min="0" max="10" value="{{ result.material_efficiency }}"></label>
+    {% endif %}
+    {{ blueprints_select(blueprints_shown | default("mine")) }}
+    {% elif activity in ("me", "te") %}
+    <label title="How far to take the blueprint, out of 10.">Up to level
+        <select name="target_level" id="target_level" onchange="this.form.submit()">
+            {% for lvl in range(1, 11) %}
+            <option value="{{ lvl }}" {{ "selected" if lvl == target_level else "" }}>{{ lvl }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    {% elif activity == "invention" %}
+    <label title="Each attempt uses up one run of the copy and one set of the materials.">Attempts <input type="number" name="attempts" id="attempts" min="1" value="{{ attempts }}"></label>
+    <label title="Optional. Changes the chance and what the invented copy comes out as. One is used up per attempt, and its price is counted.">Decryptor
+        <select name="decryptor" id="decryptor" onchange="this.form.submit()">
+            <option value="" {{ "selected" if not selected_decryptor_key else "" }}>none</option>
+            {% for key, d in decryptors.items() %}
+            <option value="{{ key }}" {{ "selected" if key == selected_decryptor_key else "" }}>
+                {{ d.name }} ({{ "{:+.0f}".format(d.probability_modifier * 100) }}% chance, {{ "{:+d}".format(d.run_modifier) }} runs, {{ "{:+d}".format(d.me_modifier) }} ME, {{ "{:+d}".format(d.te_modifier) }} TE)
+            </option>
+            {% endfor %}
+        </select>
+    </label>
+    {% endif %}
+    {{ hub_select(hub_names, selected_hub) }}
+    {% if activity == "manufacturing" %}
+    <label title="EVE doesn't publish what a player structure charges for a job, so the app estimates it. If you know what this one costs to install, type it here and it is used instead.">Install cost
+        <input type="number" class="wide" name="actual_install_cost" id="actual_install_cost" min="0" step="any" placeholder="estimated"
+               value="{{ actual_install_cost if actual_install_cost is not none else '' }}">
+    </label>
+    {% endif %}
+    {# First in the page on purpose: Enter in any box above presses the form's
+       first submit button, which must be this and not the first blueprint. #}
+    <button type="submit" class="btn">Work it out</button>
+</form>
+
+<div class="job">
+    <div class="picker">
+        <input type="search" class="find" id="find-item" placeholder="Find a blueprint" aria-label="Find a blueprint in this list">
+        <div class="scroller" id="blueprints">
+            {% for bp in owned_blueprints %}
+            <button type="submit" form="production-form" name="blueprint_item_id" value="{{ bp.item_id }}"
+                    {% if bp.item_id == selected_blueprint_item_id %}class="active" aria-current="true"{% endif %}>
+                {{ bp.blueprint_name }}
+                <small title="{{ bp.location_name }}">{{ "BPO" if bp.is_bpo else ("BPC, unlimited runs" if bp.runs_unlimited else "BPC, " ~ bp.runs ~ " runs left") }},
+                    ME {{ bp.material_efficiency }}, TE {{ bp.time_efficiency }}, {{ bp.location_name | short_station }}</small>
+            </button>
+            {% endfor %}
+            {% if other_blueprints %}
+            <p class="others">{{ "{:,}".format(other_blueprints | length) }} you don't have</p>
+            {% for bp in other_blueprints %}<button type="submit" form="production-form" name="blueprint_item_id" value="{{ bp.item_id }}"{% if bp.item_id == selected_blueprint_item_id %} class="active" aria-current="true"{% endif %}>{{ bp.blueprint_name }}</button>{% endfor %}
+            {% endif %}
+        </div>
+        {# After the list, so a blueprint just clicked is read before this one. #}
+        <input type="hidden" form="production-form" name="blueprint_item_id" value="{{ selected_blueprint_item_id or '' }}">
+    </div>
+
+    <div class="pane" id="job-result">
+    {% if not owned_blueprints and not other_blueprints and not result %}
+    <div class="empty">
+        {% if activity == "manufacturing" %}
+        <p><strong>None of your blueprints are here yet.</strong></p>
+        <p>They come in with the same refresh as your orders. If you have some, press Refresh on the Overview.</p>
+        {% elif activity in ("me", "te") %}
+        <p><strong>You have no blueprint originals to research.</strong></p>
+        <p>Research only works on an original (BPO), never on a copy.</p>
+        {% else %}
+        <p><strong>You have no blueprint copies you can invent from.</strong></p>
+        <p>Invention uses up a copy (BPC) of a Tech 1 blueprint, never the original, and only about a quarter of blueprints can be
+            invented from at all.</p>
+        {% endif %}
+    </div>
+    {% elif not result %}
+    {% if not error %}
+    <div class="empty"><p>Choose a blueprint on the left to see what the job costs{{ " and earns" if activity == "manufacturing" }}.</p></div>
+    {% endif %}
+
+    {% elif activity == "manufacturing" %}
+    <div class="bar">
+        <h2>{{ result.product_name }}{% if result.total_units_produced != 1 %} &times;{{ "{:,}".format(result.total_units_produced) }}{% endif %}
+            <small>{{ result.runs }} run{{ "s" if result.runs != 1 else "" }} of {{ result.blueprint_name }} at {{ result.hub_name }} prices{% if result.owner_name %}. Owned by {{ result.owner_name }}{% endif %}{% if result.to_get %}. You don't have it{% endif %}</small></h2>
+        {% if result.to_get %}<button type="button" class="action-btn" title="Open the {{ result.to_get.name }} in the EVE client's market window" onclick="openInGame({{ result.to_get.type_id }}, this)">Open the blueprint in EVE</button>{% endif %}
+        {% call info("this job") %}
+<strong>Takes</strong> is one job with all of the runs in it, for the skills of whoever owns the blueprint (your main character
+        for a corporation's) and its TE. It is right for an NPC station. A player structure can be quicker.
+        {% if result.seconds is none %}The app doesn't have this blueprint's time yet. It asks for it when it starts.{% endif %}
+        <br><br>
+<strong>Margin</strong> is what you keep: the sale, less {{ "%.2f"|format(sell_fees.tax * 100) }}% sales tax and
+        {{ "%.2f"|format(sell_fees.broker * 100) }}% broker fee,{% if result.repricing %} less the {{ result.repricing | price }} it usually costs you to keep an
+        order like this the cheapest,{% endif %} less the build cost.
+        {{ rates_from(sell_fees.source) }}
+        It assumes you list the item in a sell order, at {{ result.hub_name }}'s lowest price, or at what people have really been paying
+        when that is a good deal less.
+        <br><br>
+        {% if result.to_get %}
+        <strong>Materials</strong> are all at {{ result.hub_name }}'s sell orders, also what you have already: a blueprint is for years, and you
+        would only use that up once.
+        <br><br>
+        <strong>Paid back in</strong> is how long until the blueprint and its research have earned their price, at what sells in a day and is usually
+        yours, or at what one job at a time can make if that is less. It doesn't count how long the research takes.
+        {% else %}
+        <strong>Materials</strong> you already hold count at what you paid for them, the same figure as the Holdings list on the
+        Overview. The rest is at {{ result.hub_name }}'s sell orders.
+        {% endif %}
+        <br><br>
+        {% if result.install_cost_is_override %}
+        <strong>Install cost</strong> is the {{ result.install_cost | price }} ISK you typed in. It goes up with the number of
+        runs, so change it if you change them.
+        {% if result.install_cost_breakdown %}The app's own estimate would have been {{ result.install_cost_breakdown.total | price }} ISK.{% endif %}
+        {% elif result.install_cost_breakdown %}
+        <strong>Install cost</strong> is an estimate: what EVE says the materials are worth
+        ({{ "{:,.0f}".format(result.install_cost_breakdown.eiv) }} ISK) times the system's cost index
+        ({{ "%.2f"|format(result.install_cost_breakdown.cost_index * 100) }}%), the station's tax
+        ({{ "%.2f"|format(result.install_cost_breakdown.facility_tax_rate * 100) }}%, an NPC station's) and the SCC surcharge
+        ({{ "%.1f"|format(result.install_cost_breakdown.scc_surcharge_rate * 100) }}%).
+        {% if result.system_id_is_estimated %}The app doesn't know which system this blueprint's structure is in, so it used
+        {{ result.hub_name }}'s. Treat this one as rougher than usual.{% endif %}
+        A player structure can charge a different tax, and EVE doesn't publish it. If you know the real cost, type it in above.
+        {% else %}
+        <strong>Install cost</strong> couldn't be worked out and is counted as 0, so the build cost is too low. If you know the
+        real cost, type it in above.
+        {% endif %}
+        {% if result.is_invented %}
+        <br><br>
+        {{ parts_rule("this page") }} What it is made of is then in the list instead of it.
+        <br><br>
+        <strong>Invention</strong> is what inventing a copy like this would cost today without a decryptor, shared over its runs.
+        EVE keeps no record of what this one really cost.
+        {% if result.invention_cost_is_unknown %}The invention job's own install cost couldn't be worked out, so it is too low.{% endif %}
+        {% endif %}
+        {% endcall %}
+    </div>
+    <div class="stats">
+        <div class="stat"><small>Materials</small><strong>{{ result.material_cost | price }}</strong></div>
+        <div class="stat"><small>{{ "Install cost (yours)" if result.install_cost_is_override else "Install cost" }}</small><strong>{{ result.install_cost | price }}</strong></div>
+        {% if result.built_parts %}
+        <div class="stat" title="To build the {{ result.built_parts | map(attribute="name") | join(", the ") }}. An estimate, also when you type in what the other job costs."><small>{% if result.built_parts | rejectattr("is_t1") | list %}Parts'{% else %}T1's{% endif %} install cost</small><strong>{{ result.parts_install_cost | price }}</strong></div>
+        {% endif %}
+        {% if result.is_invented %}
+        <div class="stat"><small>Invention{{ " (incomplete)" if result.invention_cost_is_unknown else "" }}</small><strong>{{ result.invention_cost | price }}</strong></div>
+        {% endif %}
+        {% if result.acquisition_cost %}
+        <div class="stat" title="What this copy cost to get, shared over its runs. Recorded under Settings, Bought blueprint copies.{% if result.acquisition_lp %} Includes {{ "{:,.0f}".format(result.acquisition_lp) }} LP at {{ "{:,.0f}".format(result.lp_isk_rate) }} ISK each.{% endif %}"><small>Blueprint copy{% if result.acquisition_lp %}, with LP{% endif %}</small><strong>{{ result.acquisition_cost | price }}</strong></div>
+        {% elif result.acquisition_cost_is_unknown %}
+        <div class="stat" title="You didn't invent this copy, so the app doesn't know what it cost and counts it as free."><small>Blueprint copy</small><span><a href="/settings">not recorded</a></span></div>
+        {% endif %}
+        <div class="stat"><small>Build cost</small><strong>{{ result.build_cost | price }}</strong></div>
+        <div class="stat"><small>Sells for{{ overpriced_tag(result.asking_price, result.sell_price_per_unit, result.hub_name) }}{{ high_price_tag(result, result.sell_price_per_unit, "this job") }}</small>{% if result.revenue is not none %}<strong>{{ result.revenue | price }}</strong>{% else %}<span class="muted">no sell orders</span>{% endif %}</div>
+        {% if result.seconds is not none %}
+        <div class="stat"><small>Takes</small><strong>{{ result.seconds | how_long }}</strong></div>
+        {% endif %}
+        <div class="stat"{% if result.margin is not none %} title="{{ result.margin | price }}{% if result.margin_pct is not none %} ({{ "{:+.1f}".format(result.margin_pct) }}%){% endif %} before fees."{% endif %}><small>Margin after fees</small>
+            {%- if result.net_margin is not none %}<strong class="{{ 'good' if result.net_margin >= 0 else 'bad' }}">{{ result.net_margin | price }}{% if result.net_margin_pct is not none %} <small>{{ "{:+.1f}".format(result.net_margin_pct) }}%</small>{% endif %}</strong>
+            {%- else %}<span class="muted">unknown</span>{% endif %}</div>
+        {% if result.to_get %}
+        <div class="stat" title="{{ to_get_title(result.to_get) }}"><small>{{ "Tech 1 blueprint" if result.to_get.invents else "Blueprint" }}</small>{% if result.to_get.price %}<strong>{{ result.to_get.price.price | price }}{% if result.to_get.price.hub != selected_hub %} <small>{{ result.to_get.price.hub }}</small>{% endif %}</strong>{% else %}<span class="muted">not for sale</span>{% endif %}</div>
+        <div class="stat"><small>Paid back in</small>{% if result.pays_back %}<strong>{{ pays_back(result) }}</strong>{% else %}{{ pays_back(result) }}{% endif %}</div>
+        {% endif %}
+    </div>
+    {{ skill_warning(result.skill_gate, "manufacturing", result.others_can) }}
+    <div class="bar"><strong>Materials</strong><span class="push">{{ copy_buttons("manufacture-materials-items", result.material_line_items) }}</span></div>
+    <div class="scroller">
+        {% for part in result.built_parts %}<p class="answer">{{ part_sentence(part, result.hub_name) }}</p>{% endfor %}
+        {{ materials_table(result.material_line_items, result.material_cost, result.hub_name) }}
+    </div>
+
+    {% elif activity in ("me", "te") %}
+    <div class="bar">
+        <h2>{{ result.blueprint_name }}
+            <small>{{ result.activity_label }} research, level {{ result.current_level }} to {{ result.target_level }}{% if result.owner_name %}. Owned by {{ result.owner_name }}{% endif %}</small></h2>
+        {% call info("this research job") %}
+{% if result.job_cost_breakdown %}
+        EVE charges 2% of what one run's materials are worth ({{ "{:,.0f}".format(result.job_cost_breakdown.material_value) }} ISK
+        by its own prices), times a multiplier that climbs steeply with the level: 1 for the first, 1,412 for the tenth. That is
+        multiplied by the system's cost index ({{ "%.2f"|format(result.job_cost_breakdown.cost_index * 100) }}%), the station's tax
+        ({{ "%.2f"|format(result.job_cost_breakdown.facility_tax_rate * 100) }}%, an NPC station's) and the SCC surcharge
+        ({{ "%.1f"|format(result.job_cost_breakdown.scc_surcharge_rate * 100) }}%).
+        <br><br>
+        One long job costs the same as several short ones. Against research you have really paid for, this comes out about a
+        third high.
+        {% if result.system_id_is_estimated %}The app doesn't know which system this blueprint's structure is in, so it used
+        {{ result.hub_name }}'s. Treat this one as rougher than usual.{% endif %}
+        {% else %}
+        The cost couldn't be worked out and is shown as 0. If this blueprint is new to EVE, use Update game data on the Settings
+        page.
+        {% endif %}
+        <br><br>
+        <strong>Takes</strong> is for the skills of whoever owns the blueprint (your main character for a corporation's), at an NPC
+        station. A player structure can be quicker.
+        {% if result.seconds is none %}The app doesn't have this blueprint's time yet. It asks for it when it starts.{% endif %}
+        {% endcall %}
+    </div>
+    <div class="stats">
+        <div class="stat"><small>Now at</small><strong>{{ result.current_level }}</strong></div>
+        <div class="stat"><small>Up to</small><strong>{{ result.target_level }}</strong></div>
+        <div class="stat"><small>Levels to go</small><strong>{{ result.num_levels }}</strong></div>
+        {% if result.seconds %}
+        <div class="stat"><small>Takes</small><strong>{{ result.seconds | how_long }}</strong></div>
+        {% endif %}
+        <div class="stat"><small>Total cost</small><strong>{{ result.total_cost | price if result.total_cost else 0 }}</strong></div>
+    </div>
+    {{ skill_warning(result.skill_gate, "research") }}
+    {% if result.num_levels == 0 %}
+    <div class="empty"><p>Already at or above level {{ result.target_level }}, so there is nothing to research.</p></div>
+    {% elif result.job_cost_breakdown and result.job_cost_breakdown.levels %}
+    <div class="scroller">
+        <table class="list short">
+            <thead><tr><th>Level</th><th>Cost</th></tr></thead>
+            <tbody>
+                {% for step in result.job_cost_breakdown.levels %}
+                <tr><td>{{ step.level }}</td><td>{{ step.cost | price }}</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {% elif activity == "invention" %}
+    {% set chance = result.probability.chance if result.probability else none %}
+    <div class="bar">
+        <h2>{{ result.blueprint_name }}
+            <small>{{ result.attempts }} attempt{{ "s" if result.attempts != 1 else "" }} at {{ result.hub_name }} prices{% if result.owner_name %}. Owned by {{ result.owner_name }}{% endif %}</small></h2>
+        {% call info("this invention job") %}
+<strong>Chance</strong>
+        {% if result.probability and result.probability.skill_adjusted %}
+        starts at {{ "%.1f"|format(result.probability.base_chance * 100) }}% and goes up with your skills
+        ({{ result.probability.science_skills[0].name }} {{ result.probability.science_skills[0].trained_level }},
+        {{ result.probability.science_skills[1].name }} {{ result.probability.science_skills[1].trained_level }}, {{ result.probability.encryption_skill.name }} {{ result.probability.encryption_skill.trained_level }}){% if result.probability.decryptor %},
+        then changes by {{ "{:+.0f}".format(result.probability.decryptor.probability_modifier * 100) }}% for the {{ result.probability.decryptor.name }}{% endif %}.
+        {% elif result.probability %}
+        is the base {{ "%.1f"|format(result.probability.base_chance * 100) }}%{% if result.probability.decryptor %}, changed by
+        {{ "{:+.0f}".format(result.probability.decryptor.probability_modifier * 100) }}% for the {{ result.probability.decryptor.name }}{% endif %}.
+        Your skills couldn't be matched to this blueprint, so your real chance is probably higher.
+        {% else %}
+        isn't known: the app has no invention figures for this blueprint.
+        {% endif %}
+        <br><br>
+        <strong>Each success costs</strong> the total divided by the successes you can expect. That is the one to judge by,
+        because not every attempt works.
+        <br><br>
+        {% if result.probability and result.probability.decryptor %}
+        A copy comes out at ME 2% and TE 4%. The {{ result.probability.decryptor.name }} changes that by
+        {{ "{:+d}".format(result.probability.decryptor.me_modifier) }} ME, {{ "{:+d}".format(result.probability.decryptor.te_modifier) }} TE
+        and {{ "{:+d}".format(result.probability.decryptor.run_modifier) }} runs. One is used up per attempt, and it is in the
+        materials below.
+        <br><br>
+        {% elif result.probability %}
+        Without a decryptor a copy always comes out at ME 2% and TE 4%.
+        <br><br>
+        {% endif %}
+        <strong>Materials</strong> you already hold count at what you paid; the rest is at today's prices. The blueprint's own ME
+        doesn't reduce them.
+        {% if result.install_cost_breakdown %}
+        <br><br>
+        <strong>Install cost</strong> is an estimate: 2% of what the invented item's materials are worth, times the attempts,
+        times the system's cost index ({{ "%.2f"|format(result.install_cost_breakdown.cost_index * 100) }}%), the station's tax
+        ({{ "%.2f"|format(result.install_cost_breakdown.facility_tax_rate * 100) }}%, an NPC station's) and the SCC surcharge
+        ({{ "%.1f"|format(result.install_cost_breakdown.scc_surcharge_rate * 100) }}%).
+        {% if result.system_id_is_estimated %}The app doesn't know which system this blueprint's structure is in, so it used
+        {{ result.hub_name }}'s.{% endif %}
+        {% elif result.install_cost_is_unknown %}
+        <br><br>
+        <strong>Install cost</strong> couldn't be worked out and is counted as 0, so the total is too low.
+        {% endif %}
+        {% endcall %}
+    </div>
+    <div class="stats">
+        <div class="stat"><small>Materials</small><strong>{{ result.material_cost | price }}</strong></div>
+        <div class="stat"><small>Install cost</small><strong>{{ result.install_cost | price }}</strong></div>
+        <div class="stat"><small>Total for {{ result.attempts }}</small><strong>{{ result.total_cost | price }}</strong></div>
+        {% if result.seconds is not none %}
+        <div class="stat" title="All of the attempts in one job, at an NPC station."><small>Takes</small><strong>{{ result.seconds | how_long }}</strong></div>
+        {% endif %}
+        <div class="stat"><small>Chance each</small>{% if chance is not none %}<strong>{{ "%.1f"|format(chance * 100) }}%</strong>{% else %}<span class="muted">unknown</span>{% endif %}</div>
+        <div class="stat"><small>Successes to expect</small>{% if result.expected_successes is not none %}<strong>{{ "%.2f"|format(result.expected_successes) }}</strong>{% else %}<span class="muted">unknown</span>{% endif %}</div>
+        <div class="stat"><small>Each success costs</small>{% if result.cost_per_expected_success is not none %}<strong>{{ result.cost_per_expected_success | price }}</strong>{% else %}<span class="muted">unknown</span>{% endif %}</div>
+    </div>
+    {{ skill_warning(result.skill_gate, "invention") }}
+    {% if result.attempts_exceed_available_runs %}
+    <div class="warn-box">
+        This copy only has {{ result.bpc_runs_available }} run{{ "s" if result.bpc_runs_available != 1 else "" }} left and each attempt uses one,
+        so you can't make all {{ result.attempts }} on it. The figures are still for all of them.
+    </div>
+    {% endif %}
+    <div class="bar">
+        <strong>Materials</strong>
+        <span class="muted">{% if result.probability and result.probability.final_runs is not none %}A success gives a copy with {{ result.probability.final_runs }} run{{ "s" if result.probability.final_runs != 1 else "" }}, ME {{ result.probability.final_me }}%, TE {{ result.probability.final_te }}%{% endif %}</span>
+        <span class="push">{{ copy_buttons("invention-materials-items", result.material_line_items) }}</span>
+    </div>
+    <div class="scroller">{{ materials_table(result.material_line_items, result.material_cost, result.hub_name) }}</div>
+    {% endif %}
+    </div>
+</div>

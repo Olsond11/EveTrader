@@ -3,19 +3,13 @@
 
   EXTRACTED FROM report.html, 2026-11-29, when the LP Store tab needed
   the same behaviour. The alternative was a third copy of this logic in
-  production.html -- this app already carries two (report.html's and
-  templates/arbitrage.html's older one), and the bug the comment below
+  production.html -- this app already carried two (report.html's and an
+  older one in arbitrage.html, gone since 2026-12-23), and the bug the comment below
   records, where sorting silently did nothing because the browser's
   implicit <tbody> was overlooked, is exactly what a third copy invites.
 
   OPT IN per table with the data-sortable attribute. Nothing on a page
   that includes this changes unless a table asks for it.
-
-  The arbitrage.html copy is deliberately left alone: it carries
-  behaviour specific to that page (stripping the security badge from a
-  station name, keeping an expandable sub-row attached to its parent)
-  and nothing tests it, so folding it in is its own change with its own
-  verification.
 
   Include it ONCE anywhere in the body -- it brings its own <style> and
   <script> tags, and it waits for DOMContentLoaded, so it does not
@@ -50,15 +44,7 @@
        Health / Arbitrage Alerts are short alert lists where sorting
        earns nothing. The helper below pins tr.totals to the bottom
        regardless, so switching another table on later is a one-attribute
-       change rather than a rewrite.
-
-       NOT SHARED WITH templates/arbitrage.html, which has its own older
-       copy of this idea -- deliberately, for now. That page's version
-       carries behaviour specific to it (stripping the security badge
-       glued to the front of a station name, keeping the expandable
-       hub-compare sub-row attached to its parent row) and nothing tests
-       it, so folding the two together is its own change with its own
-       verification, not a side effect of this one. */
+       change rather than a rewrite. */
     (function () {
         // Cells that mean "no value here" sort to the BOTTOM in both
         // directions, so flipping the arrow never parades a column of
@@ -69,7 +55,10 @@
 
         function cellText(row, index) {
             const cell = row.children[index];
-            return cell ? cell.textContent.trim() : '';
+            if (!cell) return '';
+            // data-sort, where what is shown is not what should be
+            // compared: "8d" beside "21d", or a word among prices.
+            return cell.dataset.sort !== undefined ? cell.dataset.sort : cell.textContent.trim();
         }
 
         function asNumber(text) {
@@ -91,7 +80,19 @@
             // and sorting silently did nothing on every table on the page.
             // Row 0 is the header; tr.totals rows are footers and stay put.
             return Array.from(table.rows).slice(1)
-                .filter((r) => !r.classList.contains('totals'));
+                .filter((r) => !r.classList.contains('totals') && !r.classList.contains('band'));
+        }
+
+        // A row with a heading over the ones below it (tr.band) stays where it
+        // is, and so do they: each part is sorted by itself.
+        function partOf(table) {
+            const parts = new Map();
+            let band = null, number = 0;
+            Array.from(table.rows).slice(1).forEach(function (row) {
+                if (row.classList.contains('band')) { band = row; number += 1; }
+                else { parts.set(row, { band: band, number: number }); }
+            });
+            return parts;
         }
 
         function totalsRows(table) {
@@ -110,6 +111,7 @@
             function sortBy(columnIndex, th) {
                 const rows = sortableRows(table);
                 if (rows.length < 2) return;
+                const parts = partOf(table);
 
                 // Decide numeric-vs-text from the DATA, not from the column
                 // heading: a column counts as numeric only if every cell
@@ -142,6 +144,8 @@
                 activeIndex = columnIndex;
 
                 scored.sort(function (a, b) {
+                    const apart = parts.get(a.row).number - parts.get(b.row).number;
+                    if (apart) return apart;
                     // Blanks last in BOTH directions -- deliberately not
                     // flipped with the rest, see NO_VALUE above.
                     if (a.empty !== b.empty) return a.empty ? 1 : -1;
@@ -170,7 +174,12 @@
                 // need removing first. The totals footer is re-appended
                 // after the data so it stays at the bottom.
                 const frag = document.createDocumentFragment();
-                scored.forEach(function (s) { frag.appendChild(s.row); });
+                let band = null;
+                scored.forEach(function (s) {
+                    const own = parts.get(s.row).band;
+                    if (own !== band) { band = own; frag.appendChild(band); }
+                    frag.appendChild(s.row);
+                });
                 totalsRows(table).forEach(function (r) { frag.appendChild(r); });
                 (table.tBodies[0] || table).appendChild(frag);
             }
@@ -181,7 +190,8 @@
                 if (!th.textContent.trim()) return;
 
                 th.classList.add('sortable');
-                th.title = 'Click to sort';
+                // Keep what a heading explains; only add to it.
+                th.title = th.title ? th.title + ' (Click to sort.)' : 'Click to sort';
                 th.setAttribute('role', 'button');
                 th.setAttribute('tabindex', '0');
                 th.setAttribute('aria-sort', 'none');

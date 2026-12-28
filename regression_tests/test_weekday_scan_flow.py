@@ -52,7 +52,7 @@ client = flaskapp.app.test_client()
 resp = client.get("/trends?view=weekday&hub=Jita")
 assert resp.status_code == 200, resp.status_code
 html = resp.get_data(as_text=True)
-assert "Best Days to Buy" in html
+assert "Best days to buy" in html
 assert "No scan has been run yet" in html
 assert 'id="weekday-scan-btn"' in html
 print("OK: GET /trends?view=weekday renders the tab with an empty-state prompt before any scan")

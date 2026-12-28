@@ -37,56 +37,47 @@
 </span>
 {% endmacro %}
 
-{#
-   The three ways a shopping list can be holding back material you really
-   do own (the maintainer, 2026-10-13: "I have been short on some items when I go to
-   build"). Shared by both shopping lists -- the manufacturing one and the
-   invention one -- because a datacore in the wrong station is the same
-   problem as a mineral in the wrong station, and the invention tab had no
-   build location at all until this change.
-#}
-{% macro stock_notices(sl) %}
-{% if sl.owned_elsewhere %}
-<div class="warn-box">
-    <strong>You own some of this, but not here.</strong> Not counted as "already owned"
-    below, because it isn't at the station you're building at:
-    <ul style="margin: 6px 0 0 18px;">
-        {% for e in sl.owned_elsewhere %}
-        <li>{{ "{:,}".format(e.total) }} &times; {{ e.name }} &mdash;
-            {% for l in e.locations %}{{ "{:,}".format(l.qty) }} at {{ l.station }}{% if not loop.last %}; {% endif %}{% endfor %}</li>
-        {% endfor %}
-    </ul>
-    <span class="muted" style="display: block; margin-top: 6px;">Haul it in and you won't need to buy it
-    &mdash; the "Cheapest hub per material, hauled in instead" option further down prices that trade-off
-    for market purchases, but it can't move stock you already own for you.</span>
-</div>
-{% endif %}
+{# Where the fee rates on a page come from: the `source` that
+   arbitrage_calculator.get_effective_fee_components gives with them. #}
+{% macro rates_from(source) %}
+{%- if source == "skills" %}The rates come from your primary character's Accounting and Broker Relations.
+{%- elif source == "charged" %}The broker fee is what EVE last charged you there, so your standings are in it. The sales tax comes from your Accounting.
+{%- elif source in ("typed", "name") %}The broker fee is the structure owner's rate and EVE's own on top. The sales tax comes from your Accounting.
+{%- elif source == "history" %}The rates are worked out from the fees you have really paid, because your skills haven't been read yet.
+{%- else %}The rates are EVE's own, because no skills have been read yet. Yours are probably lower.
+{%- endif %}
+{%- endmacro %}
 
-{% if sl.owned_stuck_in_ships %}
-<div class="warn-box">
-    <strong>Owned, at hand, and still not usable.</strong> This is in a ship, a container, a fitted
-    slot, or sitting in Deliveries &mdash; an industry job can only pull from the hangar itself, so it
-    isn't counted as "already owned":
-    {% for a in sl.owned_stuck_in_ships %}{{ "{:,}".format(a.qty) }} &times; {{ a.name }}{% if not loop.last %}, {% endif %}{% endfor %}.
-    <span class="muted" style="display: block; margin-top: 6px;">Drag it into the hangar and it counts
-    &mdash; no need to buy it.</span>
-</div>
-{% endif %}
+{# The two halves of Jobs: what is running, and what came of the ones that did. #}
+{% macro jobs_views(on) %}
+<nav class="seg" aria-label="Jobs">
+    <a href="/jobs"{% if on == "now" %} class="active" aria-current="page"{% endif %}>Now</a>
+    <a href="/jobs/results"{% if on == "results" %} class="active" aria-current="page"{% endif %}>How they turned out</a>
+</nav>
+{% endmacro %}
 
-{% if sl.owned_asset_safety %}
-<div class="warn-box">
-    <strong>In asset safety &mdash; owned but not usable.</strong> Excluded from "already owned":
-    {% for a in sl.owned_asset_safety %}{{ "{:,}".format(a.qty) }} &times; {{ a.name }}{% if not loop.last %}, {% endif %}{% endfor %}.
-    Asset-safety stock has to be delivered (and paid for) before it can go into a build, so counting it
-    as material on hand would tell you a build is ready when it isn't.
-</div>
+{# What goes in a "Ship" box: his own ships and the haulers with his skills,
+   each with its cargo space in data-m3, and the one of that size picked
+   (Arbitrage, and one trip on Where to sell). none_picked when something else
+   in the box is. #}
+{% macro ship_options(ships, haulers, m3, none_picked=false) %}
+{% set found = namespace(one=none_picked) %}
+{% for ship in ships if not found.one and ship.cargo_m3 == m3 %}{% set found.one = "own:" ~ ship.id %}{% endfor %}
+{% for faction, kinds in haulers.items() %}{% for name, hold in kinds.items() if not found.one and hold.m3 == m3 %}{% set found.one = faction ~ ":" ~ name %}{% endfor %}{% endfor %}
+<option value="custom"{% if not found.one %} selected{% endif %}>Any other</option>
+{% if ships %}
+<optgroup label="Your ships">
+    {% for ship in ships %}
+    <option value="{{ ship.id }}" data-m3="{{ ship.cargo_m3 }}"{% if found.one == "own:" ~ ship.id %} selected{% endif %}>{{ ship.name }} ({{ "{:,.0f}".format(ship.cargo_m3) }} m&sup3;)</option>
+    {% endfor %}
+</optgroup>
 {% endif %}
-
-{% if sl.build_location_mixed %}
-<div class="warn-box">
-    The blueprints you selected are at <strong>different stations</strong>, so there's no single build
-    location to check your stock against &mdash; "already owned" below counts material from any of them.
-    Build one station at a time to get a figure you can rely on.
-</div>
-{% endif %}
+{% for faction, kinds in haulers.items() %}
+<optgroup label="{{ faction }} haulers">
+    {% for name, hold in kinds.items() %}
+    <option value="preset:{{ faction }}:{{ name }}" data-m3="{{ hold.m3 }}"{% if found.one == faction ~ ":" ~ name %} selected{% endif %}>{{ name }} ({{ "{:,.0f}".format(hold.m3) }} m&sup3;
+        {%- if hold.skill_name and hold.skill_level is none %}, skills not known{% elif hold.skill_name %}, {{ hold.skill_name }} {{ hold.skill_level }}{% endif %})</option>
+    {% endfor %}
+</optgroup>
+{% endfor %}
 {% endmacro %}

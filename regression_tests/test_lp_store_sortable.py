@@ -24,6 +24,7 @@ import time
 
 import test_support
 test_support.install_stubs()
+test_support.block_item_names()
 test_support.block_market_prices({100: 1_000_000.0, 300: 40_000_000.0, 400: 5.0})
 
 import db
@@ -162,9 +163,17 @@ with sync_playwright() as p:
     assert tables >= 1, "no table on the LP tab opted into sorting"
     sortable_headers = page.eval_on_selector_all(
         f"{RANKED} th.sortable", "els => els.map(e => e.textContent.trim())")
-    assert "ISK/LP" in sortable_headers, (
-        f"the ISK/LP header was never wired up: {sortable_headers}")
-    assert "LP" in sortable_headers, sortable_headers
+    # "ISK per unit spent", not "ISK/LP" (2026-12-16): the denominator is
+    # per row now -- points in an ordinary store, the turn-in item in one
+    # that costs none -- so a header naming LP would be wrong on half the
+    # stores this tab can open.
+    assert "ISK per unit spent" in sortable_headers, (
+        f"the ranking column was never wired up: {sortable_headers}")
+    assert "Spends" in sortable_headers, (
+        f"the cost column was never wired up: {sortable_headers}")
+    assert "ISK/LP" not in sortable_headers, (
+        "a header that says ISK/LP would be a lie on a store paid in items: "
+        f"{sortable_headers}")
     print(f"   {tables} sortable table(s); headers: {sortable_headers}")
 
     rows = column(page, ITEM)
@@ -239,7 +248,7 @@ with sync_playwright() as p:
     tables = page.query_selector_all("table[data-sortable]")
     assert len(tables) == 2, (
         f"expected the ranked and Not-ranked tables, found {len(tables)}")
-    UNRANKED = "table[data-sortable]:nth-of-type(2)"
+    UNRANKED = "#lp-unranked table"
     # The Not-ranked table's columns are Item, LP, Why not, (form).
     unranked_before = column(page, 0, table=UNRANKED)
     ranked_before = column(page, ITEM)
@@ -253,8 +262,9 @@ with sync_playwright() as p:
     print(f"   sorted the ranked table; Not-ranked unchanged: "
           f"{[n.split()[0] for n in unranked_before]}")
 
-    # And the reverse.
+    # And the reverse. One of the two is on show at a time (2026-12-23).
     ranked_now = column(page, ITEM)
+    page.click("[data-part=lp-unranked]")
     page.click(f"{UNRANKED} th:nth-child(2)")
     page.wait_for_timeout(150)
     assert column(page, ITEM) == ranked_now, (

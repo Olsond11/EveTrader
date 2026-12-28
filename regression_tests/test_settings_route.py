@@ -83,6 +83,21 @@ assert 'value="not-a-number"' in html4
 assert '<option value="Jita" selected>' in html4
 print("OK: an invalid field re-renders the form with an error banner and preserves every typed value, including the valid ones")
 
+# THE ERROR PAGE IS A FULL PAGE, not a stripped-down one. Both renders of
+# settings.html go through _settings_context for this reason: the error
+# path used to hand-copy a subset of the GET's variables, so every panel
+# added to this screen worked until someone typed a bad number and then
+# raised UndefinedError -- a 500 on the one page whose job is to say what
+# went wrong. Asserting on panels from three different features, so the
+# next one that gets added is covered by at least one of them.
+for marker, panel in [("EVE application (ESI)", "the ESI identity panel"),
+                      ("Check for new versions", "the updates panel"),
+                      ("Log file", "the log-file panel")]:
+    assert marker in html4, (
+        f"{panel} is missing from the validation-error render. Both renders must go "
+        "through _settings_context; a hand-copied context is how this page 500s on bad input.")
+print("OK: the error re-render carries the same panels as a normal GET")
+
 # Confirm nothing was actually written on the failed submission (still the values from step 2/3)
 assert hauler_config.get_hauler_rates()["max_cargo_m3"] == 50000.0
 print("OK: a validation failure writes nothing -- previous valid settings are untouched")

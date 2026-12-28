@@ -1,16 +1,19 @@
 import os
+import re
 import time
 import traceback
 import requests
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 import db
 from db import get_connection, get_primary_character_id
 from auth import get_token
 from esi_client import get_headers, BASE_URL
-from esi_client import fetch_item_names, store_items
+from esi_client import fetch_item_names, store_items, unnamed_type_ids
+import market_browser
 import market_universe
+import price_tick
 # NOTE: station_trading is intentionally NOT imported at module level here.
 # arbitrage_calculator imports get_item_name from THIS module, and
 # station_trading imports from arbitrage_calculator -- so an eager
@@ -132,7 +135,14 @@ def store_character_orders(orders):
     cur.execute("SELECT order_id FROM character_orders")
     existing_ids = {row[0] for row in cur.fetchall()}
     stale_ids = existing_ids - current_order_ids
+    detected_at = datetime.now(timezone.utc).isoformat()
     for stale_id in stale_ids:
+        # The last chance to write down where it was (market_share.py). Until
+        # 2026-12-25 nobody did, and something he had tried to sell at Dodixie
+        # and then taken to Jita looked like it hadn't sold at Jita.
+        cur.execute("UPDATE order_change_log SET gone_at = ?, region_id = "
+                    "(SELECT region_id FROM character_orders WHERE order_id = ?) WHERE order_id = ?",
+                    (detected_at, stale_id, stale_id))
         cur.execute("DELETE FROM character_orders WHERE order_id = ?", (stale_id,))
 
     # Snapshot what we already had on file for each order BEFORE
@@ -144,7 +154,6 @@ def store_character_orders(orders):
         row[0]: {"price": row[1], "volume_remain": row[2], "issued": row[3]}
         for row in cur.fetchall()
     }
-    detected_at = datetime.now(timezone.utc).isoformat()
 
     # insert new orders, or update existing ones WITHOUT touching last_alerted_price
     for o in orders:
@@ -231,14 +240,6 @@ def store_character_orders(orders):
     conn.close()
 
 
-def fetch_region_order_book(region_id, type_id):
-    url = f"{BASE_URL}/markets/{region_id}/orders/"
-    params = {"order_type": "all", "type_id": type_id}
-    resp = requests.get(url, params=params, timeout=ESI_REQUEST_TIMEOUT)
-    resp.raise_for_status()
-    return resp.json()
-
-
 # Orders sitting in one of the 5 major hub regions can OPPORTUNISTICALLY
 # reuse Station Trading's shared, unfiltered order-book cache
 # (station_trading.peek_full_hub_caches(), backed by
@@ -257,47 +258,57 @@ def fetch_region_order_book(region_id, type_id):
 #
 # When the shared cache isn't warm (or doesn't have this exact type_id --
 # it's unfiltered, so a genuine miss there just means "no orders of this
-# type anywhere in the region"), this falls back to the original
-# lightweight single-type_id live fetch, short-cached (60s) so repeatedly
-# loading the page doesn't refetch on every single view.
+# type anywhere in the region"), this falls back to asking for the one
+# item, through market_browser like every other single-item lookup. Until
+# 2026-12-22 this module had a copy of that fetch of its own, which read
+# only the first page and took no notice of the rate limit.
 _HUB_NAME_BY_REGION = {region_id: name for name, region_id in market_universe.HUBS.items()}
 
-_ORDER_BOOK_CACHE_TTL_SECONDS = 60
-_ORDER_BOOK_CACHE = {}  # (region_id, type_id) -> {"expires_at": ..., "book": [...]}
 
-
-def _fetch_short_cached_order_book(region_id, type_id):
-    key = (region_id, type_id)
-    cached = _ORDER_BOOK_CACHE.get(key)
-    now = time.time()
-    if cached and now < cached["expires_at"]:
-        return cached["book"]
-
-    book = fetch_region_order_book(region_id, type_id)
-    _ORDER_BOOK_CACHE[key] = {"expires_at": now + _ORDER_BOOK_CACHE_TTL_SECONDS, "book": book}
-    return book
+def _shared_hub_book(region_id, type_id):
+    """This item's orders from the shared hub cache, or None if it has nothing to say."""
+    hub_name = _HUB_NAME_BY_REGION.get(region_id)
+    if hub_name is None:
+        return None
+    import station_trading  # lazy -- see import-cycle note near the top of this file
+    hub_caches = station_trading.peek_full_hub_caches()
+    if hub_caches is None:
+        return None
+    entry = hub_caches.get(hub_name, {}).get(type_id)
+    return entry["buy"] + entry["sell"] if entry else []
 
 
 def get_order_book_for_check(region_id, type_id):
     """
     Competing-order lookup shared by find_undercuts() and
     _fetch_one_order_status(). See module comment above: this only ever
-    READS the shared hub cache, never builds it, and falls back to a
-    short-cached live fetch whenever the shared cache can't answer.
+    READS the shared hub cache, never builds it, and falls back to a live
+    fetch of the one item whenever the shared cache can't answer.
     """
-    hub_name = _HUB_NAME_BY_REGION.get(region_id)
-    if hub_name is not None:
-        import station_trading  # lazy -- see import-cycle note near the top of this file
-        hub_caches = station_trading.peek_full_hub_caches()
-        if hub_caches is not None:
-            entry = hub_caches.get(hub_name, {}).get(type_id)
-            if entry is None:
-                return []
-            return entry["buy"] + entry["sell"]
-        # Shared cache isn't warm right now -- fall through to the live
-        # path below instead of forcing a rebuild.
+    book = _shared_hub_book(region_id, type_id)
+    if book is not None:
+        return book
+    # Shared cache isn't warm right now -- ask for the one item instead of
+    # forcing a rebuild.
+    return market_browser.fetch_region_order_book(region_id, type_id)
 
-    return _fetch_short_cached_order_book(region_id, type_id)
+
+# How old a price check the Overview will still show.
+KNOWN_PRICES_MAX_AGE_SECONDS = 1800
+
+
+def known_order_statuses():
+    """
+    get_order_statuses, without asking ESI for anything.
+
+    For the Overview, whose "undercut" list is one item among several. It
+    used to run the full check, one ESI request per order, before it could
+    draw anything; fifty orders held the page up for ten to sixteen
+    seconds after each refresh (2026-12-22). The refresh now does that
+    check itself and this reads the result. An order nobody has checked
+    yet comes back status_unknown.
+    """
+    return get_order_statuses(ask_esi=False)
 
 
 # Set by find_undercuts on every run: how many real undercuts were
@@ -352,19 +363,16 @@ def find_undercuts():
     """)
     my_orders = cur.fetchall()
 
+    own_order_ids = {row[0] for row in my_orders}
     undercuts = []
 
     for order_id, type_id, is_buy_order, my_price, location_id, region_id, last_alerted_price in my_orders:
         book = get_order_book_for_check(region_id, type_id)
 
-        competing = [
-            o for o in book
-            if o["location_id"] == location_id
-            and bool(o.get("is_buy_order", False)) == bool(is_buy_order)
-            and o["order_id"] != order_id
-        ]
+        best_competing_price = _best_competing_price(
+            book, location_id, order_id, is_buy_order, own_order_ids)
 
-        if not competing:
+        if best_competing_price is None:
             # Nothing to compare against right now (e.g. the last other
             # order in this book just filled/cancelled). Fall through to
             # the same "no longer undercut" reset below rather than
@@ -372,12 +380,9 @@ def find_undercuts():
             # earlier undercut doesn't linger forever once there's nothing
             # left to have been undercut by.
             am_undercut = False
-            best_competing_price = None
         elif is_buy_order:
-            best_competing_price = max(o["price"] for o in competing)
             am_undercut = best_competing_price > my_price
         else:
-            best_competing_price = min(o["price"] for o in competing)
             am_undercut = best_competing_price < my_price
 
         if am_undercut and best_competing_price != last_alerted_price:
@@ -398,7 +403,7 @@ def find_undercuts():
             can_follow = None
             floor = breakeven_by_type.get(type_id)
             if not is_buy_order and floor is not None:
-                follow_price = round(best_competing_price - 0.01, 2)
+                follow_price = price_tick.next_below(best_competing_price)
                 can_follow = follow_price >= floor
                 if respect_floor and not can_follow:
                     suppressed["under_floor"] += 1
@@ -480,7 +485,8 @@ def post_to_discord(message):
         # reject the whole thing and reporting nothing at all.
         kept = message[:DISCORD_MAX_CHARS].rsplit("\n", 1)[0]
         message = kept + "\n_(trimmed -- more than Discord will take in one message.)_"
-    resp = requests.post(DISCORD_WEBHOOK_URL, json={"content": message})
+    resp = requests.post(DISCORD_WEBHOOK_URL, json={"content": message},
+                         timeout=ESI_REQUEST_TIMEOUT)
     print(f"Discord response status: {resp.status_code}")
     if resp.status_code >= 300:
         print(f"Discord error: {resp.text}")
@@ -548,9 +554,9 @@ def sync_character_orders(char_id, token):
     """
     orders = fetch_character_orders(char_id, token)
 
-    unique_type_ids = {o["type_id"] for o in orders}
-    names_data = fetch_item_names(unique_type_ids)
-    store_items(names_data)
+    new_type_ids = unnamed_type_ids({o["type_id"] for o in orders})
+    if new_type_ids:
+        store_items(fetch_item_names(new_type_ids))
 
     store_character_orders(orders)
 
@@ -603,9 +609,13 @@ def run_undercut_check():
         print(f"Found {len(undercuts)} undercut(s), alert sent.")
     else:
         print("No undercuts found.")
-def _best_competing_price(book, location_id, order_id, is_buy_order):
+def _best_competing_price(book, location_id, order_id, is_buy_order, own_order_ids=()):
     """
     The price to beat at ONE location, or None when nobody else is there.
+
+    own_order_ids are all of your orders, not just this one: with two
+    orders up for the same item, the dearer used to read as undercut by the
+    cheaper, which is you.
 
     None is the whole point. The caller used to substitute your own price
     for this, which made "nobody to compare against" render exactly like
@@ -622,13 +632,15 @@ def _best_competing_price(book, location_id, order_id, is_buy_order):
         if o["location_id"] == location_id
         and bool(o.get("is_buy_order", False)) == bool(is_buy_order)
         and o["order_id"] != order_id
+        and o["order_id"] not in own_order_ids
     ]
     if not competing:
         return None
     return max(o["price"] for o in competing) if is_buy_order else min(o["price"] for o in competing)
 
 
-def _compare_against_hubs(type_id, order_id, is_buy_order, my_price, own_location_id, compare_hubs):
+def _compare_against_hubs(type_id, order_id, is_buy_order, my_price, own_location_id, compare_hubs,
+                          own_order_ids=()):
     """
     What the same order would be up against at each selected trade hub.
 
@@ -673,7 +685,7 @@ def _compare_against_hubs(type_id, order_id, is_buy_order, my_price, own_locatio
             comparisons.append({"hub": hub_name, "best_price": None, "beats_you": False,
                                 "unknown": True, "is_own_location": False})
             continue
-        best = _best_competing_price(hub_book, station_id, order_id, is_buy_order)
+        best = _best_competing_price(hub_book, station_id, order_id, is_buy_order, own_order_ids)
         if best is None:
             beats_you = False
         elif is_buy_order:
@@ -685,7 +697,7 @@ def _compare_against_hubs(type_id, order_id, is_buy_order, my_price, own_locatio
     return comparisons
 
 
-def _fetch_one_order_status(order_row, compare_hubs=()):
+def _fetch_one_order_status(order_row, compare_hubs=(), own_order_ids=(), ask_esi=True):
     (order_id, type_id, name, is_buy_order, my_price, location_id, region_id,
      volume_remain, issued, duration) = order_row
 
@@ -702,10 +714,17 @@ def _fetch_one_order_status(order_row, compare_hubs=()):
     # -- a bare network hiccup on either path should degrade to "Unknown"
     # the same way, not surface as a 500.
     book = None
-    for attempt in range(2):
+    if not ask_esi:
+        book = _shared_hub_book(region_id, type_id)
+        if book is None:
+            book = market_browser.last_known_order_book(
+                region_id, type_id, KNOWN_PRICES_MAX_AGE_SECONDS)
+    for attempt in range(2 if ask_esi else 0):
         try:
             book = get_order_book_for_check(region_id, type_id)
             break
+        except (market_browser.RateLimited, requests.exceptions.HTTPError):
+            break       # asking again half a second later won't change it
         except Exception:
             if attempt == 0:
                 time.sleep(0.5)
@@ -738,7 +757,7 @@ def _fetch_one_order_status(order_row, compare_hubs=()):
             "security_label": security_label,
         }
 
-    best_price = _best_competing_price(book, location_id, order_id, is_buy_order)
+    best_price = _best_competing_price(book, location_id, order_id, is_buy_order, own_order_ids)
     has_competition = best_price is not None
     if not has_competition:
         # Nobody else is here. Still "best" in the sense that nothing beats
@@ -771,7 +790,8 @@ def _fetch_one_order_status(order_row, compare_hubs=()):
         "best_price": best_price,
         "has_competition": has_competition,
         "hub_comparisons": _compare_against_hubs(
-            type_id, order_id, is_buy_order, my_price, location_id, compare_hubs),
+            type_id, order_id, is_buy_order, my_price, location_id, compare_hubs,
+            own_order_ids),
         "is_best": is_best,
         "status_unknown": False,
         "location_id": location_id,
@@ -784,7 +804,7 @@ def _fetch_one_order_status(order_row, compare_hubs=()):
     }
 
 
-def get_order_statuses(max_workers=10, compare_hubs=()):
+def get_order_statuses(max_workers=10, compare_hubs=(), ask_esi=True):
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("""
@@ -793,6 +813,11 @@ def get_order_statuses(max_workers=10, compare_hubs=()):
                co.issued, co.duration
         FROM character_orders co
         JOIN items i ON co.type_id = i.type_id
+        -- Explicit, because "no ORDER BY" is not an order. SQLite happens
+        -- to return rowid order today and is free not to tomorrow; with
+        -- the thread pool now preserving this sequence, it is what the
+        -- page's row order ultimately rests on.
+        ORDER BY co.order_id
     """)
     my_orders = cur.fetchall()
     conn.close()
@@ -818,11 +843,27 @@ def get_order_statuses(max_workers=10, compare_hubs=()):
     # case by however many orders you have open. This is the same
     # ThreadPoolExecutor pattern already used for station-name/volume
     # cache warming elsewhere in the app.
-    statuses = []
+    # COLLECTED IN SUBMISSION ORDER, not completion order. as_completed
+    # returns whichever lookup finished first, so the rows arrived in a
+    # different sequence on every refresh -- and the only sort applied
+    # afterwards is by under_breakeven, which is stable and therefore
+    # preserves whatever random order it was handed. The page reshuffled
+    # under you on every reload.
+    #
+    # test_breakeven_visibility already asserts that sort is stable, for
+    # exactly this reason ("reshuffling orders that are fine makes the
+    # page move under him every reload") -- but it asserts it against a
+    # FIXED list, so it could never see that the list itself arrived
+    # shuffled. Found 2026-12-17 by a browser test that clicked the
+    # second row and got the first.
+    #
+    # .result() in order costs nothing extra: every lookup has to finish
+    # before this function returns either way.
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = [pool.submit(_fetch_one_order_status, row, compare_hubs) for row in my_orders]
-        for future in as_completed(futures):
-            statuses.append(future.result())
+        own_order_ids = {row[0] for row in my_orders}
+        futures = [pool.submit(_fetch_one_order_status, row, compare_hubs, own_order_ids, ask_esi)
+                   for row in my_orders]
+        statuses = [future.result() for future in futures]
 
     _attach_order_age(statuses)
     _attach_breakeven(statuses)
@@ -850,7 +891,48 @@ def get_order_statuses(max_workers=10, compare_hubs=()):
     # everything else keeps the order it already had, and buy orders are
     # untouched (they have no floor and all sort equal).
     statuses.sort(key=lambda s: not s.get("under_breakeven"))
+    if ask_esi:
+        _remember_undercut_count(statuses)
     return statuses
+
+
+_LAST_UNDERCUT = {"count": 0, "at": None}
+
+
+def _remember_undercut_count(statuses):
+    checked = [s for s in statuses if not s.get("status_unknown")]
+    if statuses and not checked:
+        return      # every check failed: that is not news about any order
+    _LAST_UNDERCUT.update({"count": sum(1 for s in checked if not s["is_best"]),
+                           "at": time.time()})
+
+
+def last_undercut_count():
+    """
+    {"count", "ago"} from the last time the orders were checked, or None
+    if they have not been. For the side menu, which is drawn on every
+    page and so must not cost an ESI call per order to draw.
+    """
+    if _LAST_UNDERCUT["at"] is None:
+        return None
+    minutes = int((time.time() - _LAST_UNDERCUT["at"]) / 60)
+    ago = "just now" if minutes < 1 else f"{minutes} min ago"
+    return {"count": _LAST_UNDERCUT["count"], "ago": ago}
+
+
+def short_station_name(name):
+    """
+    "Dodixie IX - Moon 20 - Federation Navy Assembly Plant" -> "Dodixie".
+
+    The system is what tells two orders apart at a glance; the rest is
+    three lines of a narrow column. Drops the planet numeral and any
+    "(Alias)" from the part before the first " - ". Player structures are
+    named "System - Whatever", so they come out right as well.
+    """
+    if not name:
+        return name
+    system = re.sub(r"\s*\([^)]*\)", "", name.split(" - ")[0]).strip()
+    return re.sub(r"\s+[IVXL]+$", "", system) or name
 
 
 # An order within this many days of expiring is worth pointing at. The maintainer,
@@ -1061,9 +1143,8 @@ def _attach_reprice_cost(statuses):
         if not best or not my_price or not qty:
             continue
 
-        # Undercut by the smallest amount EVE's own price granularity
-        # makes meaningful rather than by a made-up step: 0.01 ISK.
-        new_price = round(best - 0.01, 2)
+        # The next price down that EVE will accept (see price_tick).
+        new_price = price_tick.next_below(best)
         if new_price <= 0 or new_price >= my_price:
             # Already at or under the best price -- nothing to preview.
             continue

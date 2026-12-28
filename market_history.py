@@ -5,29 +5,40 @@ Persists ESI's full daily market history (average/highest/lowest price,
 order_count, volume) per (region_id, type_id, date) so the Trends page can
 show a real day-by-day chart over roughly the last year.
 
-This is deliberately separate from station_trading._get_liquidity_stats,
-which hits the exact same ESI endpoint (esi_client.fetch_market_history)
-but immediately collapses it down to a 7-day rolling average for the
-margin-trade liquidity filter and stores no per-day rows or prices at all.
-That mechanism, its market_history_cache table, and its TTL are untouched
-by this module -- this is a fully independent cache with its own table
-(market_history / market_history_sync, see Schema.sql), so neither one's
-shape or freshness decisions affect the other.
+Station Trading's liquidity filter reads this too. Until 2026-12-22 it kept
+a table of 7-day averages of its own from the same endpoint.
+
+ESI PUBLISHES NOTHING FOR A DAY WITH NO TRADES. There is no zero row; the
+day is simply missing. Of 2,670 item-and-region histories in the maintainer's database
+that day, 1,519 had missing days and not one of 820,000 rows had a volume of
+zero. So "the last 30 rows" is only the last 30 days for something that
+trades every day. For a slow item it can reach back a year, and averaging
+over the rows gives units per day-it-traded, not units per day: 560 of them
+read more than half again too high, 351 more than three times, and 214 that
+nobody had bought for a month still showed a healthy daily volume. Windows
+here are counted in days, and per_day divides by the days.
 
 ESI only publishes a new day's history entry once per UTC day, so a ~24h
 fetch TTL is as fresh as this data ever gets -- reloading the Trends page
 sooner than that just reads back what's already stored.
 """
 
+import statistics
 import time
+from datetime import datetime, timedelta, timezone
 
-from db import get_connection
+from db import get_connection, remembered
 from esi_client import fetch_item_names, fetch_market_history, store_items
 
 SYNC_TTL_SECONDS = 24 * 60 * 60
 
+# Old enough to ask again, for a scan. "How fast does this sell" is worth the
+# same a few days later, and ESI only answers 100 of these a minute: a scan
+# that insisted on today's would spend its time in that queue.
+SCAN_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
 
-def _is_fresh(region_id, type_id):
+
+def is_fresh(region_id, type_id, max_age=SYNC_TTL_SECONDS):
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
@@ -36,7 +47,7 @@ def _is_fresh(region_id, type_id):
     )
     row = cur.fetchone()
     conn.close()
-    return row is not None and (time.time() - row[0]) < SYNC_TTL_SECONDS
+    return row is not None and (time.time() - row[0]) < max_age
 
 
 def _ensure_item_known(type_id):
@@ -58,16 +69,16 @@ def _ensure_item_known(type_id):
     store_items(names_data)
 
 
-def ensure_history_synced(region_id, type_id, force=False):
+def ensure_history_synced(region_id, type_id, force=False, max_age=SYNC_TTL_SECONDS):
     """
     Fetches and persists full daily history for one (region, item) if the
-    local copy is missing or older than SYNC_TTL_SECONDS. Safe to call on
+    local copy is missing or older than max_age. Safe to call on
     every Trends page view -- it's a no-op most of the time. A type_id
     with genuinely no trade history in this region (fetch_market_history
     returns []) still gets a sync marker recorded, so a real "nothing to
     show" result isn't refetched from ESI on every single page view either.
     """
-    if not force and _is_fresh(region_id, type_id):
+    if not force and is_fresh(region_id, type_id, max_age):
         return
 
     _ensure_item_known(type_id)
@@ -99,6 +110,131 @@ def ensure_history_synced(region_id, type_id, force=False):
     conn.close()
 
 
+def _last_days(history, days, asked_at):
+    """
+    The rows from the `days` days before we asked. From when we ASKED, not
+    from today: what was true of an item last Tuesday is an answer, and
+    counting the days since as days nobody bought it would be inventing one.
+    """
+    if not days:
+        return history
+    asked = (datetime.fromtimestamp(asked_at, timezone.utc) if asked_at
+             else datetime.now(timezone.utc))
+    since = (asked - timedelta(days=days)).date().isoformat()
+    return [row for row in history if row["date"] >= since]
+
+
+def per_day(history, window_days, key="volume"):
+    """
+    Average per DAY over a window, from the rows get_history or peek_history
+    returned for that same window. Divided by the days, not by the rows: see
+    the top of this file. None if there is no history to go by.
+
+    An item that went on sale during the window reads low until it has been
+    around that long, which is the safe direction to be wrong in.
+    """
+    if history is None:
+        return None
+    return sum(row.get(key) or 0 for row in history) / window_days
+
+
+# How many of the latest days of trading say what people pay now.
+USUAL_PRICE_DAYS = 5
+# An asking price this far above that is one nobody has been paying.
+ASKING_TOO_MUCH = 1.10
+
+
+def usual_price(history):
+    """
+    What people have lately paid for an item off the sell orders: the
+    middle one of the highest price on each of the last USUAL_PRICE_DAYS
+    days it traded. None if it hasn't traded.
+
+    THE HIGHEST OF A DAY, because the average has the sales straight into
+    somebody's buy order in it, and he sells from an order of his own.
+
+    MEASURED ON HIS SALES (2026-12-24, 811 days of an item at Dodixie since
+    October): this comes within 10% of what he got 81% of the time, and the
+    middle one of them is spot on. The middle one of the last 30 days,
+    which arbitrage used until then, does it 62% of the time.
+    """
+    highs = [row["highest"] for row in history or [] if row.get("highest")]
+    return statistics.median(highs[-USUAL_PRICE_DAYS:]) if highs else None
+
+
+def usual_prices_before(region_id, type_ids, day):
+    """
+    {type_id: usual_price as it was on the morning of `day`}, for those that
+    had traded in the month before.
+    """
+    conn = get_connection()
+    cur = conn.cursor()
+    prices = {}
+    for type_id in type_ids:
+        cur.execute("SELECT highest_price FROM market_history WHERE region_id = ? AND type_id = ? "
+                    "AND date >= date(?, '-30 days') AND date < ? ORDER BY date", (region_id, type_id, day, day))
+        price = usual_price([{"highest": row[0]} for row in cur.fetchall()])
+        if price:
+            prices[type_id] = price
+    conn.close()
+    return prices
+
+
+def price_to_expect(region_id, type_id, asking):
+    """
+    (price, asking) -- what one of these will sell for if he lists it now,
+    and the lowest asking price when that is NOT it, otherwise None.
+
+    The lowest sell order is a price somebody would LIKE. A Medium Armor
+    Repairer I asked 200,000 at Dodixie the day this was written, while
+    people had been paying 80,000 and building one costs 82,000: the app
+    showed it as money in the bank. So when it is over ASKING_TOO_MUCH
+    above the usual price, the usual price is what counts. Less than that
+    is no more than the usual price is out by itself.
+
+    Reads what is stored, never EVE. With nothing stored, or no sales in a
+    month, the asking price is all there is to go by.
+    """
+    if asking is None or region_id is None:
+        return asking, None
+    usual = usual_price(peek_history(region_id, type_id, days=30))
+    if usual is None or asking <= usual * ASKING_TOO_MUCH:
+        return asking, None
+    return usual, asking
+
+
+# How far back the normal price of an item goes, how many days it has to have
+# traded in there, and how far above it counts as unusually high.
+NORMAL_PRICE_DAYS = 90
+NORMAL_PRICE_NEEDS = 15
+UNUSUALLY_HIGH = 1.30
+
+
+def normal_price(region_id, type_id):
+    """
+    The middle one of the daily highs of the last three months: usual_price over
+    a longer time. None when it hardly traded in them.
+    """
+    highs = [row["highest"] for row in peek_history(region_id, type_id, days=NORMAL_PRICE_DAYS) or [] if row.get("highest")]
+    return statistics.median(highs) if len(highs) >= NORMAL_PRICE_NEEDS else None
+
+
+def normal_price_if_high(region_id, type_id, price):
+    """
+    The normal price of an item, when `price` is unusually far above it, and
+    otherwise None.
+
+    The maintainer started 27 batches at a price like that between September and
+    December 2026. They brought in 155M less than expected; the other 209
+    together brought in more (turned_out.py, 2026-12-25). Most of the 27 did
+    fine: it is a warning, and nothing is counted differently for it.
+    """
+    if price is None or region_id is None:
+        return None
+    normal = normal_price(region_id, type_id)
+    return normal if normal is not None and price >= normal * UNUSUALLY_HIGH else None
+
+
 def peek_history(region_id, type_id, days=365):
     """
     Read-only: whatever is ALREADY stored for this (region, item), with no
@@ -117,6 +253,16 @@ def peek_history(region_id, type_id, days=365):
     volume is a perfectly good basis for "is this item worth carrying",
     and refusing it would put us straight back to fetching.
     """
+    # A list asks for each item three times over: what it sells for, how much
+    # of it sells, and what is normal.
+    rows, synced = remembered(("history", region_id, type_id), lambda: _stored(region_id, type_id))
+    if not rows and synced is None:
+        return None
+    return _last_days(rows, days, synced)
+
+
+def _stored(region_id, type_id):
+    """(everything stored for it, when it was last looked up or None)"""
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("""
@@ -126,15 +272,12 @@ def peek_history(region_id, type_id, days=365):
         ORDER BY date ASC
     """, (region_id, type_id))
     rows = cur.fetchall()
-    cur.execute("SELECT 1 FROM market_history_sync WHERE region_id = ? AND type_id = ?",
+    cur.execute("SELECT fetched_at FROM market_history_sync WHERE region_id = ? AND type_id = ?",
                 (region_id, type_id))
-    ever_synced = cur.fetchone() is not None
+    synced = cur.fetchone()
     conn.close()
 
-    if not rows and not ever_synced:
-        return None
-    result = _rows_to_history(rows)
-    return result[-days:] if days else result
+    return _rows_to_history(rows), synced[0] if synced else None
 
 
 def _rows_to_history(rows):
@@ -151,9 +294,9 @@ def _rows_to_history(rows):
     ]
 
 
-def get_history(region_id, type_id, days=365, force_refresh=False):
+def get_history(region_id, type_id, days=365, force_refresh=False, max_age=SYNC_TTL_SECONDS):
     """
-    Returns up to the most recent `days` days of daily history for one
+    Returns the most recent `days` days of daily history for one
     (region, item), oldest first, each as a dict with date/average/
     highest/lowest/order_count/volume. Syncs from ESI first if the local
     copy is stale or missing (see ensure_history_synced). days=None
@@ -162,20 +305,5 @@ def get_history(region_id, type_id, days=365, force_refresh=False):
 
     See peek_history above for the read-only variant that never fetches.
     """
-    ensure_history_synced(region_id, type_id, force=force_refresh)
-
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("""
-        SELECT date, average_price, highest_price, lowest_price, order_count, volume
-        FROM market_history
-        WHERE region_id = ? AND type_id = ?
-        ORDER BY date ASC
-    """, (region_id, type_id))
-    rows = cur.fetchall()
-    conn.close()
-
-    result = _rows_to_history(rows)
-    if days:
-        result = result[-days:]
-    return result
+    ensure_history_synced(region_id, type_id, force=force_refresh, max_age=max_age)
+    return peek_history(region_id, type_id, days=days) or []

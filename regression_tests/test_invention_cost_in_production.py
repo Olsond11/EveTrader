@@ -83,7 +83,7 @@ assert amort["inventor_blueprint_type_id"] == 100
 assert abs(amort["chance"] - 0.34) < 1e-9
 assert amort["final_runs"] == 10
 expected_material_cost = 1 * 6000.0  # 1 datacore @ market 6000
-expected_eiv = 1 * 1 * 5000.0        # attempts(1) * base_qty(1) * adjusted_price(500)
+expected_eiv = 1 * 0.02 * 10 * 1000.0 # attempts(1) * 2% of the T2 item's materials (10 x type 400)
 expected_install = expected_eiv * (0.02 + 0.0025 + 0.04)
 expected_cost_per_success = (expected_material_cost + expected_install) / 0.34
 expected_cost_per_run = expected_cost_per_success / 10

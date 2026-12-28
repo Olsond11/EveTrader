@@ -1,0 +1,176 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info, jobs_views with context %}
+{% block title %}How your jobs turned out{% endblock %}
+{% block page_class %}fill{% endblock %}
+{#
+   What each batch was expected to earn against what it did (2026-12-25).
+   turned_out.by_item works it out; "expected" and "got" are totals for the
+   units sold, so everything here that says "each" divides by them.
+#}
+{% macro many(n, one) %}{{ "{:,}".format(n) }} {{ one }}{{ "s" if n != 1 }}{% endmacro %}
+{% macro short(isk) %}{% set size = isk | abs %}{{ "-" if isk < 0 }}{{ "{:,.1f}B".format(size / 1e9) if size >= 1e9 else "{:,.1f}M".format(size / 1e6) if size >= 1e5 else "{:,.0f}".format(size) }}{% endmacro %}
+{% macro change(isk, compact=false) %}{% if isk | abs < 0.005 %}<span class="muted">same</span>{% else %}<span class="{{ "good" if isk > 0 else "bad" }}">{{ "+" if isk > 0 }}{{ short(isk) if compact else isk | price }}</span>{% endif %}{% endmacro %}
+{% macro trim(isk) %}{{ "{:,.2f}M".format(isk / 1e6) if isk | abs >= 1e6 else isk | price }}{% endmacro %}
+{% macro pair(was, is, better=none) %}<span title="{{ was | price }} expected, {{ is | price }} in the end"><span class="muted">{{ trim(was) }} &rarr;</span> <span class="{{ "" if better is none else "good" if better else "bad" }}">{{ trim(is) }}</span></span>{% endmacro %}
+{% macro made(isk) %}{{ short(isk | abs) }} {{ "made" if isk >= 0 else "lost" }}{% endmacro %}
+{% set part_names = {"price": "Sold for", "fees": "Fees", "materials": "Materials", "install": "Installing the job", "invention": "Inventing the copy", "profit": "Profit"} %}
+{% set over_words = "all time" if over == "all" else "in the " ~ ranges[over] | lower %}
+{# The one sentence that says where most of the difference came from. #}
+{% macro reason(item) %}
+{% set part, isk = item.why %}{% set was = (item.expected[part] / item.sold) | price %}{% set is = (item.got[part] / item.sold) | price %}
+{%- if part == "price" %}They sold for {{ is }} each, and {{ was }} was expected.
+{%- elif part == "fees" %}Fees came to {{ is }} each, and {{ was }} was expected.
+{%- elif part == "materials" %}The materials cost {{ is }} for each, and {{ was }} was expected.
+{%- else %}Installing the job cost {{ is }} for each, and {{ was }} was expected.
+{%- endif %}
+{% endmacro %}
+{% block extra_style %}
+        .picker .line { display: flex; justify-content: space-between; gap: 10px; }
+        .picker .line > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .picker .line > :last-child { flex: none; }
+        .picker .good, .picker .bad, .stat .good, .stat .bad { font-weight: inherit; }
+        .item { min-height: 0; display: flex; flex-direction: column; }
+        .item[hidden] { display: none; }
+        .item .answer { border-bottom: 1px solid var(--line); font-size: 14px; }
+        .item .each { width: auto; min-width: 560px; margin: 4px 0 14px; }
+        .item .each td, .item .each th { padding-right: 26px; }
+        .item .each tr.sum td { border-top: 1px solid var(--line); border-bottom: 0; font-weight: 600; }
+        .foot { flex: none; padding: 9px 12px; border-top: 1px solid var(--line); background: var(--panel-alt); color: var(--muted); font-size: 13px; }
+{% endblock %}
+{% block content %}
+        <div class="page-head">
+            <h1>Jobs {% call info("How they turned out") %}
+What the things you built were expected to earn, and what they earned. Only for the units you have sold.
+            <br><br>
+            <strong>Expected</strong> is written down when a job starts: what the app says it sells for, the fees with your usual repricing, and
+            what it costs, at the prices of that hour. The app has done that since December 2026. For a job from before, or one started while it had no
+            prices, it is worked out afterwards from the daily prices of the days before the job, and the fees you were
+            paying that month. Those have a star.
+            <br><br>
+            <strong>Got</strong> is what the Overview counts: what you were paid, less the sales tax and that item's share of your broker fees, less what
+            the batch cost. The oldest batch is counted as sold first. A part you built yourself, like the Tech 1 item in a Tech 2 one,
+            counts at what building it cost you.
+            <br><br>
+            EVE doesn't say which attempt invented which copy, so the usual cost of one is counted on both sides. What you paid for a
+            blueprint copy, in ISK or loyalty points, is on neither.
+            {% endcall %}</h1>
+            {{ jobs_views("results") }}
+            <div class="seg push" aria-label="Sold in">
+                {% for key, label in ranges.items() %}<a href="/jobs/results?range={{ key }}" title="Sold {{ "at any time" if key == "all" else "in the " ~ label | lower }}"{% if key == over %} class="active" aria-current="page"{% endif %}>{{ label if key == "all" else key }}</a>{% endfor %}
+            </div>
+        </div>
+
+        <div class="box" style="flex: 1">
+            {% if not items %}
+            <div class="empty"><p><strong>Nothing you built was sold {{ over_words }}.</strong></p>
+                <p>A batch shows up here with its first sale.</p></div>
+            {% else %}
+            {% if total.expected %}
+            {% set off = total.difference %}
+            <div class="stats">
+                <div class="stat"><small>Profit expected</small><strong>{{ total.expected.profit | price }}</strong></div>
+                <div class="stat"><small>Profit you got</small><strong>{{ total.got.profit | price }}
+                    {%- if total.expected.profit > 0 and total.got.profit > 0 %} <small>{{ "{:.0f}%".format(100 * total.got.profit / total.expected.profit) }} of it</small>{% endif %}</strong></div>
+                <div class="stat" title="What the difference between the two is made of."><small>From the selling price</small><strong>{{ change(total.got.price - total.expected.price, true) }}</strong></div>
+                <div class="stat" title="Sales tax and broker fees. Every repricing of an order costs one, and what that usually comes to is expected."><small>From the fees</small><strong>{{ change(total.expected.fees - total.got.fees, true) }}</strong></div>
+                <div class="stat" title="Materials and installing the jobs."><small>From what it cost</small><strong>{{ change(total.expected.materials + total.expected.install - total.got.materials - total.got.install, true) }}</strong></div>
+            </div>
+            {% endif %}
+            <div class="job">
+                <div class="picker">
+                    <input type="search" class="find" id="find-result" placeholder="Find an item" aria-label="Find an item">
+                    <div class="scroller" id="results">
+                    {% for item in items %}
+                    <button type="button" data-item="{{ item.type_id }}">
+                        <span class="line"><span title="{{ item.name }}">{{ item.name }}</span>{% if item.expected %}{{ change(item.difference, true) }}{% endif %}</span>
+                        <small>{{ "{:,}".format(item.sold) }} sold
+                            {%- if item.expected %}: {{ short(item.expected.profit) }} expected, {{ made(item.got.profit) }}{% else %}, no prices from then{% endif %}</small>
+                    </button>
+                    {% endfor %}
+                </div></div>
+                {% for item in items %}
+                <div class="item" id="item-{{ item.type_id }}" hidden>
+                    <div class="bar"><h2>{{ item.name }} <small>{{ "{:,}".format(item.sold) }} sold {{ over_words }}{% if item.unknown and item.expected %}, not counting {{ many(item.unknown, "batch") if item.unknown == 1 else item.unknown ~ " batches" }} there are no prices for{% endif %}</small></h2></div>
+                    {% if item.expected %}
+                    <p class="answer">
+                        {%- if item.why %}You {{ "made" if item.got.profit >= 0 else "lost" }} <strong>{{ item.got.profit | abs | price }}</strong> on {{ "it" if item.sold == 1 else "them" }}, <strong class="{{ "good" if item.difference > 0 else "bad" }}">{{ item.difference | abs | price }} {{ "more" if item.difference > 0 else "less" }}</strong> than expected. {{ reason(item) }}
+                        {%- else %}You {{ "made" if item.got.profit >= 0 else "lost" }} <strong>{{ item.got.profit | abs | price }}</strong> on {{ "it" if item.sold == 1 else "them" }}, about what was expected.{% endif %}</p>
+                    {% endif %}
+                    <div class="scroller">
+                    {% if item.expected %}
+                    <table class="list each">
+                        <thead><tr><th>Each</th><th>Expected</th><th>Got</th><th>Difference</th></tr></thead>
+                        <tbody>
+                        {% for part in ("price", "fees", "materials", "install", "invention", "profit") if item.expected[part] or item.got[part] %}
+                        {% set was = item.expected[part] / item.sold %}{% set is = item.got[part] / item.sold %}
+                        <tr{% if part == "profit" %} class="sum"{% endif %}><td>{{ part_names[part] }}</td><td>{{ was | price }}</td><td>{{ is | price }}</td>
+                            <td>{{ change(is - was if part in ("price", "profit") else was - is) }}</td></tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                    {% endif %}
+                    <table class="list">
+                        <thead><tr><th>Started</th><th>Sold</th>
+                            <th title="Expected, then what you got.">Sold for, each</th><th title="Expected, then what it was. Materials, installing the job and inventing the copy.">Cost, each</th>
+                            <th title="Expected, then what you got, on the ones you sold.">Profit</th><th title="From when the job finished to the last sale so far.">Sold over</th></tr></thead>
+                        <tbody>
+                        {% for b in item.batches %}
+                        <tr>
+                            <td><span data-day="{{ b.began }}" data-is="{{ "Finished" if b.forgotten else "Started" }}"{% if b.jobs > 1 %} data-jobs="{{ b.jobs }} jobs"{% endif %}></span>{% if b.afterwards %} <span class="muted" title="What to expect was worked out afterwards, from the daily prices of the days before the job.">*</span>{% endif %}</td>
+                            <td title="{{ "{:,}".format(b.sold) }} sold {{ over_words }}, of {{ "{:,}".format(b.made) }} built.{% if b.left %} {{ "{:,}".format(b.left) }} left.{% endif %}{% if b.used %} {{ "{:,}".format(b.used) }} neither sold nor there any more: used in another job, fitted, or lost.{% endif %}">
+                                {{- "{:,}".format(b.sold) }} <span class="muted">of {{ "{:,}".format(b.made) }}</span></td>
+                            {% set cost = (b.got.materials + b.got.install + b.got.invention) / b.sold %}
+                            {% if b.expected %}
+                            <td>{{ pair(b.expected.price / b.sold, b.got.price / b.sold) }}</td>
+                            <td>{{ pair((b.expected.materials + b.expected.install + b.expected.invention) / b.sold, cost) }}</td>
+                            <td>{{ pair(b.expected.profit, b.got.profit, b.difference >= 0) }}</td>
+                            {% else %}
+                            <td>{{ trim(b.got.price / b.sold) }}</td><td>{{ trim(cost) }}</td>
+                            <td title="The app doesn't have all the prices from when it started, so it can't tell what to expect. It looks them up a few at a time."><span class="muted">not known &rarr;</span> {{ trim(b.got.profit) }}</td>
+                            {% endif %}
+                            <td>{{ b.days | days("words") }}</td>
+                        </tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+            {% if total.unknown %}<div class="foot">{{ many(total.unknown, "batch") if total.unknown == 1 else total.unknown ~ " batches" }} not counted above: no prices from when {{ "it" if total.unknown == 1 else "they" }} started. The app looks those up a few at a time.</div>{% endif %}
+            {% endif %}
+        </div>
+{% endblock %}
+{% block extra_scripts %}
+<script>
+    (function () {
+        const KEY = 'jobsResult';
+        document.querySelectorAll('[data-day]').forEach(function (cell) {
+            cell.textContent = new Date(cell.dataset.day * 1000).toLocaleDateString([], { month: 'short', day: 'numeric' });
+            cell.title = [cell.dataset.is + ' ' + new Date(cell.dataset.day * 1000).toLocaleString(), cell.dataset.jobs].filter(Boolean).join(', ');
+        });
+        const items = Array.from(document.querySelectorAll('#results button'));
+        if (!items.length) { return; }
+        function open(one) {
+            items.forEach(function (b) {
+                b.classList.toggle('active', b === one);
+                document.getElementById('item-' + b.dataset.item).hidden = b !== one;
+            });
+        }
+        let kept = null;
+        try { kept = sessionStorage.getItem(KEY); } catch (e) { /* not kept */ }
+        const first = items.find((b) => b.dataset.item === kept) || items[0];
+        open(first);
+        first.scrollIntoView({ block: 'nearest' });
+        items.forEach((b) => b.addEventListener('click', function () {
+            open(b);
+            try { sessionStorage.setItem(KEY, b.dataset.item); } catch (e) { /* not kept */ }
+        }));
+        const find = document.getElementById('find-result');
+        find.addEventListener('input', function () {
+            const wanted = find.value.trim().toLowerCase();
+            items.forEach((b) => { b.hidden = !b.textContent.toLowerCase().includes(wanted); });
+        });
+    })();
+</script>
+{% endblock %}

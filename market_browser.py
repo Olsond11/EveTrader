@@ -28,8 +28,10 @@ Two pieces:
 
 import json
 import os
+import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from email.utils import parsedate_to_datetime
 
 import requests
 
@@ -99,7 +101,8 @@ def warm_full_item_cache():
         all_type_ids.update(group.get("types") or [])
 
     try:
-        resp = requests.get(f"{ESI_BASE}/markets/prices/", timeout=30)
+        resp = requests.get(f"{ESI_BASE}/markets/prices/", timeout=30,
+                            headers=market_universe._esi_request_headers())
         resp.raise_for_status()
         all_type_ids.update(row["type_id"] for row in resp.json() if "type_id" in row)
     except requests.exceptions.RequestException:
@@ -182,6 +185,108 @@ def get_item_name_and_volume(type_id):
     return None
 
 
+class RateLimited(Exception):
+    """
+    ESI's market-orders limiter said no, and kept saying it.
+
+    A TYPE OF ITS OWN because "the limiter is busy" and "this item has no
+    market" are different facts with different answers, and callers here
+    swallow failures into a reason string shown to the user. Before this,
+    a 429 read as "couldn't fetch a price for this item at Jita" -- which
+    invites you to conclude something about the item.
+    """
+
+
+LONGEST_WAIT_SECONDS = 10
+
+
+def _get_with_rate_limit_backoff(url, params):
+    """
+    One GET against the market-orders group, honouring a 429.
+
+    THE ASYNC FETCHER HAS DONE THIS SINCE FEBRUARY AND THIS PATH NEVER
+    DID. market_universe._fetch_json_with_etag backs off on Retry-After
+    with jitter, because /markets/{region}/orders/ has been under
+    enforced rate limiting since 2026-02-24. This function -- the
+    per-item, cache-cold fallback used by the LP store, the Build Plan
+    and the market browser -- was a bare requests.get: on a 429 it raised
+    immediately, and every caller turned that into "no market data".
+
+    It surfaced on 2026-12-17, when ranking a 57-offer event store on a
+    cold snapshot spent enough of the budget that the next cache warm
+    was refused outright.
+
+    Same retry count and fallback delay as the async path, imported
+    rather than restated: one server-side rule, one set of numbers.
+    """
+    _mu = market_universe      # module-level import; named for brevity below
+
+    for attempt in range(_mu.MAX_RATE_LIMIT_RETRIES + 1):
+        # The same shared answer the warm consults. A per-item lookup made
+        # while the group is refusing us is a 4XX at five tokens, and it
+        # is spending the budget the recovery depends on.
+        waiting = _mu.limited_for_seconds()
+        if waiting > 0:
+            raise RateLimited(
+                f"ESI's market-order budget is spent; it asked us to wait "
+                f"{waiting:.0f}s. Nothing was requested.")
+
+        resp = requests.get(url, params=params, timeout=15,
+                            headers=_mu._esi_request_headers())
+        # Every response, so the budget is known before it runs out --
+        # this path makes far more calls than the warm on a cold snapshot.
+        _mu.note_rate_limit(resp.headers, resp.status_code)
+        if resp.status_code != 429:
+            resp.raise_for_status()
+            return resp
+        if attempt >= _mu.MAX_RATE_LIMIT_RETRIES:
+            break
+        try:
+            delay = float(resp.headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            delay = _mu.RATE_LIMIT_RETRY_FALLBACK_SECONDS
+        if delay > LONGEST_WAIT_SECONDS:
+            # Someone is looking at a page while this runs. ESI can ask for
+            # anything up to fifteen minutes.
+            raise RateLimited(
+                f"ESI's market-order budget is spent; it asked us to wait "
+                f"{delay:.0f}s.")
+        # Jitter for the same reason the async path uses it: a burst that
+        # all got refused together must not retry in the same instant.
+        time.sleep(delay + random.uniform(0, 1))
+    raise RateLimited(
+        f"ESI's market-orders rate limit refused {_mu.MAX_RATE_LIMIT_RETRIES + 1} "
+        "attempts. This is about request volume, not about the item.")
+
+
+# A SHORT CACHE ON THE COLD PATH, for the same reason undercut_check has
+# one (see its _ORDER_BOOK_CACHE): without it the same item is re-fetched
+# once per caller within a single screen's work.
+#
+# Measured 2026-12-17: ranking a loyalty store whose 25 priced offers all
+# demand Cryonic Components made 51 live calls -- 25 for the products and
+# 26 for the SAME component, once per offer. Half the budget spent
+# re-asking a question already answered seconds earlier, against the one
+# endpoint ESI rate-limits.
+#
+# Kept until ESI's own copy expires, which every reply gives the time of:
+# asking sooner gets the same answer and costs the same tokens. 60s when a
+# reply doesn't say.
+_ORDER_BOOK_TTL_SECONDS = 60
+_ORDER_BOOK_CACHE = {}          # (region_id, type_id) -> (expires_at, orders, fetched_at)
+
+
+def _seconds_until_expiry(headers):
+    try:
+        expires = parsedate_to_datetime(headers["Expires"])
+        answered = parsedate_to_datetime(headers["Date"])
+    except (KeyError, TypeError, ValueError):
+        return _ORDER_BOOK_TTL_SECONDS
+    # Against ESI's own clock, not this machine's, which may be wrong.
+    # Never less than a few seconds, so that one screen asks once.
+    return min(max((expires - answered).total_seconds(), 5), 300)
+
+
 def fetch_region_order_book(region_id, type_id):
     """
     ESI paginates /markets/{region_id}/orders/ (X-Pages response header) --
@@ -197,18 +302,43 @@ def fetch_region_order_book(region_id, type_id):
     esi_client.fetch_all_pages / market_universe's async fetcher) fixes
     both the depth undercount and the possible wrong best price.
     """
+    cached = _ORDER_BOOK_CACHE.get((region_id, type_id))
+    if cached and time.time() < cached[0]:
+        return cached[1]
+
     url = f"{ESI_BASE}/markets/{region_id}/orders/"
     page = 1
     orders = []
+    good_for = 300
     while True:
-        resp = requests.get(url, params={"order_type": "all", "type_id": type_id, "page": page}, timeout=15)
-        resp.raise_for_status()
+        resp = _get_with_rate_limit_backoff(
+            url, {"order_type": "all", "type_id": type_id, "page": page})
         orders.extend(resp.json())
+        good_for = min(good_for, _seconds_until_expiry(resp.headers))
         total_pages = int(resp.headers.get("X-Pages", 1))
         if page >= total_pages:
             break
         page += 1
+    # Stored only on a COMPLETE walk. A fetch that raised partway through
+    # (a 429 the backoff could not outlast, a timeout on page 3) must not
+    # leave a truncated book behind to be served as though it were whole
+    # -- a short book reads as a thin market, which is a claim about the
+    # item rather than about the fetch.
+    now = time.time()
+    _ORDER_BOOK_CACHE[(region_id, type_id)] = (now + good_for, orders, now)
     return orders
+
+
+def last_known_order_book(region_id, type_id, max_age_seconds):
+    """
+    The last answer, even past its expiry, or None if there isn't one that
+    recent. Never asks ESI: for a page that would rather say "as of a few
+    minutes ago" than make someone wait.
+    """
+    cached = _ORDER_BOOK_CACHE.get((region_id, type_id))
+    if cached and time.time() - cached[2] <= max_age_seconds:
+        return cached[1]
+    return None
 
 
 def get_item_order_book(type_id, hub_name):
@@ -270,8 +400,10 @@ def get_item_order_book_all_hubs(type_id, max_workers=5):
     first (so the very top row is literally the best place in known space
     to buy this, wherever that is), buy orders across all hubs sorted
     highest first, each row tagged with which hub it's from. Also returns
-    a per-hub summary (best_sell/best_buy/spread at each hub) for a quick
-    side-by-side comparison without scrolling the full order lists.
+    a per-hub summary (best_sell/best_buy/spread) for a quick side-by-side
+    comparison without scrolling the full order lists. THAT is the hub's own
+    trade station, like the Arbitrage row it is shown for: the lists have the
+    whole region.
 
     Hubs are fetched concurrently -- fetching 5 hubs serially would be 5x
     the latency of fetching 1 for no benefit, same reasoning as the
@@ -287,7 +419,7 @@ def get_item_order_book_all_hubs(type_id, max_workers=5):
             hub_name = futures[future]
             try:
                 per_hub[hub_name] = future.result()
-            except requests.exceptions.RequestException:
+            except (requests.exceptions.RequestException, RateLimited):
                 per_hub[hub_name] = None
 
     sell_orders = []
@@ -303,12 +435,16 @@ def get_item_order_book_all_hubs(type_id, max_workers=5):
             continue
         sell_orders.extend(book["sell_orders"])
         buy_orders.extend(book["buy_orders"])
+        here = market_universe.HUB_STATIONS[hub_name]
+        best_sell, best_buy = (next((o["price"] for o in book[side] if o["location_id"] == here), None)
+                               for side in ("sell_orders", "buy_orders"))
+        spread = best_sell - best_buy if None not in (best_sell, best_buy) else None
         hub_summary.append({
             "hub": hub_name,
-            "best_sell": book["best_sell"],
-            "best_buy": book["best_buy"],
-            "spread": book["spread"],
-            "spread_pct": book["spread_pct"],
+            "best_sell": best_sell,
+            "best_buy": best_buy,
+            "spread": spread,
+            "spread_pct": spread / best_sell * 100 if spread is not None else None,
             "unavailable": False,
         })
 
@@ -375,7 +511,7 @@ def _build_full_market_group_tree(max_workers=15):
                 "parent_group_id": group.get("parent_group_id"),
                 "types": group.get("types", []),
             }
-    return groups
+    return groups, len(groups) == len(set(group_ids))
 
 
 def get_full_market_group_tree(use_cache=True):
@@ -388,8 +524,9 @@ def get_full_market_group_tree(use_cache=True):
         cached = _load_group_tree_cache()
         if cached is not None:
             return cached
-    groups = _build_full_market_group_tree()
-    _save_group_tree_cache(groups)
+    groups, complete = _build_full_market_group_tree()
+    if complete:        # otherwise the missing part stays missing for a week
+        _save_group_tree_cache(groups)
     return groups
 
 
@@ -483,7 +620,8 @@ def fetch_price_history(region_id, type_id, days=90):
     """
     url = f"{ESI_BASE}/markets/{region_id}/history/"
     try:
-        resp = requests.get(url, params={"type_id": type_id}, timeout=15)
+        resp = requests.get(url, params={"type_id": type_id}, timeout=15,
+                            headers=market_universe._esi_request_headers())
         resp.raise_for_status()
     except requests.exceptions.RequestException:
         return []

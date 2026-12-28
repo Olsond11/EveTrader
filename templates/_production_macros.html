@@ -1,0 +1,697 @@
+{#
+   What the tabs of the Production page share (2026-12-23). Imported, never
+   extended:
+
+       {% from "_production_macros.html" import materials_table with context %}
+
+   production.html had one copy of the shopping list for Opportunities and
+   another for Potential inventions, and four copies of the materials table.
+#}
+{% from "_macros.html" import info with context %}
+
+{#
+   ONE MATERIALS TABLE, for both shopping lists, Manufacture and Invention.
+
+   "Have" is what is on hand: units with a purchase behind them
+   (qty_from_cost_basis) plus units without one (qty_from_untracked_assets).
+   The maintainer, 2026-08-30: "Does the shopping list ever look at inventory obtained
+   outside the market? Like NPC drops?" / "I would like to include them at
+   market rate". Those are loot, rewards, salvage and the corp hangar, which
+   this app never sees being paid for, so they count at the going price.
+
+   "Buy" can need more than one price once the hub's own orders run out at
+   the best one, so "Each" is the average paid and says what it is made of.
+
+   Owned / committed / free (2026-10-25): shown, never subtracted. The
+   contested figure is the one that bites -- stock counted as on hand here
+   that an unstarted plan line is counting on as well.
+#}
+{% macro jobs_it_is_for(jobs) %}{% for j in jobs %}{{ j.name }} &times;{{ "{:,}".format(j.attempts) }}{% if not loop.last %}, {% endif %}{% endfor %}{% endmacro %}
+
+{% macro materials_table(lines, total, hub_name, can_open=true) %}
+<table class="list">
+    <thead>
+        <tr>
+            <th>Material</th>
+            <th>Need</th>
+            <th title="What you already hold, whether or not you paid for it.">Have</th>
+            <th title="What is left to buy at {{ hub_name }}.">Buy</th>
+            <th title="What one unit costs at {{ hub_name }}. When the cheapest order can't fill it all, this is the average.">Each</th>
+            <th title="What you hold at what it cost you, plus the rest at {{ hub_name }}'s prices.">Cost</th>
+            {% if can_open %}<th></th>{% endif %}
+        </tr>
+    </thead>
+    <tbody>
+        {% for m in lines %}
+        {% set have = m.qty_from_cost_basis + m.qty_from_untracked_assets %}
+        <tr>
+            <td title="{{ m.name }}">{{ m.name }}
+                {%- if m.for_jobs %}<span class="muted" style="display: block; white-space: normal">for {{ jobs_it_is_for(m.for_jobs) }}</span>{% endif %}</td>
+            <td>{{ "{:,}".format(m.quantity) }}</td>
+            <td{% if have %} title="{% if m.qty_from_cost_basis %}{{ "{:,}".format(m.qty_from_cost_basis) }} at {{ m.cost_basis_unit_cost | price }} each, what you paid.{% endif %}{% if m.qty_from_untracked_assets %} {{ "{:,}".format(m.qty_from_untracked_assets) }} already owned with no purchase record{% if m.untracked_unit_cost %}, counted at {{ m.untracked_unit_cost | price }} each, the going price{% elif m.untracked_price_unavailable %}, with no market price to value it{% endif %}.{% endif %}"{% endif %}>
+                {%- if m.contested_quantity %}<span class="tag bad" title="Your open build plans still need {{ '{:,}'.format(m.committed_elsewhere) }} of this, and {{ '{:,}'.format(m.contested_quantity) }} of what counts as yours here is the same stock. Nothing has been taken off for it: build both and you'll be short by that much.">{{ "{:,}".format(m.contested_quantity) }} promised to another build</span>
+                {%- elif m.committed_elsewhere %}<span class="tag" title="Your open build plans need {{ "{:,}".format(m.committed_elsewhere) }} of this too, but not out of the stock counted here.">planned elsewhere</span>
+                {%- endif %} {% if have %}{{ "{:,}".format(have) }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+            <td>{% if m.qty_from_market > 0 %}{{ "{:,}".format(m.qty_from_market) }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+            <td>{% if m.qty_from_market <= 0 %}<span class="muted">&mdash;</span>
+                {%- elif m.market_lookup_failed %}<span class="tag warn" title="EVE's servers didn't answer for this one, so its price is missing from the total. Try again in a few minutes.">couldn't look up</span>
+                {%- elif m.market_unavailable %}<span class="bad">no sell orders</span>{% if m.usual_unit_cost is not none and m.usual_unit_cost is defined %} <span class="muted" title="Nobody is selling any at {{ hub_name }} now. This is what people have lately paid for one there, and what it counts at.">usually {{ m.usual_unit_cost | price }}</span>{% endif %}
+                {%- else %}
+                {%- if m.market_depth_short %}<span class="tag warn" title="That many more are needed than there are for sale at {{ hub_name }}. They are counted at the dearest one there, {{ (m.market_price_tiers | last).price | price }} each.">{{ "{:,}".format(m.market_depth_short) }} short</span> {% endif %}
+                {%- if m.from_batches_of %}<span class="tag" title="You make these yourself, {{ "{:,}".format(m.from_batches_of) }} to a run. Each counts as its share of a run at today's prices, install cost and all.">as built</span> {{ m.market_unit_cost | price }}
+                {%- elif m.market_price_tiers and m.market_price_tiers | length > 1 %}<span title="{% for t in m.market_price_tiers %}{{ "{:,}".format(t.qty) }} at {{ t.price | price }}{% if not loop.last %}, then {% endif %}{% endfor %}">{{ m.market_unit_cost | price }} <span class="muted">avg</span></span>
+                {%- else %}{{ m.market_unit_cost | price }}{% endif %}
+                {%- endif %}</td>
+            <td>{{ m.line_cost | price }}</td>
+            {% if can_open %}<td><button type="button" class="action-btn" title="Open {{ m.name }} in the EVE client's market window" onclick="openInGame({{ m.type_id }}, this)">Open in EVE</button></td>{% endif %}
+        </tr>
+        {% endfor %}
+        <tr class="totals">
+            <td>Total</td><td></td><td></td><td></td><td></td>
+            <td>{{ total | price }}</td>
+            {% if can_open %}<td></td>{% endif %}
+        </tr>
+    </tbody>
+</table>
+{% endmacro %}
+
+{#
+   The copy buttons over a materials table (2026-09-14, on every one of them
+   since 2026-09-24).
+
+   The items sit in an inert <script type="application/json">, never in the
+   button's own onclick. tojson makes JSON safe inside a <script>, not inside
+   a double-quoted attribute: its own quotes end the attribute at the first
+   key, and the button silently did nothing.
+#}
+{% macro copy_buttons(items_id, items) %}
+<script type="application/json" id="{{ items_id }}">{{ items | tojson }}</script>
+<button type="button" class="btn" onclick="copyShoppingList('{{ items_id }}', this)"
+        title="Every material and how many it needs, ready to paste into EVE's Multibuy window or a spreadsheet.">Copy list</button>
+<button type="button" class="btn" onclick="copyShoppingList('{{ items_id }}', this, 'buy')"
+        title="Only what you still have to buy. Anything you already hold is left out.">Copy what to buy</button>
+{% endmacro %}
+
+{# Where the prices on a tab came from, and the way to get new ones. They can
+   be up to an hour old (the maintainer, 2026-12-23), so the age is never left out and
+   counts up while the page is open: the script in base.html writes it. #}
+{% macro prices_from(hub, status) %}
+<span class="prices muted">
+    <span id="warm-cache-message">{{ hub }} prices
+        {%- if status.age_seconds is defined and status.age_seconds is not none %}<span id="prices-age" data-seconds="{{ status.age_seconds | int }}" data-new=", just loaded" data-old=", {} old"></span>{% endif %}</span>
+    <button type="button" class="action-btn" id="warm-cache-btn" onclick="warmOpportunitiesCache()"
+            title="Loads the five trade hubs' orders again. Every page that uses them shares the new copy.">Get new prices</button>
+</span>
+{% endmacro %}
+
+{# The same button when there is nothing to show without it. #}
+{% macro prices_needed(for_what, status) %}
+<div class="empty">
+    <p><strong>{% if status.age_seconds %}The prices the app has are over an hour old.{% else %}Market prices haven't been loaded yet.{% endif %}</strong></p>
+    <p>{{ for_what }} It takes under a minute, and every page that needs prices then shares the same copy.</p>
+    <p><button type="button" class="btn" id="warm-cache-btn" onclick="warmOpportunitiesCache()">Load market prices</button></p>
+    <p id="warm-cache-message"></p>
+</div>
+{% endmacro %}
+
+{# The sides of What to start: what goes in the manufacturing slots to be sold,
+   what goes in the science slots, and the parts his own builds use. #}
+{% macro start_url(side, every_slot=false) -%}
+/production?activity=start&amp;hub={{ selected_hub }}{% if side %}&amp;side={{ side }}{% endif %}{% if every_slot %}&amp;every_slot=1{% endif %}
+{%- endmacro %}
+{% macro start_sides(side) %}
+<nav class="seg" aria-label="What to start">
+    {% for key, label, what in [("", "Build", "To sell, for the manufacturing slots."), ("invent", "Invent", "For the science slots."),
+                                ("parts", "Parts", "What your own builds use, for the manufacturing slots.")] %}
+    <a href="{{ start_url(key) }}" title="{{ what }}"{% if side == key %} class="active" aria-current="true"{% endif %}>{{ label }}</a>
+    {% endfor %}
+</nav>
+{% endmacro %}
+
+{# The slots his Build Plan is waiting for, and the way to fill those too. #}
+{% macro plan_slots(start, side, what) %}
+{% if start.plan_jobs %}
+<div class="stat" title="{{ start.plan_jobs }} {{ what }}{{ "s" if start.plan_jobs != 1 }} on your Build Plan could start now."><small>{{ "Your Build Plan wants" if every_slot else "Kept for your Build Plan" }}</small><strong><a href="/plan">{{ start.plan_jobs if every_slot else start.plan_kept }}</a>
+    <small><a href="{{ start_url(side, not every_slot) }}">{{ "keep them" if every_slot else "use them too" }}</a></small></strong></div>
+{% endif %}
+{% endmacro %}
+
+{# What isn't in the table and why, with the names a point away. Nothing is
+   left out without a word. #}
+{% macro left_out(groups, cannot) %}
+{% if cannot or groups | selectattr(0) | list %}
+<p class="left-out">Left out:
+    {%- for names, why in groups if names %} <span title="{{ names | sort | join(", ") }}.">{{ names | length }} {{ why }}</span>{{ ";" if not loop.last or cannot else "." }}{% endfor %}
+    {%- if cannot %} <span title="{% for name, missing in cannot %}{{ name }}{% if missing %} (needs {{ missing }}){% endif %}{% if not loop.last %}, {% endif %}{% endfor %}">{{ cannot | length }} nobody has the skills for</span>.{% endif %}</p>
+{% endif %}
+{% endmacro %}
+
+{# The decryptor a row counts on: industry_calculator.decryptors. The same
+   number sold, with it and without it. #}
+{% macro decryptor_tag(r) %}
+{%- if r.decryptor %} {% set w = r.decryptor.without %}<span class="tag good" title="One {{ r.decryptor.name }} on every attempt, counted in every figure here. A copy then has {{ r.final_runs }} runs and ME {{ r.final_me }}, not {{ w.runs }} and ME 2, and the chance is {{ "%.0f"|format(r.chance * 100) }}%, not {{ "%.0f"|format(w.chance * 100) }}%. Each one you sell earns {{ (r.net_margin / r.total_units_produced) | price }} with it and {{ w.each | price }} without.">{{ r.decryptor.name | replace(" Decryptor", "") }}</span>{% endif -%}
+{% endmacro %}
+
+{# What it sells for as the row counts it, and as it is today when that is
+   something else: what_to_start.as_expected. #}
+{% macro price_tags(r, what) %}
+{%- set now = r.today.price if r.today else r.sell_price %}
+{{- overpriced_tag(r.asking_price, now, r.sell_hub) }}
+{%- if r.today %} <span class="tag warn" title="It sells for about {{ now | price }} now, and {{ r.at_normal.price | price }} is normal over the last three months. This row counts {{ r.sell_price | price }}: a week or two later, about a third of a rise like that has usually gone again. At the normal price {{ what }} would {{ "make" if r.at_normal.net_margin >= 0 else "lose" }} {{ r.at_normal.net_margin | abs | price }}.">price is high</span>{% endif %}
+{%- endmacro %}
+
+{# How many a day he would sell: what tells a steady seller from a one-off. #}
+{% macro a_day(r) %}
+{%- set y = r.yours_per_day -%}
+<span title="{{ "{:,.0f}".format(r.daily_volume) if r.daily_volume >= 10 else "{:,.1f}".format(r.daily_volume) }} sell in a day in {{ r.sell_hub }}'s region, and {{ r.share_note }}. What you have and these would last {{ r.lasts_days | days("words") }}.">{{ "{:,.0f}".format(y) if y >= 10 else "{:,.1f}".format(y) if y >= 0.05 else "under 0.1" }}</span>
+{%- endmacro %}
+
+{# Above what is worth it with no slot left for it, in the same table. #}
+{% macro more_band(start, n, columns, side, slot) %}
+<tr class="band"><td colspan="{{ columns }}">
+    {%- if not start.slots_free %}<strong>No {{ slot }} slot is free right now.</strong> {{ "{:,}".format(n) }} thing{{ "s" if n != 1 }} would be worth starting when one is.
+    {%- elif not start.rows and start.plan_kept %}<strong>Your <a href="/plan">Build Plan</a> has {{ start.plan_jobs }} job{{ "s" if start.plan_jobs != 1 }} waiting for your {{ start.slots_free }} free slot{{ "s" if start.slots_free != 1 }}.</strong> {{ "{:,}".format(n) }} more would be worth starting.
+    {%- else %}<strong>{{ "{:,}".format(n) }} more worth making, with no slot left for {{ "them" if n != 1 else "it" }}.</strong>{% if start.plan_kept and not every_slot %} {{ start.plan_kept }} of your {{ start.slots_free }} free slots are kept for your Build Plan.{% endif %}
+    {%- endif %} Tick what you would rather start.{% if start.plan_kept and not every_slot %} Or <a href="{{ start_url(side, true) }}">use the Build Plan's slots too</a>.{% endif %}</td></tr>
+{% endmacro %}
+
+{# How many jobs the ticked ones are. The page's script keeps it up to date. #}
+{% macro jobs_to_start(start) %}
+<div class="stat" title="Of the ticked ones. In red when that is more than you have slots free."><small>Jobs to start</small><strong id="start-jobs" data-free="{{ start.slots_free }}">{{ start.slots_used }}</strong></div>
+{% endmacro %}
+
+{# The hub a row is made for: what_to_start.at_best_hub. In green when that is
+   another than the one picked at the top. #}
+{% macro sell_at(r, home=none, days=none) %}
+{%- set home, days = home or selected_hub, days or cover_days -%}
+{%- if r.instead %}{% set i = r.instead %}<span class="good" title="It sells for {{ (r.today or {"price": r.sell_price}).price | price }} at {{ r.sell_hub }} and for {{ i.price | price }} at {{ home }}. What {{ days | int }} days would sell there earns about {{ i.a_week | price }}. {% if i.home_a_week is none %}At {{ home }} it isn't worth making now.{% else %}At {{ home }} that is {{ i.home_a_week | price }}.{% endif %} The materials are still counted at {{ home }}.">{{ r.sell_hub }}</span>
+{%- else %}<span class="muted">{{ r.sell_hub }}</span>{% endif -%}
+{% endmacro %}
+
+{# What there is of it already, with where a point away. #}
+{% macro you_have(have) %}
+{%- set more = have.elsewhere | default(0) -%}
+{% if have.total or more -%}
+<span title="{% if have.total %}{{ "{:,}".format(have.on_hand) }} in a hangar, {{ "{:,}".format(have.listed) }} on the market, {{ "{:,}".format(have.in_flight) }} in jobs.{% endif %}{% if more %} {{ "{:,}".format(more) }} more {{ "is" if more == 1 else "are" }} up for sale at another hub, and will be needed there.{% endif %}">{{ "{:,}".format(have.total) if have.total else "&mdash;" | safe }}</span>
+{%- else -%}&mdash;
+{%- endif %}
+{%- endmacro %}
+
+{# How to choose the hub, for the (i) of both halves of What to start. #}
+{% macro sell_at_rule(what) -%}
+<strong>Sell at.</strong> {% if other_hubs %}Each one is made for the hub it earns the most at in those days:
+        {% for hub in [selected_hub] + other_hubs %}{{ hub }}{{ " or " if loop.revindex == 2 else ", " if not loop.last }}{% endfor %}. You pick those on
+        <a href="/orders/where">Where to sell</a>, under Hubs. Another one is only picked when it earns 10% and a million ISK more, because you have to take them there.
+        {{ what }} is then at that hub's prices, fees and sales. The materials stay at {{ selected_hub }}'s prices. You can turn it off under Options.
+        {%- else %}Everything here is for {{ selected_hub }}. Under Options you can have it look at your other hubs too.{% endif %}
+{%- endmacro %}
+
+{# How long a job takes. It follows the row's number of runs, less any that
+   aren't part of the job. #}
+{% macro takes(seconds, runs, less=0) %}
+{%- if seconds is none %}<span class="muted" title="The app doesn't have EVE's time for this blueprint yet. It asks for it when it starts.">&mdash;</span>
+{%- else %}<span data-seconds-each="{{ seconds / runs }}" data-less="{{ less }}">{{ seconds | how_long }}</span>{% endif -%}
+{% endmacro %}
+
+{# Whose blueprints Opportunities and Manufacture show: blueprints_to_get.py. #}
+{% macro blueprints_select(shown) %}
+<label title="The ones you don't have can be looked at too, to see which are worth getting.">
+    <select name="blueprints" aria-label="Whose blueprints" onchange="this.form.submit()">
+        {% for key, name in (("mine", "My blueprints"), ("all", "All blueprints"), ("others", "Not mine")) %}
+        <option value="{{ key }}" {{ "selected" if key == shown else "" }}>{{ name }}</option>
+        {% endfor %}
+    </select>
+</label>
+{% endmacro %}
+
+{# Where a blueprint he would have to get is for sale, for a title. #}
+{% macro to_get_title(get) -%}
+{% if get.invents %}There is no original to buy. It is invented from a {{ get.name }}, which you don't have. That one is{% else %}You don't have a {{ get.name }}. It is{% endif %}
+{%- if get.price %} {{ get.price.price | price }}, {% if get.price.at_hub %}at {{ get.price.hub }} itself{% else %}somewhere in {{ get.price.hub }}'s region. EVE's market window shows the station{% endif %}.{% else %} not for sale in the regions of the trade hubs.{% endif %}
+{%- endmacro %}
+
+{# How soon it has earned what it costs: blueprints_to_get.pays_back. #}
+{% macro pays_back(row, form="about") %}
+{%- set p = row.pays_back -%}
+{% if p %}<span title="{{ p.cost | price }} for the blueprint{% if row.to_get.me %} and for researching it to ME {{ row.to_get.me }}{% endif %}. It earns about {{ p.a_day | price }} a day: {{ "one job at a time, day and night" if p.one_job else "what the market would take from you" }}.{% if row.at_normal %} At the normal price, because it is unusually high now.{% endif %}">{{ p.days | days(form) }}</span>
+{%- else %}
+{%- set why = "blueprint not for sale" if not row.to_get.price else "no price for it" if row.net_margin is none else "it loses money" if row.net_margin <= 0
+             else "loses at its normal price" if row.at_normal and row.at_normal.net_margin <= 0
+             else "none sold in 30 days" if row.volume_checked else "sales not looked up" -%}
+<span class="muted" title="{{ why[0] | upper }}{{ why[1:] }}.">{{ "&mdash;" | safe if form == "short" else why }}</span>{% endif -%}
+{% endmacro %}
+
+{% macro hub_select(hub_names, selected_hub, submit=true) %}
+<label>Price at
+    <select name="hub" id="hub"{% if submit %} onchange="this.form.submit()"{% endif %}>
+        {% for h in hub_names %}
+        <option value="{{ h }}" {{ "selected" if h == selected_hub else "" }}>{{ h }}</option>
+        {% endfor %}
+    </select>
+</label>
+{% endmacro %}
+
+{# "Can I run this job at all", said only when the answer is no. #}
+{% macro skill_warning(gate, job, others_can=none) %}
+{% if gate and not gate.meets_requirements %}
+<div class="warn-box">
+    {% if others_can %}{{ others_can | join(" and ") }} can do this, but not the character you have picked.{% endif %}
+    You don't currently meet the skill level to run this {{ job }} job:
+    {% for m in gate.missing %}{{ m.name }} (need level {{ m.required_level }}, trained {{ m.trained_level }}){% if not loop.last %}, {% endif %}{% endfor %}.
+    The figures are still right for when you do.
+</div>
+{% endif %}
+{% endmacro %}
+
+{# On a row that shows only totals: something in it can't all be bought. #}
+{% macro short_tag(row, hub_name) %}
+{%- if row.short_parts %} <span class="tag warn" title="There isn't enough for sale at {{ hub_name }}. {% for part in row.short_parts %}{% if part.none %}Nobody is selling {{ part.name }}: {{ "{:,}".format(part.short) }} needed, counted at what people have lately paid, {{ part.price | price }} each. {% else %}{{ "{:,}".format(part.short) }} more {{ part.name }} needed than there are, counted at the dearest one there, {{ part.price | price }} each. {% endif %}{% endfor %}">short</span>{% endif %}
+{%- endmacro %}
+
+{# They ask more for it than anybody has been paying, so what they pay is
+   what counts (the maintainer, 2026-12-24): market_history.price_to_expect. #}
+{% macro overpriced_tag(asking, counted, hub_name) %}
+{%- if asking %} <span class="tag warn" title="The cheapest one for sale at {{ hub_name }} asks {{ asking | price }}, but on the last few days any were sold, people paid about {{ counted | price }}. That is what counts here.">overpriced</span>{% endif %}
+{%- endmacro %}
+
+{# It sells for far more than it normally does (2026-12-25):
+   pricing.at_normal_price. The figures all go by today's price, so this says
+   what the normal one would make of them. `what` is what they are for. #}
+{% macro high_price_tag(row, price, what) %}
+{%- if row.at_normal %} <span class="tag warn" title="It sells for about {{ price | price }} now. The normal price over the last three months is {{ row.at_normal.price | price }}. At the normal price {{ what }} would {{ "make" if row.at_normal.net_margin >= 0 else "lose" }} {{ row.at_normal.net_margin | abs | price }}. The price may have come back down by the time yours are sold.">price is high</span>{% endif %}
+{%- endmacro %}
+
+{# What an item is made of, when that is built and not bought: the T1 item
+   inside a T2 one (the maintainer, 2026-12-24) and its components (2026-12-27). The
+   sentence, the tag that has them as its tip, and the rule for the (i): the
+   same words on every tab. #}
+{% macro part_sentence(part, hub_name) %}
+{% set how_many = " &times;{:,}".format(part.qty_needed) | safe if part.qty_needed != 1 else "" %}
+{%- if part.saving is none or part.buy_cost > 10 * part.build_cost %}No {{ part.name }} is for sale at {{ hub_name }}{{ " at a sensible price" if part.saving is not none }}, so {{ "{:,} are".format(part.qty_needed) if how_many else "it is" }} built, for {{ part.build_cost | price }}.
+{%- else %}{{ part.name }}{{ how_many }} is built, not bought: {{ part.build_cost | price }} instead of {{ part.buy_cost | price }}, saving {{ part.saving | price }}.
+{%- endif %} One more job, {{ "{:,}".format(part.runs) }} run{{ "s" if part.runs != 1 else "" }}.
+{%- endmacro %}
+
+{% macro parts_tag(row, hub_name) %}
+{%- if row.built_parts %}{% set others = row.built_parts | rejectattr("is_t1") | list %} <span class="tag good" title="{% for part in row.built_parts %}{{ part_sentence(part, hub_name) | trim }}{% if not loop.last %} {% endif %}{% endfor %}">
+    {%- if others | length == row.built_parts | length %}parts built{% elif others %}T1 and parts built{% else %}T1 built{% endif %}</span>{% endif %}
+{%- endmacro %}
+
+{% macro parts_rule(what) -%}
+{% set saving = "%.0f"|format((substitute_min_saving | default(0.10)) * 100) %}
+<strong>The T1 item and the components.</strong> A Tech 2 item is made out of its Tech 1 version. When you have the blueprint for that at the same station,
+        and building it saves {{ saving }}% or more or there is none for sale, {{ what }} builds it and says so.
+        That is one more job, and its install cost is counted.
+        {% if substitute_buildable | default(false) %}The same goes for its components and anything else in it, because "Build parts that save {{ saving }}% or more" is on.
+        {%- else %}Its components count as bought. Tick "Build parts that save {{ saving }}% or more" on a shopping list to build those too.{% endif %}
+        A R.A.M. comes 100 to a run, so on the same terms each one counts as a hundredth of a run.
+{%- endmacro %}
+
+{# How much of the item sells, shared by both ranked tables.
+   Reads volume_checked, not whether daily_volume is empty: it is None both
+   for "looked, and nothing sold" and for "never looked", and those are
+   different facts. A row with no sellability data at all says nothing,
+   because "nothing sold" would be a measurement nobody made. #}
+{% macro sold_per_day(row) %}
+{% if row.daily_volume is defined and row.daily_volume is not none -%}
+<span{% if row.volume_days and row.volume_days < 30 %} title="Averaged over the {{ row.volume_days }} days of history stored, not a full 30, so it is a rougher figure."{% endif %}>{{ "{:,.0f}".format(row.daily_volume) if row.daily_volume >= 100 else "{:,.1f}".format(row.daily_volume) if row.daily_volume >= 0.05 else "under 0.1" }}</span>
+{%- elif row.daily_volume is defined -%}
+<span class="muted" title="{{ 'Nothing traded in the last 30 days.' if row.volume_checked else 'Nobody has looked up its sales yet.' }}">&mdash;</span>
+{%- else -%}
+<span class="muted" title="No sales figures for this row.">&mdash;</span>
+{%- endif %}
+{% endmacro %}
+
+{# What it would earn in a day, kept up for sale (2026-12-23). A dash when
+   there are no recorded sales to go by: standing_orders.earning_rate. #}
+{% macro earns_a_day(row) %}
+{% if row.profit_per_day is defined and row.profit_per_day is not none -%}
+<span data-pi="profit_per_day" class="{{ 'good' if row.profit_per_day >= 0 else 'bad' }}">{{ row.profit_per_day | price }}</span>
+{%- else -%}
+<span data-pi="profit_per_day" class="muted">&mdash;</span>
+{%- endif %}
+{% endmacro %}
+{% macro earns_a_day_title(row) %}
+{%- if row.profit_per_day is not defined or row.profit_per_day is none %}No sales on record to work this out from.
+{%- elif row.yours_per_day >= 1 %}About {{ "{:,.0f}".format(row.yours_per_day) }} of them a day would be yours: {{ row.share_note }}.
+{%- else %}About one every {{ "{:,.0f}".format([1 / row.yours_per_day, 1.5] | max) }} days would be yours: {{ row.share_note }}.
+{%- endif -%}
+{% endmacro %}
+
+{#
+   A BUILT SHOPPING LIST, in place of the table it came from (2026-12-23).
+
+   It used to be added underneath: up to five wide tables below the one that
+   was already there. Its parts are now tabs of their own, with the answer in
+   the sentence above each table.
+
+   kind is "build" (Opportunities) or "invent" (Potential inventions).
+#}
+{% macro shopping_list_pane(sl, kind) %}
+{% set items_id = "shopping-list-items-main" if kind == "build" else "shopping-list-items-pi" %}
+<div class="pane" id="view-list">
+    <div class="bar">
+        <button type="button" class="btn" data-view="view-table">&larr; Back to the blueprints</button>
+        <h2 title="{% for bp in sl.blueprints %}{{ bp.name }} &times;{{ bp.runs if kind == "build" else bp.attempts }}{% if not loop.last %}, {% endif %}{% endfor %}">Shopping list
+            <small>{% for bp in sl.blueprints[:3] %}{% if kind == "build" %}{{ bp.name }} &times;{{ bp.runs }}{% elif sl.blueprints | length > 1 %}{{ bp.product_name or bp.name }} &times;{{ bp.attempts }}{% else %}{{ bp.name }}, {{ bp.attempts }} attempt{{ "s" if bp.attempts != 1 else "" }} {{ "with " ~ bp.decryptor ~ "s" if bp.decryptor else "with no decryptor" }}{% endif %}{% if not loop.last %}; {% endif %}{% endfor %}{% if sl.blueprints | length > 3 %} and {{ sl.blueprints | length - 3 }} more{% endif %}</small></h2>
+        {% call info("the shopping list") %}
+{% if kind == "build" %}Every material for the runs you asked for{% else %}The datacores and decryptors for the attempts you asked for, and nothing else{% endif %},
+        priced at {{ sl.hub_name }}. What you already hold counts at what you paid for it; the rest at today's prices.
+        The same material in two jobs is added up into one line.
+        {% endcall %}
+        <span class="push muted">Total <strong class="total">{{ sl.total_cost | price }}</strong></span>
+    </div>
+
+    <div class="bar">
+        <div class="seg" role="tablist">
+            <button type="button" class="active" data-part="list-materials">Materials {{ sl.line_items | length }}</button>
+            {% if kind == "invent" %}<button type="button" data-part="list-jobs">Jobs {{ sl.blueprints | length }}</button>{% endif %}
+            {% if sl.substitutions %}<button type="button" data-part="list-swaps">Built, not bought {{ sl.substitutions | length }}</button>{% endif %}
+            {% if sl.hub_comparison %}<button type="button" data-part="list-hubs">{{ sl.hub_comparison.hub_a }} vs {{ sl.hub_comparison.hub_b }}</button>{% endif %}
+            <button type="button" data-part="list-cheapest">Cheapest hub for each</button>
+            {% if sl.ore_option or sl.ore_option_note %}<button type="button" data-part="list-ore">Ore instead</button>{% endif %}
+        </div>
+        <span class="push">{{ copy_buttons(items_id, sl.line_items) }}{% if kind == "build" %}{{ plan_button(sl) }}{% else %}{{ plan_inventions_button(sl) }}{% endif %}</span>
+    </div>
+
+    <div class="scroller" id="list-materials">
+        <div class="notes">
+        {% if sl.skipped_item_ids %}
+        {# the maintainer, 2026-10-03: "it only takes the last 3 selected". Rows that
+           couldn't be found were dropped without a word, which looked like
+           the list ignoring what was ticked. #}
+        <details open>
+            <summary><strong>{{ sl.skipped_item_ids | length }} ticked row{{ "s were" if sl.skipped_item_ids | length != 1 else " was" }} left out of this list.</strong></summary>
+            <p>The blueprint{{ "s" if sl.skipped_item_ids | length != 1 else "" }} couldn't be found any more: sold, used up, or gone since the
+                page was opened. The materials below don't include {{ "them" if sl.skipped_item_ids | length != 1 else "it" }}.</p>
+        </details>
+        {% endif %}
+        {% if kind == "build" %}{{ build_notices(sl) }}{% endif %}
+        {{ stock_notices(sl) }}
+        </div>
+        {{ materials_table(sl.line_items, sl.total_cost, sl.hub_name) }}
+    </div>
+
+    {% if kind == "invent" %}
+    {# Which decryptor goes with which job (the maintainer, 2026-12-26). #}
+    <div class="scroller" id="list-jobs" hidden>
+        <table class="list">
+            <thead><tr><th>Invent</th><th class="txt">From a copy of</th><th>Attempts</th><th class="txt" title="One is used up by every attempt.">Decryptor on each</th><th title="Of one attempt, with it.">Chance</th></tr></thead>
+            <tbody>
+                {% for bp in sl.blueprints %}
+                <tr><td>{{ bp.product_name or bp.name }}</td><td class="txt">{{ bp.name }}</td><td>{{ "{:,}".format(bp.attempts) }}</td>
+                    <td class="txt">{% if bp.decryptor %}<strong>{{ bp.decryptor }}</strong>{% else %}<span class="muted">none</span>{% endif %}</td>
+                    <td>{% if bp.chance %}{{ "{:.1%}".format(bp.chance) }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td></tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {% if sl.substitutions %}
+    {# Never let "cheaper" hide "and four more jobs": each swap is named, with
+       what it saves and what it costs in work. #}
+    <div class="scroller" id="list-swaps" hidden>
+        <p class="answer">Building these instead of buying them saves
+            <strong class="good">{{ sl.substitutions | sum(attribute="saving") | price }}</strong> ISK.
+            The materials list already has their ingredients in it.</p>
+        <table class="list">
+            <thead><tr><th>Build</th><th>Need</th><th>Job</th><th>Buying</th><th>Building</th><th>Saves</th></tr></thead>
+            <tbody>
+                {% for sub in sl.substitutions %}
+                <tr>
+                    <td>{{ sub.name }}</td>
+                    <td>{{ "{:,}".format(sub.qty_needed) }}</td>
+                    <td title="{{ sub.blueprint_name }} at ME {{ sub.material_efficiency }}. Install cost {{ sub.install_cost | price }} ISK.">
+                        {{ "{:,}".format(sub.runs) }} run{{ "s" if sub.runs != 1 else "" }}{% if sub.surplus %}, <span class="muted">{{ "{:,}".format(sub.surplus) }} spare</span>{% endif %}</td>
+                    <td>{{ sub.buy_cost | price }}</td>
+                    <td>{{ sub.build_cost | price }}</td>
+                    <td class="good">{{ sub.saving | price }} <span class="muted">({{ "%.1f"|format(sub.saving_fraction * 100) }}%)</span></td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    {% if sl.hub_comparison %}
+    {% set hc = sl.hub_comparison %}
+    <div class="scroller" id="list-hubs" hidden>
+        <p class="answer">Buying everything at {{ hc.hub_a }} comes to {{ hc.total_cost_a | price }}, at {{ hc.hub_b }} {{ hc.total_cost_b | price }}:
+            <strong class="{{ 'good' if hc.total_cost_a <= hc.total_cost_b else 'bad' }}">{{ hc.hub_a if hc.total_cost_a <= hc.total_cost_b else hc.hub_b }} is
+            {{ (hc.total_cost_b - hc.total_cost_a) | abs | price }} ISK cheaper overall</strong>.</p>
+        <table class="list">
+            <thead><tr><th>Material</th><th>Need</th><th>Have</th><th>Buy</th><th>Each at {{ hc.hub_a }}</th><th>Cost</th><th>Each at {{ hc.hub_b }}</th><th>Cost</th><th>Cheaper</th></tr></thead>
+            <tbody>
+                {% for m in hc.line_items %}
+                {% set have = m.qty_from_cost_basis + m.qty_from_untracked_assets %}
+                <tr>
+                    <td>{{ m.name }}</td>
+                    <td>{{ "{:,}".format(m.quantity) }}</td>
+                    <td{% if m.qty_from_untracked_assets %} title="{{ "{:,}".format(m.qty_from_untracked_assets) }} of these have no purchase record, so each hub counts them at its own price."{% endif %}>{% if have %}{{ "{:,}".format(have) }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                    <td>{% if m.qty_from_market > 0 %}{{ "{:,}".format(m.qty_from_market) }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                    {% for side in ("a", "b") %}
+                    <td>{% if m.qty_from_market <= 0 %}<span class="muted">&mdash;</span>
+                        {%- elif m["market_lookup_failed_" ~ side] %}<span class="tag warn" title="EVE's servers didn't answer for this one, so its price is missing from the total. Try again in a few minutes.">couldn't look up</span>
+                        {%- elif m["market_unavailable_" ~ side] %}<span class="bad">no sell orders</span>{% if m["usual_unit_cost_" ~ side] is not none %} <span class="muted" title="What people have lately paid for one there, and what it counts at.">usually {{ m["usual_unit_cost_" ~ side] | price }}</span>{% endif %}
+                        {%- else %}{{ m["unit_cost_" ~ side] | price }}{% endif %}</td>
+                    <td class="{{ 'good' if m.cheaper_hub == side else '' }}">{% if m["line_cost_" ~ side] is not none and not (m.qty_from_market > 0 and m["market_unavailable_" ~ side] and m["usual_unit_cost_" ~ side] is none) %}{{ m["line_cost_" ~ side] | price }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                    {% endfor %}
+                    <td>{% if m.cheaper_hub == 'a' %}{{ hc.hub_a }}{% elif m.cheaper_hub == 'b' %}{{ hc.hub_b }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                </tr>
+                {% endfor %}
+                <tr class="totals"><td>Total</td><td></td><td></td><td></td><td></td><td>{{ hc.total_cost_a | price }}</td><td></td><td>{{ hc.total_cost_b | price }}</td><td></td></tr>
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
+    <div class="scroller" id="list-cheapest" hidden>
+        {% if sl.cheapest_hub_option %}
+        {% set cheaper_elsewhere = sl.cheapest_hub_option.total_cost < sl.total_cost %}
+        {# Transport is said, not costed (2026-12-01): the courier-fee
+           estimate priced a third party's service, and the goods are flown
+           in-house. #}
+        <p class="answer">Buying each material wherever it is cheapest comes to {{ sl.cheapest_hub_option.total_cost | price }}:
+            {% if cheaper_elsewhere %}<strong class="good">{{ (sl.total_cost - sl.cheapest_hub_option.total_cost) | price }} ISK cheaper</strong> than buying it all at {{ sl.hub_name }}.
+            {% else %}<strong>no cheaper</strong> than buying it all at {{ sl.hub_name }}.{% endif %}
+            <span class="muted">Transport is not costed: this is the prices alone, before you move anything.</span></p>
+        {% if cheaper_elsewhere %}
+        <table class="list">
+            <thead><tr><th>Haul in</th><th>How many</th><th>From</th><th>Each there</th></tr></thead>
+            <tbody>
+                {% for m in sl.cheapest_hub_option.line_items %}
+                {% if m.qty_from_market > 0 and m.source_hub and m.source_hub != sl.hub_name %}
+                <tr><td>{{ m.name }}</td><td>{{ "{:,}".format(m.qty_from_market) }}</td><td>{{ m.source_hub }}</td><td>{{ m.market_unit_cost | price }}</td></tr>
+                {% endif %}
+                {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+        {% else %}
+        <p class="answer">This needs prices from the last five minutes. Go back to the blueprints, press Get new prices, and make the list again.</p>
+        {% endif %}
+    </div>
+
+    {% if sl.ore_option %}
+    {{ ore_part(sl.ore_option, sl.hub_name) }}
+    {% elif sl.ore_option_note %}
+    <div class="scroller" id="list-ore" hidden><p class="answer">{{ sl.ore_option_note }}</p></div>
+    {% endif %}
+</div>
+{% endmacro %}
+
+{#
+   What you own and the list can't use (the maintainer, 2026-10-13: "I have been short
+   on some items when I go to build"). Shared by both lists, because a
+   datacore in the wrong station is the same problem as a mineral in one.
+
+   One line each, and the details when it is opened (2026-12-23): written out
+   in full they pushed the materials off the bottom of the window.
+#}
+{% macro stock_notices(sl) %}
+{# the maintainer, 2026-10-03: "It says 1,263,708 already owned of tritanium and I can't
+   find it". It was real, and somewhere else. #}
+{% if sl.owned_elsewhere %}
+<details>
+    <summary><strong>You own some of this, but not here.</strong>
+        {{ sl.owned_elsewhere[:3] | map(attribute="name") | join(", ") }}{% if sl.owned_elsewhere | length > 3 %} and {{ sl.owned_elsewhere | length - 3 }} more{% endif %}</summary>
+    <p>Not counted below, because a job can only use what is at its own station. Haul it in and you won't have to buy it.</p>
+    <ul>
+        {% for e in sl.owned_elsewhere %}
+        <li>{{ e.name }}: {% for l in e.locations %}{{ "{:,}".format(l.qty) }} at {{ l.station }}{% if not loop.last %}; {% endif %}{% endfor %}</li>
+        {% endfor %}
+    </ul>
+</details>
+{% endif %}
+{% if sl.owned_stuck_in_ships %}
+<details>
+    <summary><strong>Some is here, but not loose in the hangar.</strong>
+        {{ sl.owned_stuck_in_ships[:3] | map(attribute="name") | join(", ") }}{% if sl.owned_stuck_in_ships | length > 3 %} and {{ sl.owned_stuck_in_ships | length - 3 }} more{% endif %}</summary>
+    <p>It is in a ship, a container, a fitted slot or Deliveries, and a job can't use it there. Drag it into the hangar and it counts.</p>
+    <ul>{% for a in sl.owned_stuck_in_ships %}<li>{{ "{:,}".format(a.qty) }} {{ a.name }}</li>{% endfor %}</ul>
+</details>
+{% endif %}
+{% if sl.owned_asset_safety %}
+<details>
+    <summary><strong>Some is in asset safety.</strong>
+        {{ sl.owned_asset_safety[:3] | map(attribute="name") | join(", ") }}{% if sl.owned_asset_safety | length > 3 %} and {{ sl.owned_asset_safety | length - 3 }} more{% endif %}</summary>
+    <p>Not counted below: it has to be delivered, and paid for, before a job can use it.</p>
+    <ul>{% for a in sl.owned_asset_safety %}<li>{{ "{:,}".format(a.qty) }} {{ a.name }}</li>{% endfor %}</ul>
+</details>
+{% endif %}
+{% if sl.build_location_mixed %}
+<details open>
+    <summary><strong>These blueprints are at different stations.</strong></summary>
+    <p>So "Have" counts material from any of them. Make a list for one station at a time to get a figure you can rely on.</p>
+</details>
+{% endif %}
+{% endmacro %}
+
+{# What only a manufacturing list has to say about its jobs. #}
+{% macro build_notices(sl) %}
+{# Materials are costed PER JOB, because CCP rounds each job up on its own:
+   the same runs split across more jobs need more. This is the least it can
+   be. #}
+{% set split_blueprints = sl.blueprints | selectattr("job_count", "defined") | selectattr("job_count", "gt", 1) | list %}
+{% if split_blueprints %}
+<details>
+    <summary>Priced as {% for bp in split_blueprints %}{{ bp.job_count }} job{{ "" if bp.job_count == 1 else "s" }} of {{ bp.name }}{% if bp.max_runs_per_job %} (max {{ bp.max_runs_per_job }} run{{ "s" if bp.max_runs_per_job != 1 else "" }} per job){% endif %}{% if not loop.last %}, {% endif %}{% endfor %}.</summary>
+    <p>Each job rounds its materials up separately, so splitting the same runs over more jobs than this needs a little more.</p>
+</details>
+{% endif %}
+{% set overrun_blueprints = sl.blueprints | selectattr("runs_exceed_available") | list %}
+{% if overrun_blueprints %}
+<details>
+    <summary><strong>You asked for more runs than you have copies for:</strong>
+    {% for bp in overrun_blueprints %}{{ bp.name }} ({{ bp.runs }} requested, only {{ bp.runs_available }} available{% if bp.pooled_copies and bp.pooled_copies > 1 %} across {{ bp.pooled_copies }} copies{% endif %}){% if not loop.last %}, {% endif %}{% endfor %}.</summary>
+    <p>Copies in a job right now aren't counted. The materials are for everything you asked for, so you'd need more copies to use them all.</p>
+</details>
+{% endif %}
+{% if sl.substitute_buildable and not sl.substitutions and sl.substitution_notes %}
+<details>
+    <summary>No part is cheaper to build than to buy.</summary>
+    <p>{{ sl.substitution_notes[0] }}</p>
+</details>
+{% endif %}
+{% set unplannable = sl.blueprints | rejectattr("product_type_id") | list %}
+{% if unplannable %}
+{# Its materials ARE in the list, so they won't count as committed, and the
+   button above skips it. Said, because "I added it" would be wrong. #}
+<details>
+    <summary><strong>{% for bp in unplannable %}{{ bp.name }}{% if not loop.last %}, {% endif %}{% endfor %}</strong> can't be added to the plan.</summary>
+    <p>EVE's data doesn't say what {{ "they make" if unplannable | length != 1 else "it makes" }}. {{ "Their" if unplannable | length != 1 else "Its" }}
+        materials are in the list, and won't count as committed until you plan that product yourself.</p>
+</details>
+{% endif %}
+{% endmacro %}
+
+{#
+   Record the build, so its material counts as committed from now on and the
+   next list doesn't offer the same stock again. A button rather than
+   automatic: most lists are just pricing something up.
+
+   The form carries the SELECTION as well as the products, so the route can
+   rebuild this very list and leave it on the page (2026-10-25). Without it
+   the click destroyed the list it was about.
+#}
+{% macro plan_button(sl) %}
+{% set plannable = sl.blueprints | selectattr("product_type_id") | list %}
+{% if plannable %}
+<form method="post" action="/production/shopping_list/plan">
+    <input type="hidden" name="hub" value="{{ sl.hub_name }}">
+    {% if activity == "start" %}<input type="hidden" name="tab" value="start"><input type="hidden" name="side" value="{{ side }}"><input type="hidden" name="spend" value="{{ "%g"|format(spend) if spend else "" }}"><input type="hidden" name="every_slot" value="{{ "1" if every_slot else "" }}">{% endif %}
+    {% for bp in sl.blueprints %}
+    <input type="hidden" name="item_id" value="{{ bp.item_id }}">
+    <input type="hidden" name="runs_{{ bp.item_id }}" value="{{ bp.runs }}">
+    {% if bp.sell_hub %}<input type="hidden" name="sell_hub_{{ bp.item_id }}" value="{{ bp.sell_hub }}">{% endif %}
+    {% endfor %}
+    {% if sl.substitute_buildable %}<input type="hidden" name="substitute_buildable" value="1">{% endif %}
+    {% if sl.subtract_committed %}<input type="hidden" name="subtract_committed" value="1">{% endif %}
+    {% if compare_hub %}<input type="hidden" name="compare_hub" value="{{ compare_hub }}">{% endif %}
+    <input type="hidden" name="opp_sort" value="{{ opp_sort }}">
+    <input type="hidden" name="opp_limit" value="{{ opp_limit }}">
+    {% for bp in plannable %}
+    <input type="hidden" name="plan_product" value="{{ bp.product_type_id }}:{{ bp.product_quantity }}:{{ bp.product_name or bp.name }}">
+    {% if bp.sell_hub %}<input type="hidden" name="plan_hub_{{ bp.product_type_id }}" value="{{ bp.sell_hub }}">{% endif %}
+    {% endfor %}
+    <button type="submit" class="btn"
+            title="Adds {% for bp in plannable %}{{ bp.product_quantity }} {{ bp.product_name or bp.name }}{% if not loop.last %}, {% endif %}{% endfor %} to your Build Plan, so the material this list is for stops being offered to the next one. Anything already planned isn't added twice.">Add to my build plan</button>
+</form>
+{% endif %}
+{% endmacro %}
+
+{# The same for a list of inventions: production_potential_inventions_plan. #}
+{% macro plan_inventions_button(sl) %}
+{% set plannable = sl.blueprints | selectattr("product_type_id") | list %}
+{% if plannable %}
+<form method="post" action="/production/potential_inventions/plan">
+    <input type="hidden" name="from_list" value="1">
+    <input type="hidden" name="hub" value="{{ sl.hub_name }}">
+    {% if activity == "start" %}<input type="hidden" name="tab" value="start"><input type="hidden" name="spend" value="{{ "%g"|format(spend) if spend else "" }}"><input type="hidden" name="every_slot" value="{{ "1" if every_slot else "" }}">
+    {% else %}<input type="hidden" name="pi_sort" value="{{ pi_sort }}"><input type="hidden" name="pi_limit" value="{{ pi_limit }}">
+    {% for type_id, cost in (install_cost_overrides or {}).items() %}<input type="hidden" name="install_cost_{{ type_id }}" value="{{ cost }}">{% endfor %}{% endif %}
+    {% if compare_hub %}<input type="hidden" name="compare_hub" value="{{ compare_hub }}">{% endif %}
+    {% for bp in plannable %}
+    <input type="hidden" name="source_item_id" value="{{ bp.item_id }}">
+    <input type="hidden" name="runs_{{ bp.item_id }}" value="{{ bp.attempts }}">
+    <input type="hidden" name="invent_{{ bp.item_id }}" value="{{ bp.product_type_id }}:{{ bp.a_copy_makes }}:{{ bp.chance }}:{{ bp.product_name }}">
+    {% if bp.decryptor_key %}<input type="hidden" name="decryptor_{{ bp.item_id }}" value="{{ bp.decryptor_key }}">{% endif %}
+    {% if bp.sell_hub %}<input type="hidden" name="sell_hub_{{ bp.item_id }}" value="{{ bp.sell_hub }}">{% endif %}
+    {% endfor %}
+    <button type="submit" class="btn" title="The Build Plan then keeps track of each one from copying to building, with its decryptor, and the Jobs page says who can start what.">Add to my build plan</button>
+</form>
+{% endif %}
+{% endmacro %}
+
+{% macro ore_part(ore, hub_name) %}
+{% set ore_cheaper = ore.ore_cost < ore.mineral_cost %}
+<div class="scroller" id="list-ore" hidden>
+    <p class="answer">Compressed ore, refined where you build: {{ ore.ore_cost | price }}, against {{ ore.mineral_cost | price }} for the same
+        {{ ore.covered_count }} material{{ "s" if ore.covered_count != 1 else "" }} bought directly.
+        <strong class="{{ 'good' if ore_cheaper else 'bad' }}">{{ (ore.mineral_cost - ore.ore_cost) | abs | price }} ISK {{ "cheaper" if ore_cheaper else "more expensive" }}</strong>,
+        and {{ "{:,.0f}".format(ore.volume_m3) }} m&sup3; to move.
+        {% call info("buying ore instead") %}
+The minerals you still have to buy, priced as compressed ore from {{ hub_name }} instead. Compressed ore takes up a
+        fraction of the space, which is the point.
+        <br><br>
+        Nothing switches by itself: the list still prices minerals. If ore wins, buy what is here instead of the minerals it
+        replaces. Both figures cover the same materials.
+        <br><br>
+        It is the cheapest mix that covers every mineral in whole batches of 100. That always overshoots some of them, and the
+        extra is listed at the bottom. Its value is not taken off the ore's cost.
+        <br><br>
+        How much you get back uses your own skills{% if ore.profile.skills_known %} (Reprocessing {{ ore.profile.reprocessing }},
+        Reprocessing Efficiency {{ ore.profile.reprocessing_efficiency }}, and the one for each kind of ore){% else %}, and none are
+        known for this character, so this counts them all as 0 and you would really get more{% endif %}, and a station rate of
+        {{ "%.0f"|format(ore.profile.base_rate * 100) }}%{% if ore.profile.tax_rate %} with {{ "%.1f"|format(ore.profile.tax_rate * 100) }}% tax{% endif %}.
+        {% if ore.profile.station_is_default %}That is what a plain station gives. If you refine somewhere better, set its rate in
+        Settings: it changes the answer a lot.{% endif %}
+        {% endcall %}</p>
+    {% if ore.uncovered %}
+    <div class="note-box">{{ ore.uncovered | length }} of the materials can't come from ore at all{% if ore.uncovered_cost %} ({{ ore.uncovered_cost | price }} ISK){% endif %}. You buy those either way, so they are in neither figure.</div>
+    {% endif %}
+    {% if ore.short_after_rounding %}
+    <div class="warn-box">Whole batches leave this a few units short on {{ ore.short_after_rounding | length }} mineral{{ "s" if ore.short_after_rounding | length != 1 else "" }}. Buy one more batch of anything that gives them, or top those up directly.</div>
+    {% endif %}
+    <table class="list">
+        <thead><tr><th>Ore</th><th>Batches</th><th>Units</th><th>Volume (m&sup3;)</th><th>You get back</th><th>Cost</th></tr></thead>
+        <tbody>
+            {% for line in ore.lines %}
+            <tr>
+                <td>{{ line.name }}</td>
+                <td>{{ "{:,}".format(line.portions) }}</td>
+                <td>{{ "{:,}".format(line.units) }}</td>
+                <td>{{ "{:,.1f}".format(line.volume_m3) }}</td>
+                <td>{{ "%.1f"|format(line.yield_pct) }}%</td>
+                <td>{% if line.market_depth_short %}<span class="tag warn">{{ "{:,}".format(line.market_depth_short) }} short</span> {% endif %}{{ line.cost | price }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% if ore.surplus %}
+    <p class="answer muted">Left over afterwards, worth {{ ore.surplus_value | price }}:
+        {% for s in ore.surplus %}{{ "{:,}".format(s.quantity) }} {{ s.name }}{% if not loop.last %}, {% endif %}{% endfor %}.</p>
+    {% endif %}
+</div>
+{% endmacro %}

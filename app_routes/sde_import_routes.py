@@ -30,12 +30,19 @@ resolves to that one real, shared module object.
 """
 from db import get_connection
 from flask import jsonify
+import blueprints_to_get
+import db
+import industry_calculator
 import sde_import
 import threading
 import time
+import traceback
 import app as _app
 
 
+
+
+SDE_IMPORTED_AT_SETTING_KEY = "sde_imported_at"
 
 
 def _sde_data_present():
@@ -76,13 +83,27 @@ def start_sde_import_if_needed():
             return
     if _sde_data_present():
         return
+    start_sde_import()
 
+
+def start_sde_import():
+    """
+    Fetch the lot whether or not it is here already: the first time, or
+    from the button on the Settings page after EVE has changed something.
+    The old rows stay in use until the new ones are all in. False if one is
+    already running.
+
+    The ore table comes along (2026-12-22). It used to need
+    `python sde_import.py --ores`, which nobody who installed this can run.
+    """
     with _app.SDE_IMPORT_LOCK:
+        if _app.SDE_IMPORT_STATUS["status"] == "running":
+            return False
         _app.SDE_IMPORT_STATUS["status"] = "running"
         _app.SDE_IMPORT_STATUS["done"] = 0
         _app.SDE_IMPORT_STATUS["total"] = 0
         _app.SDE_IMPORT_STATUS["percent"] = 0
-        _app.SDE_IMPORT_STATUS["message"] = "Starting first-time blueprint data import from EVE Ref..."
+        _app.SDE_IMPORT_STATUS["message"] = "Starting blueprint data import from EVE Ref..."
         _app.SDE_IMPORT_STATUS["updated_at"] = time.time()
 
     def on_progress(done, total):
@@ -99,6 +120,7 @@ def start_sde_import_if_needed():
     def worker():
         try:
             sde_import.import_sde(on_progress=on_progress)
+            db.set_setting(SDE_IMPORTED_AT_SETTING_KEY, str(time.time()))
             with _app.SDE_IMPORT_LOCK:
                 _app.SDE_IMPORT_STATUS["status"] = "done"
                 _app.SDE_IMPORT_STATUS["percent"] = 100
@@ -117,13 +139,77 @@ def start_sde_import_if_needed():
                 _app.SDE_IMPORT_STATUS["message"] = f"Blueprint data import failed: {exc}"
                 _app.SDE_IMPORT_STATUS["updated_at"] = time.time()
             print(f"SDE import failed: {exc}")
+            return
+        # After "done", because only one comparison on one page needs these
+        # and Production needn't wait for them.
+        _import_ores()
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
+    return True
+
+
+def _import_ores():
+    try:
+        sde_import.import_ores()
+    except Exception:
+        # Asked again the next time the app starts.
+        print("Ore data import failed:")
+        traceback.print_exc()
+
+
+def start_ore_import_if_needed():
+    """
+    At startup, for a database that has the blueprints but not the ores:
+    one from before the two came together, or whose ore half failed.
+    """
+    if not _sde_data_present():
+        return                      # start_sde_import_if_needed's job
+    conn = get_connection()
+    present = conn.execute("SELECT 1 FROM sde_ores LIMIT 1").fetchone()
+    conn.close()
+    if not present:
+        threading.Thread(target=_import_ores, daemon=True, name="ore-import").start()
+
+
+def start_times_import_if_needed():
+    """
+    At startup: the job times of the blueprints he has, for a database from
+    before 0.6.0, and of whatever he has got since then that nobody has
+    asked about. A few hundred small requests at most, once. And when he has
+    Production show blueprints he doesn't have, those of all others: some
+    4,500, once, which takes a few minutes.
+    """
+    if not _sde_data_present():
+        return                      # the whole import brings them
+    missing = industry_calculator.blueprints_without_times(blueprints_to_get.shown() != blueprints_to_get.MINE)
+    if missing and _TIMES.acquire(blocking=False):
+        threading.Thread(target=_import_times, args=(missing,), daemon=True, name="job-times").start()
+
+
+_TIMES = threading.Lock()
+
+
+def _import_times(blueprint_type_ids):
+    try:
+        sde_import.import_times(blueprint_type_ids)
+    except Exception:
+        # Asked again the next time the app starts.
+        print("Job time import failed:")
+        traceback.print_exc()
+    finally:
+        _TIMES.release()
 
 
 @_app.app.route("/sde_import/status")
 def sde_import_status():
+    with _app.SDE_IMPORT_LOCK:
+        return jsonify(dict(_app.SDE_IMPORT_STATUS))
+
+
+@_app.app.route("/sde_import/update", methods=["POST"])
+def sde_import_update():
+    start_sde_import()
     with _app.SDE_IMPORT_LOCK:
         return jsonify(dict(_app.SDE_IMPORT_STATUS))
 

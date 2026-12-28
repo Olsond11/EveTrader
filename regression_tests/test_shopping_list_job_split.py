@@ -206,5 +206,33 @@ for runs in (1, 2, 7, 20, 100):
                 f"runs={runs} copies={copies} cap={cap}: split covers {sum(sp)}")
 print(f"   {checked} covered cases agree; every split totals its runs")
 
+print("=" * 72)
+print("6. Several copies are several jobs (2026-12-22)")
+print("=" * 72)
+# Their runs used to go in as one total, as if five 1-run copies were one
+# 5-run copy: "1 job" on the page, and rounded up once instead of five times.
+conn = db.get_connection()
+conn.execute("UPDATE sde_blueprints SET max_production_limit = 300")
+conn.execute("UPDATE character_blueprints SET runs = 1")
+conn.executemany("INSERT INTO character_blueprints (item_id, character_id, type_id, location_id, "
+                 "quantity, material_efficiency, time_efficiency, runs) VALUES (?, ?, ?, ?, -2, ?, 0, 1)",
+                 [(BP_ITEM + n, CHAR, BP_TYPE, JITA, ME) for n in range(1, 5)])
+conn.commit()
+sl = ic.get_shopping_list([BP_ITEM], "Jita", runs_by_item_id={BP_ITEM: 5}, character_id=CHAR)
+bp = sl["blueprints"][0]
+assert (bp["runs_available"], bp["job_count"]) == (5, 5), bp
+line = next(m for m in sl["line_items"] if m["type_id"] == MATERIAL)
+assert line["quantity"] == 5 * math.ceil(BASE_PER_RUN * mod) == 15, (
+    "five jobs of ceil(2.7) = 3 each; one job of five would be ceil(13.5) = 14", line["quantity"])
+conn.execute("INSERT INTO character_industry_jobs (job_id, character_id, activity_id, blueprint_type_id, "
+             "blueprint_id, product_type_id, runs, status, start_date, end_date) VALUES "
+             "(1, ?, 1, ?, ?, 300, 1, 'active', '2026-12-20T00:00:00Z', '2027-01-20T00:00:00Z')",
+             (CHAR, BP_TYPE, BP_ITEM + 1))
+conn.commit()
+conn.close()
+bp = ic.get_shopping_list([BP_ITEM], "Jita", runs_by_item_id={BP_ITEM: 4}, character_id=CHAR)["blueprints"][0]
+assert (bp["runs_available"], bp["job_count"]) == (4, 4), ("the one in a job is not one of them", bp)
+print("   five 1-run copies -> 5 jobs, rounded five times")
+
 print("")
 print("ALL SHOPPING LIST JOB SPLIT CASES PASSED")

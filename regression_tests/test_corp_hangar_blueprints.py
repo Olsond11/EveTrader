@@ -38,6 +38,17 @@ import time
 
 import test_support
 test_support.install_stubs()
+# THE SUITE MUST NOT TOUCH THE NETWORK, and this file did (2026-12-16).
+# get_build_vs_buy below reaches estimate_install_cost -> get_adjusted_prices
+# -> esi_client.fetch_market_prices, a real call to ESI. It hid for weeks
+# exactly as block_market_prices' own docstring warns: that lookup caches
+# to disk, so on a machine that has run the app the cache is warm and
+# nothing goes out, while a cold checkout -- every new tester, every CI
+# box -- calls CCP from a unit test. Found when the run happened to have
+# no cache and no egress; before that it failed once, passed five times,
+# and could not be named.
+test_support.block_market_prices({400: 10.0, 301: 1_000.0, 302: 1_000.0,
+                                  300: 1_000.0})
 
 import db
 scratch = tempfile.NamedTemporaryFile(suffix=".db", delete=False)

@@ -1,0 +1,184 @@
+{#
+   What to start: the free manufacturing slots, filled with what earns the
+   most (2026-12-24). what_to_start.choose does the picking, this shows it.
+   The science slots are _production_start_invent.html.
+
+   What the free slots are for is ticked to begin with. That part IS the
+   answer, so taking one off is the thing to do by hand, and one button makes
+   the shopping list for all of it. Under it is everything else that would be
+   worth making (2026-12-25), not ticked.
+#}
+{% from "_macros.html" import info, rates_from with context %}
+{% from "_production_macros.html" import a_day, hub_select, jobs_to_start, left_out, more_band, plan_slots, price_tags, prices_from, prices_needed, sell_at, sell_at_rule, shopping_list_pane, short_tag, start_sides, start_url, takes, parts_tag, parts_rule, you_have with context %}
+
+{% macro why_left_out() %}
+{{ left_out([
+    (start.too_dear, "over your limit"),
+    (start.planned, "on your Build Plan"),
+    (start.stocked, "you have enough of"),
+    (start.slow, "that sell too slowly"),
+    (start.thin, "that earn under 5%"),
+    (start.unchecked, "whose sales aren't looked up yet"),
+    (start.no_parts, "whose materials nobody is selling")], start.cannot) }}
+{% endmacro %}
+
+{% set rows = start.rows + start.more if start else [] %}
+{% set many_hubs = rows | selectattr("instead") | list | length > 0 %}
+{% set many_places = rows | map(attribute="location_names_display") | unique | list | length > 1 %}
+{% if shopping_list %}{{ shopping_list_pane(shopping_list, "build") }}{% endif %}
+
+<div class="pane" id="view-table"{% if shopping_list %} hidden{% endif %}>
+    <div class="bar">
+        {{ start_sides("") }}
+        <form method="get" action="/production" id="production-form">
+            <input type="hidden" name="activity" value="start">
+            {% if every_slot %}<input type="hidden" name="every_slot" value="1">{% endif %}
+            {{ hub_select(hub_names, selected_hub) }}
+            <label title="Leave empty for no limit. The best ones that fit are kept.">Spend up to
+                <input type="number" class="wide" name="spend" id="spend" min="0" step="any" value="{{ "%g"|format(spend) if spend else "" }}" placeholder="no limit" onchange="this.form.submit()"> million ISK
+            </label>
+        </form>
+        <input type="search" class="find" id="find-item" placeholder="Find an item" aria-label="Find an item in this list">
+        {% if shopping_list %}<button type="button" class="btn" data-view="view-list">Shopping list &rarr;</button>{% endif %}
+        {% if start %}<span class="push">{{ prices_from(selected_hub, hub_cache_status) }}</span>{% endif %}
+        {% call info("what to start") %}
+The manufacturing slots your characters have free, filled with what earns the most.
+        <br><br>
+        <strong>How many.</strong> Enough to last {{ cover_days | int }} days at the rate you could expect to sell them, on top of what you have in a
+        hangar, on the market and in jobs. That is the "days of stock" on the Build Plan. The rate is how many sell in a day in
+        that hub's region, times the part of them that is usually yours. That comes from how fast your
+        own orders really went, and it is right in the middle: half of what you list goes faster and half slower, and three times as long is
+        nothing unusual.
+        <br><br>
+        {{ sell_at_rule("The row") }}
+        <br><br>
+        <strong>Which first.</strong> The ones that earn the most in those days for each job you have to start. A long job counts for more than one:
+        up to {{ away_hours }} hours is one job, because that is about how often you start new ones, and {{ collect_hours }} hours are added for the time until you
+        collect it. They get the free slots and are ticked. The rest is under them, for you to pick from. Click a heading to sort by it.
+        <br><br>
+        <strong>A day</strong> is how many you could expect to sell. Things that sell one now and then have a small number here, whatever they earn.
+        <br><br>
+        <strong>Takes</strong> goes by the skills of the character named and the blueprint's TE, in an NPC station. A player structure can
+        be quicker.
+        <br><br>
+        <strong>Earns</strong> is after {{ "%.2f"|format(sell_fees.tax * 100) }}% sales tax, the broker fee ({{ "%.2f"|format(sell_fees.broker * 100) }}% at {{ selected_hub }}) and what
+        repricing your orders usually costs you. {{ rates_from(sell_fees.source) }}
+        <br><br>
+        <strong>Sells for</strong> is the lowest sell order at that hub, or what people have really been paying when that is a good deal less.
+        When it is far above the normal price of the last three months, a third of the difference is taken off: that much of a rise is usually gone by the time
+        yours are for sale. Those rows say "price is high".
+        <br><br>
+        {{ parts_rule("the row") }} The T1 job has to finish first.
+        <br><br>
+        <strong>Your Build Plan comes first.</strong> A free slot it could use tonight is kept for it, because you have decided on those already.
+        <br><br>
+        <strong>Left out</strong>, along the bottom, names what else would pay and why it isn't here. "Too slowly" means even one run would take
+        over a month to sell, and "under 5%" that a small drop in price would eat it up. What sells at a loss, or not at all, is only on Opportunities.
+        {% endcall %}
+    </div>
+
+    {% if not start %}
+    {{ prices_needed("Picking what to build needs to know what everything sells for.", hub_cache_status) }}
+    {% else %}
+    <div class="stats">
+        <div class="stat"><small>Manufacturing slots free</small><strong>{{ start.slots_free }} <small>of {{ start.slots_total }}</small></strong></div>
+        {{ plan_slots(start, "", "manufacturing job") }}
+        {{ jobs_to_start(start) }}
+        <div class="stat" title="Materials you have count at what you paid."><small>Ticked, to build</small><strong id="start-cost">{{ start.cost | price }}</strong></div>
+        <div class="stat" title="When all of it has sold."><small>Ticked, earns</small><strong id="start-earns" class="good">{{ start.earns | price }}</strong></div>
+    </div>
+    {% if rows %}
+    <form method="post" action="/production/shopping_list" id="shopping-list-form" class="pane">
+        <input type="hidden" name="tab" value="start">
+        <input type="hidden" name="hub" value="{{ selected_hub }}">
+        <input type="hidden" name="spend" value="{{ "%g"|format(spend) if spend else "" }}">
+        <input type="hidden" name="every_slot" value="{{ "1" if every_slot else "" }}">
+        <div class="scroller">
+            <table class="list" data-sortable data-sell-fee-rate="{{ sell_fees.rate }}">
+                <thead>
+                    <tr>
+                        <th><input type="checkbox" id="tick-all" checked aria-label="Tick or untick all of them"></th>
+                        <th class="txt name">Item</th>
+                        <th class="txt" title="Who could start it: they have the skills and a free slot. Point at a name for how many runs each.">Who</th>
+                        {% if many_hubs %}<th class="txt" title="The hub it earns the most at. In green when that isn't {{ selected_hub }}: point at it for how much more.">Sell at</th>{% endif %}
+                        {% if many_places %}<th class="txt where spare">Where</th>{% endif %}
+                        <th title="Runs, over all its jobs. The figures on the row follow it.">Runs</th>
+                        <th title="How long the job takes, or the longest of them if there are several.">Takes</th>
+                        <th title="In a hangar, on the market and in jobs.">You have</th>
+                        <th title="How many of a day's sales you could expect to be yours. Point at one for how many sell there in all.">A day</th>
+                        <th title="Materials and install cost for those runs.">Build cost</th>
+                        <th class="spare" title="For one unit.">Sells for</th>
+                        <th title="What you keep of the whole batch, after fees and repricing.">Earns</th>
+                        <th>%</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for r in rows %}
+                {% if loop.index0 == start.rows | length %}{{ more_band(start, start.more | length, 11 + many_hubs + many_places, "", "manufacturing") }}{% endif %}
+                {% set has_a_slot = loop.index0 < start.rows | length %}
+                {% set picked = (shopping_list.blueprints | selectattr("item_id", "equalto", r.item_id) | first) if shopping_list else none %}
+                {% set runs = picked.runs if picked else r.runs %}
+                <tr data-build-cost-per-run="{{ r.build_cost }}" data-sell-price="{{ r.sell_price }}" data-units-per-run="{{ r.units_per_run }}"
+                    data-repricing-per-run="{{ r.repricing / r.runs }}" data-sell-fee-rate="{{ r.sell_fee_rate }}" data-jobs="{{ r.jobs | length }}">
+                    <td><input type="checkbox" name="item_id" value="{{ r.item_id }}" aria-label="Put {{ r.product_name }} on the shopping list"{{ " checked" if picked or (not shopping_list and has_a_slot) else "" }}>
+                        {%- if r.instead %}<input type="hidden" name="sell_hub_{{ r.item_id }}" value="{{ r.sell_hub }}">{% endif %}</td>
+                    <td class="txt name" title="{{ r.blueprint_name }}, {{ "original" if r.is_bpo else "copy" }}, ME {{ r.material_efficiency }}"><div><span>{{ r.product_name }}
+                        {%- if r.units_per_run and r.units_per_run != 1 %} <span class="muted" title="One run makes this many.">&times;{{ "{:,}".format(r.units_per_run) }}</span>{% endif %}</span>
+                        {%- if r.runs_wanted %} <span class="tag" title="{{ "{:,}".format(r.runs_wanted) }} runs would last you {{ cover_days | int }} days. There aren't enough free slots, runs on your copies, or materials for sale for all of them.">{{ "{:,}".format(r.runs_wanted - r.runs) }} run{{ "s" if r.runs_wanted - r.runs != 1 }} short</span>{% endif %}
+                        {%- if r.thin_order_book %} <span class="tag" title="Fewer than 2 orders, or under 500k ISK of them, on the better side of the market here. The price could be anybody's guess.">thin book</span>{% endif %}
+                        {{- price_tags(r, "a run") }}{{ parts_tag(r, selected_hub) }}{{ short_tag(r, selected_hub) }}</div></td>
+                    {% set people = r.jobs | map(attribute="who") | unique | list %}
+                    <td class="txt who{% if not has_a_slot %} muted{% endif %}" title="{% if not has_a_slot %}No slot free. The best for it would be {% endif %}{% for job in r.jobs %}{{ job.who }}: {{ "{:,}".format(job.runs) }} run{{ "s" if job.runs != 1 else "" }}{% if not loop.last %}, {% endif %}{% endfor %}">
+                        {%- for name in people %}{% set n = r.jobs | selectattr("who", "equalto", name) | list | length %}{{ name }}{% if n > 1 %} <span class="muted">{{ n }} jobs</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</td>
+                    {% if many_hubs %}<td class="txt">{{ sell_at(r) }}</td>{% endif %}
+                    {% if many_places %}<td class="txt muted where spare" title="{{ r.location_names_display }}">{{ r.location_names | map("short_station") | unique | join(", ") }}</td>{% endif %}
+                    <td data-sort="{{ r.runs }}"><input type="number" name="runs_{{ r.item_id }}" value="{{ runs }}" data-suggested="{{ r.runs }}" min="1" step="1" aria-label="Runs of {{ r.product_name }}" oninput="recalcOpportunityRow(this)"></td>
+                    <td data-sort="{{ r.takes | int if r.takes is not none else "" }}">{{ takes(r.takes, r.runs) }}</td>
+                    <td>{{ you_have(r.have) }}</td>
+                    <td>{{ a_day(r) }}</td>
+                    <td class="cell-build-cost"><span class="value">{{ r.batch_cost | price }}</span></td>
+                    <td class="cell-sell-price spare">{{ r.sell_price | price }}</td>
+                    <td class="cell-margin"><span class="value good">{{ r.batch_earns | price }}</span></td>
+                    <td class="cell-margin-pct" data-sort="{{ r.batch_earns / r.batch_cost * 100 }}"><span class="value good">{{ "{:+.1f}".format(r.batch_earns / r.batch_cost * 100) }}%</span></td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {{ why_left_out() }}
+        <div class="bar actions">
+            <span id="picked-count" class="muted">Tick the ones to build</span>
+            <label title="Prices the list at both hubs, so you can see which is cheaper.">Compare with
+                <select name="compare_hub" id="compare_hub">
+                    <option value="">no other hub</option>
+                    {% for h in hub_names %}{% if h != selected_hub %}
+                    <option value="{{ h }}" {{ "selected" if h == compare_hub else "" }}>{{ h }}</option>
+                    {% endif %}{% endfor %}
+                </select>
+            </label>
+            {% set saving = "%.0f"|format((substitute_min_saving | default(0.10)) * 100) %}
+            <label title="When you hold a blueprint for one of the materials at the same station, and building it beats buying it by at least {{ saving }}%, the list shows its ingredients instead and the job to run.">
+                <input type="checkbox" name="substitute_buildable" value="1" {{ "checked" if substitute_buildable | default(false) else "" }}>
+                Build parts that save {{ saving }}% or more
+            </label>
+            <label title="Stock your open build plans have already claimed is not counted as yours for this list.">
+                <input type="checkbox" name="subtract_committed" value="1" {{ "checked" if subtract_committed | default(false) else "" }}>
+                Leave out stock my plans have claimed
+            </label>
+            <button type="submit" class="btn primary push">Make shopping list</button>
+        </div>
+    </form>
+    {% else %}
+    <div class="empty">
+        {% if not start.slots_free %}
+        <p><strong>No manufacturing slot is free right now.</strong></p>
+        <p>Nothing else would be worth starting either.</p>
+        {% else %}
+        <p><strong>Nothing you have a blueprint for is worth starting at {{ selected_hub }}'s prices.</strong></p>
+        <p>What sells there at a profit, you have {{ cover_days | int }} days of already or have planned. Try another hub above.</p>
+        {% endif %}
+    </div>
+    {{ why_left_out() }}
+    {% endif %}
+    {% endif %}
+</div>

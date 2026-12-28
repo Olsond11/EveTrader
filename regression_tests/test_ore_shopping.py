@@ -351,5 +351,18 @@ assert option["covered_count"] == 3, option["covered_count"]
 print(f"   ore {option['ore_cost']:,.0f} vs {option['mineral_cost']:,.0f} for the same 3 minerals; "
       f"the {component_bill:,.0f} Morphite sits outside both sides")
 
+# What is left over is worth the going price, however few are for sale
+# (2026-12-24: a cost counts the missing ones at the dearest order, and
+# that is no measure of what something is worth).
+spare = {s["type_id"]: s for s in option["surplus"]}
+some = max(spare, key=lambda t: spare[t]["quantity"])
+hub = st.peek_full_hub_caches()["Jita"]
+hub[some] = {"sell": [{"price": 1.0, "volume_remain": 3, "location_id": JITA_STATION},
+                      {"price": 5.0, "volume_remain": 1, "location_id": JITA_STATION}], "buy": [], "liquid": True}
+st.peek_full_hub_caches = lambda: {"Jita": hub}
+thin = {s["type_id"]: s for s in ic.price_ore_option(requirements, "Jita", location_id=AUFAY, character_id=CHAR)["surplus"]}
+assert abs(thin[some]["value"] - thin[some]["quantity"] * 2.0) < 0.01, ("(3 at 1 and 1 at 5) / 4 is 2 each", thin[some])
+print("   what is left over is valued at the average price, not the dearest")
+
 print()
 print("ALL CASES PASSED")

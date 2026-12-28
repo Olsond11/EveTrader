@@ -22,6 +22,7 @@ import time
 
 import test_support
 test_support.install_stubs()
+test_support.block_item_names()
 
 import db
 scratch = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -127,15 +128,30 @@ db.set_lp_offer_runs(CORP, 1, CHEAP_BP, runs_per_copy=1, material_efficiency=0)
 print("=" * 72)
 print("1. An offer with no recorded runs is listed, never guessed at")
 print("=" * 72)
+import industry_calculator as _ic_fees
+import market_universe as _mu_fees
+_at_hub, _fee_asked_for = _ic_fees.get_sell_fee_rate, []
+_ic_fees.get_sell_fee_rate = lambda location_id=None: _fee_asked_for.append(location_id) or _at_hub(location_id)
 out = lp_store.evaluate_offers(CORP, "Jita", character_id=CHAR)
+_ic_fees.get_sell_fee_rate = _at_hub
+assert _fee_asked_for == [_mu_fees.HUB_STATIONS["Jita"]], ("sold at Jita, so Jita's broker fee", _fee_asked_for)
 # The implant is NOT skipped any more. A non-blueprint offer is bought
 # and sold on as-is, which is a route in its own right -- and in a real
 # loyalty store it is most of the catalogue. It has no sell price in
 # this fixture's cache, so it lands in unrankable WITH THAT REASON,
 # which is the honest outcome: "I could not price this" rather than
 # silently vanishing into a count.
-assert out["skipped"] == 0, (
-    f"nothing here costs 0 LP, so nothing should be skipped: {out['skipped']}")
+# There is no "skipped" count any more (2026-12-16). It only ever held
+# offers that cost no LP, and those are now ranked per turn-in item
+# instead of discarded -- see lp_store._price_required_items. A count
+# that cannot be anything but zero is worse than no count: it reads like
+# a check that passed.
+assert "skipped" not in out, (
+    "the skipped count was removed when zero-LP offers became rankable; "
+    "a caller still reading it would see a reassuring 0 for a store whose "
+    "offers were ranked by a different denominator entirely")
+assert out["cost_units"] == ["LP"], (
+    f"this fixture's store is paid in points: {out.get('cost_units')}")
 implant = next(u for u in out["unrankable"] if u["offer_id"] == 3)
 assert "market data" in implant["reason"] or "sell" in implant["reason"], (
     f"the implant should say why it couldn't be priced: {implant['reason']}")
@@ -637,11 +653,11 @@ db.set_lp_offer_runs(CORP, 61, CHEAP_BP, runs_per_copy=1, material_efficiency=0)
 out = lp_store.evaluate_offers(CORP, "Jita", character_id=CHAR)
 good = out["ranked"][0]
 assert out["lp_isk_rate"] == 1000.0, out["lp_isk_rate"]
-assert good["beats_lp_rate"] is True, (
+assert good["beats_unit_rate"] is True, (
     f"{good['isk_per_lp']:,.0f} ISK/LP should clear the 1,000 bar")
 assert out["any_beats_rate"] is True, out
 print(f"   {good['isk_per_lp']:,.0f} ISK/LP against a 1,000 bar -> "
-      f"beats_lp_rate {good['beats_lp_rate']}")
+      f"beats_unit_rate {good['beats_unit_rate']}")
 
 # The same offer at 100x the LP cost: still profitable, still top of its
 # own list, and now a bad buy.
@@ -653,13 +669,13 @@ db.set_lp_offer_runs(CORP, 62, CHEAP_BP, runs_per_copy=1, material_efficiency=0)
 out = lp_store.evaluate_offers(CORP, "Jita", character_id=CHAR)
 bad = out["ranked"][0]
 assert bad["profit"] > 0, "fixture is wrong: this offer should still be ISK-positive"
-assert bad["beats_lp_rate"] is False, (
+assert bad["beats_unit_rate"] is False, (
     f"{bad['isk_per_lp']:,.2f} ISK/LP must NOT clear a 1,000 bar -- this is "
     "exactly the row that looked like a win on the live run")
 assert out["any_beats_rate"] is False, out
-assert bad["isk_per_lp_vs_rate"] < 0, bad
+assert bad["isk_per_unit_vs_rate"] < 0, bad
 print(f"   same build at 100x the LP cost: {bad['isk_per_lp']:,.2f} ISK/LP, "
-      f"profit {bad['profit']:,.0f} but beats_lp_rate {bad['beats_lp_rate']}")
+      f"profit {bad['profit']:,.0f} but beats_unit_rate {bad['beats_unit_rate']}")
 print("   profitable in ISK and still a bad use of points -- which is the "
       "whole point of the bar")
 
@@ -667,11 +683,11 @@ print("   profitable in ISK and still a bad use of points -- which is the "
 # not a property of the offer.
 db.set_lp_isk_rate(10.0)
 out = lp_store.evaluate_offers(CORP, "Jita", character_id=CHAR)
-assert out["ranked"][0]["beats_lp_rate"] is True, (
+assert out["ranked"][0]["beats_unit_rate"] is True, (
     "lowering the bar to 10 ISK/LP must change the verdict -- if it doesn't, "
     "the comparison is hardcoded rather than read from the setting")
-print(f"   bar lowered to 10 -> beats_lp_rate "
-      f"{out['ranked'][0]['beats_lp_rate']}")
+print(f"   bar lowered to 10 -> beats_unit_rate "
+      f"{out['ranked'][0]['beats_unit_rate']}")
 db.set_lp_isk_rate(1000.0)
 
 # The bar applies to the RESALE route too, or an offer could clear it on
@@ -683,11 +699,11 @@ public_contracts.estimate_copy_price = lambda type_id, runs, region_id=None: {
 out = lp_store.evaluate_offers(CORP, "Jita", character_id=CHAR)
 row = out["ranked"][0]
 assert row["route"] == "sell the copy", row["route"]
-assert row["beats_lp_rate"] is True, (
+assert row["beats_unit_rate"] is True, (
     f"a 500M resale over 100,000 LP is 5,000 ISK/LP and must clear the bar; "
-    f"got {row['isk_per_lp']:,.0f} with beats_lp_rate {row['beats_lp_rate']}")
+    f"got {row['isk_per_lp']:,.0f} with beats_unit_rate {row['beats_unit_rate']}")
 print(f"   resale route judged on the same bar: {row['isk_per_lp']:,.0f} "
-      f"ISK/LP, beats_lp_rate {row['beats_lp_rate']}")
+      f"ISK/LP, beats_unit_rate {row['beats_unit_rate']}")
 
 print("=" * 72)
 print("12. The scan reports candidates left, not contracts in the region")
@@ -771,9 +787,9 @@ assert abs(row["isk_per_lp"] - row["profit"] / 1_000) < 0.01, row
 print(f"   5,000 units at 1,000 each, less fees and the 500,000 ISK cost")
 print(f"   -> profit {row['profit']:,.0f} over 1,000 LP "
       f"= {row['isk_per_lp']:,.0f} ISK/LP, route {row['route']!r}")
-assert row["beats_lp_rate"] is True, (
+assert row["beats_unit_rate"] is True, (
     f"{row['isk_per_lp']:,.0f} ISK/LP must clear the 1,000 bar")
-print(f"   and it clears the 1,000 ISK/LP bar: {row['beats_lp_rate']}")
+print(f"   and it clears the 1,000 ISK/LP bar: {row['beats_unit_rate']}")
 
 print("=" * 72)
 print("16. How long the lot would take to sell is reported, not guessed at")
@@ -1048,11 +1064,12 @@ standing_orders.daily_volume = _REAL_DAILY_VOLUME
 standing_orders.daily_volume_detail = _REAL_DAILY_VOLUME_DETAIL
 
 market_history.peek_history = lambda region_id, type_id, days=None: [
-    {"volume": 100}, {"volume": 300}]
-assert standing_orders.daily_volume(10000002, 1) == 200.0, (
-    "daily_volume no longer averages the window")
+    {"volume": 1200}, {"volume": 1800}]
+assert standing_orders.daily_volume(10000002, 1) == 100.0, (
+    "3,000 units in a 30-day window is 100 a day. It traded on two of the "
+    "days, and dividing by those two instead says 1,500")
 detail = standing_orders.daily_volume_detail(10000002, 1)
-assert detail == {"volume": 200.0, "checked": True, "days": 2}, detail
+assert detail == {"volume": 100.0, "checked": True, "days": 2}, detail
 print(f"   daily_volume -> {standing_orders.daily_volume(10000002, 1)}, "
       f"detail -> {detail}")
 

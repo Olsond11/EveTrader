@@ -1,0 +1,212 @@
+{#
+   LP store: which offer is worth spending points on (the maintainer, 2026-11-26).
+
+   THE BUTTON STARTS THE WORK, choosing a store doesn't. Pricing one means
+   every offer in it, and without a loaded market that is a call to ESI each.
+#}
+{% from "_macros.html" import info with context %}
+{% from "_production_macros.html" import hub_select, overpriced_tag, prices_from, short_tag with context %}
+{% set manual = lp_corporations | selectattr("source", "equalto", "manual") | list %}
+{% set uses_lp = lp_result and "LP" in (lp_result.cost_units or ["LP"]) %}
+{% set other_units = (lp_result.cost_units or []) | reject("equalto", "LP") | list if lp_result else [] %}
+{% set rate = "{:,.0f}".format(lp_isk_rate or 0) %}
+<div class="pane">
+    <div class="bar">
+        {% if lp_corporations %}
+        <form method="get" action="/production" id="production-form">
+            <input type="hidden" name="activity" value="lp_store">
+            <label>Store
+                <select name="lp_corporation_id" id="lp_corporation_id">
+                    <option value="">pick one</option>
+                    {% for c in lp_corporations %}
+                    <option value="{{ c.corporation_id }}" {{ "selected" if c.corporation_id == selected_lp_corporation_id else "" }}>{{ c.name }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            {{ hub_select(hub_names, selected_hub, submit=false) }}
+            <input type="hidden" name="rank" value="1">
+            <button type="submit" class="btn primary" title="Prices every offer in the store. Takes a few seconds.">Rank this store</button>
+        </form>
+        {% endif %}
+        {% if lp_result and lp_result.ranked and lp_result.unrankable %}
+        <div class="seg" role="tablist">
+            <button type="button" class="active" data-part="lp-ranked">Ranked {{ lp_result.ranked | length }}</button>
+            <button type="button" data-part="lp-unranked">Not ranked {{ lp_result.unrankable | length }}</button>
+        </div>
+        {% endif %}
+        <details class="menu push">
+            <summary class="btn">Stores &#9662;</summary>
+            <div class="wide">
+                <form method="post" action="/production/lp_corporations/add">
+                    <label title="The corporation's ID, a whole number.">Add a store by ID
+                        <input type="number" class="wide" name="lp_new_corporation_id" min="1" placeholder="1000513" required></label>
+                    <button type="submit" class="btn">Add</button>
+                </form>
+                <p class="muted">The list comes from Fuzzwork, which leaves out event stores. <strong>Nexus FreeNet is 1000513.</strong> The
+                    store is checked before it is added.</p>
+                {% for c in manual %}
+                <form method="post" action="/production/lp_corporations/remove">
+                    <input type="hidden" name="lp_corporation_id" value="{{ c.corporation_id }}">
+                    <span>{{ c.name }}, added by you</span>
+                    <button type="submit" class="btn">Remove</button>
+                </form>
+                {% endfor %}
+                <form method="post" action="/production/lp_corporations/refresh">
+                    <button type="submit" class="btn" title="Stores you added yourself stay.">Get the list again</button>
+                </form>
+            </div>
+        </details>
+        {% call info("LP store") %}
+Which offer in a loyalty store is worth your points.
+        <br><br>
+        <strong>Ranked by ISK per point</strong>, not by margin, because points are what you are short of. A good margin on an
+        offer that takes 500,000 LP can be a far worse use of them than a thin one that takes 3,000.
+        <br><br>
+        <strong>Each offer is worked out every way it can be sold</strong>, and the best one is shown under Route: build the item
+        from the blueprint and sell it, sell the blueprint copy by contract, or sell the item as it is.
+        <br><br>
+        <strong>The bar</strong> is what you say a point is worth, under Settings. The ranking says which offer is best; only the
+        bar says whether it is any good.
+        <br><br>
+        <strong>What sells comes first.</strong> ISK per point is worked out from the cheapest sell order, and that is there
+        whether or not anyone ever buys at it. Nothing is hidden and no figure is changed, only the order.
+        <br><br>
+        EVE doesn't say how many runs a blueprint offer comes with. Those wait under Not ranked until you type in what the offer
+        says in game: guessing would be the difference between a good buy and a bad one. Prices for copies come from public
+        contracts.
+        {% endcall %}
+    </div>
+
+    {% if request.args.get("lp_refresh_failed") %}
+    <div class="warn-box"><strong>Couldn't refresh the list of stores.</strong> The one you had is still here and still works.</div>
+    {% endif %}
+    {% if request.args.get("lp_runs_error") %}
+    <div class="warn-box"><strong>Couldn't save that run count.</strong> Runs must be a whole number of at least 1, and ME between 0 and 10.</div>
+    {% endif %}
+    {% set add_error = request.args.get("lp_add_error") %}
+    {% if add_error == "id" %}
+    <div class="warn-box"><strong>That is not a corporation ID.</strong> It is a whole number. Nexus FreeNet is 1000513.</div>
+    {% elif add_error == "fetch" %}
+    <div class="warn-box"><strong>EVE wouldn't hand over that store.</strong> Nothing was added. Either the ID is wrong or ESI is having a moment.</div>
+    {% elif add_error == "empty" %}
+    <div class="warn-box"><strong>That corporation runs no store.</strong> The ID is real, but it has no offers. Nothing was added.</div>
+    {% endif %}
+
+    {% if not lp_corporations %}
+    <div class="empty">
+        <p><strong>The list of stores hasn't been fetched yet.</strong></p>
+        <p>EVE doesn't publish which corporations have one, so it comes from Fuzzwork, once.</p>
+        <form method="post" action="/production/lp_corporations/refresh"><button type="submit" class="btn">Get the list</button></form>
+    </div>
+    {% elif error %}
+    {% elif not lp_ranked_scan %}
+    <div class="empty"><p>Pick a store and press <strong>Rank this store</strong>.</p></div>
+    {% endif %}
+
+    {% if lp_result %}
+    {% if lp_result.cache_cold and lp_result.live_budget_exhausted %}
+    <div class="warn-box">
+        <strong>This ranking stopped after {{ lp_result.live_priced }} offers.</strong> Market prices weren't loaded, so each offer had
+        to be priced by itself, and doing them all would have used up what EVE allows. The rest are under Not ranked.
+        <strong>Load market prices on the Opportunities tab, then rank again.</strong>
+    </div>
+    {% endif %}
+    {% set best = lp_result.ranked | first %}
+    {% set counts = lp_result.liquidity_counts or {} %}
+    <div class="pane-head">
+        <p>
+        {% if best and not lp_result.any_beats_rate and lp_result.any_beats_rate_unverified %}
+            <strong class="bad">Nothing with recorded sales clears {{ rate }} ISK/LP.</strong>
+            Some rows do on paper, but nobody has looked up whether those items sell.
+        {% elif best and not lp_result.any_beats_rate %}
+            <strong class="bad">Nothing here clears {{ rate }} ISK/LP.</strong>
+            The best is {{ "{:,.0f}".format(best.isk_per_unit) }} per {{ best.cost_unit.name }}{% if best.cost_unit.kind == "lp" %}, {{ "{:.0f}".format(best.isk_per_unit / (lp_isk_rate or 1) * 100) }}% of what you say a point is worth{% endif %}.
+        {% elif uses_lp %}
+            You say a point is worth {{ rate }} ISK.{% if best %} Offers that beat that are marked.{% endif %}
+        {% endif %}
+        {% if other_units %}
+            {% if not uses_lp %}<strong>This store takes no loyalty points.</strong>{% endif %}
+            It is paid in {{ other_units | join(", ") }}, ranked by profit for each one spent, and the bar is what the item itself would sell for.
+            {% if lp_result.cost_units | length > 1 %}Rows are grouped by what they spend.{% endif %}
+        {% endif %}
+        </p>
+        {% if counts.get("no recorded sales") or counts.get("not checked") %}
+        <span title="Trades: it sold in the last 30 days. Not checked: nobody has looked. No recorded sales: nobody bought one.">{{ counts.get("trades", 0) }} trade, {{ counts.get("not checked", 0) }} not checked, {{ counts.get("no recorded sales", 0) }} with no recorded sales</span>
+        {% endif %}
+        {% if not lp_result.cache_cold %}{{ prices_from(selected_hub, hub_cache_status) }}{% endif %}
+    </div>
+    {% if lp_result.ranked %}
+    <div class="scroller" id="lp-ranked">
+        <table class="list" data-sortable>
+            <thead>
+                <tr>
+                    <th>Item</th>
+                    <th title="Profit for each point, or each of whatever the offer spends.">ISK per unit spent</th>
+                    <th>Profit</th><th>Spends</th><th title="Runs on the blueprint copy.">Runs</th><th class="txt">Route</th><th class="txt">Sells?</th>
+                    <th title="How long all of it would take to sell at the rate it has been selling. The profit is not reduced for it, and a big ISK/LP on something that takes weeks to sell is the easiest way to go wrong here.">Days to sell</th>
+                    <th class="spare" title="The offer's number.">Offer</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in lp_result.ranked %}
+                <tr>
+                    <td title="{{ row.name }}">{{ row.name }}{% if row.beats_unit_rate and row.liquidity == "trades" %} <span class="tag good">beats {{ "your LP rate" if row.cost_unit.kind == "lp" else "selling the " ~ row.cost_unit.name }}</span>{% elif row.beats_unit_rate is none and row.liquidity == "trades" %} <span class="tag" title="The {{ row.cost_unit.name }} has no price at this hub, so there is nothing to compare this against. Not a pass and not a fail.">no bar to clear</span>{% endif %}{{ overpriced_tag(row.asking_price, row.breakdown.sell_price, selected_hub) }}{{ short_tag(row, selected_hub) }}</td>
+                    {# NOTHING BUT THE NUMBER IN THIS CELL. _sortable.html needs the
+                       whole cell to be one, on purpose, so a unit after it would
+                       quietly turn the column that matters most into sorting as
+                       text. #}
+                    <td class="{{ 'good' if row.isk_per_unit > 0 else 'bad' }}">{{ "{:,.0f}".format(row.isk_per_unit) }}</td>
+                    <td class="{{ 'good' if row.best_profit > 0 else 'bad' }}">{{ "{:,.0f}".format(row.best_profit) }}</td>
+                    {# Not sortable as numbers when it names an item: see above. #}
+                    <td>{{ "{:,}".format(row.cost_unit.quantity) }}{% if row.cost_unit.kind != "lp" %} <span class="muted">{{ row.cost_unit.name }}</span>{% endif %}</td>
+                    <td>{{ row.runs_per_copy if row.runs_per_copy else "&mdash;"|safe }}</td>
+                    <td class="txt">{{ row.route }}</td>
+                    <td class="txt {{ '' if row.liquidity == 'trades' else 'muted' }}">{{ row.liquidity }}</td>
+                    <td data-sort="{{ row.days_of_volume or '' }}">{% if row.days_of_volume %}{{ "{:,.1f}".format(row.days_of_volume) if row.days_of_volume >= 1 else "under 1" }}{% elif row.route == "sell it on" %}<span class="muted">unknown</span>{% else %}&mdash;{% endif %}</td>
+                    <td class="muted spare">{{ row.offer_id }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% elif not lp_result.unrankable %}
+    <div class="empty"><p>Nothing in this store could be ranked.</p></div>
+    {% endif %}
+    {% if lp_result.unrankable %}
+    {# Shown rather than dropped: an offer missing from a ranked list looks
+       exactly like one that is not worth buying. #}
+    <div class="scroller" id="lp-unranked"{% if lp_result.ranked %} hidden{% endif %}>
+        <p class="answer">Not ranked, and why. For a blueprint, type in the runs and ME the offer shows in game. The same blueprint can be sold
+            with different runs, so this is per offer.</p>
+        <table class="list" data-sortable>
+            {# LP, not "spends": an unranked row never got a cost unit, because
+               working one out is part of ranking it. #}
+            <thead><tr><th>Item</th><th>LP</th><th class="txt">Why not</th><th></th></tr></thead>
+            <tbody>
+                {% for row in lp_result.unrankable %}
+                <tr>
+                    <td title="{{ row.name }}">{{ row.name }}</td>
+                    <td>{{ "{:,}".format(row.lp_cost) }}</td>
+                    {# The reason goes on to say how to record it from the command line,
+                       and here there are two boxes for that. #}
+                    <td class="txt muted stretch">{{ "EVE doesn't say how many runs it has, and they aren't recorded for this offer" if "recorded for this offer" in row.reason else row.reason }}</td>
+                    <td>
+                        {% if "recorded for this offer" in row.reason %}
+                        <form method="post" action="/production/lp_runs">
+                            <input type="hidden" name="lp_corporation_id" value="{{ selected_lp_corporation_id }}">
+                            <input type="hidden" name="hub" value="{{ selected_hub }}">
+                            <input type="hidden" name="offer_id" value="{{ row.offer_id }}">
+                            <label>Runs <input type="number" name="runs" min="1" value="1"></label>
+                            <label>ME <input type="number" name="material_efficiency" min="0" max="10" value="0"></label>
+                            <button type="submit" class="action-btn">Save</button>
+                        </form>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+    {% endif %}
+</div>

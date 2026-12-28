@@ -104,7 +104,7 @@ PRICES = {
 def fake_price_materials(requirements, hub_name, hub_caches=None, character_id=None,
                          location_id=None, owned_breakdown=None, include_corp=None,
                          build_location_stock_only=None,
-                         reserved_by_type=None):
+                         reserved_by_type=None, ignore_holdings=False):
     """
     A deterministic stand-in: everything comes from the market at PRICES,
     except stock recorded in HELD, which comes from cost basis. Mirrors
@@ -442,6 +442,51 @@ assert trit_lines[0]["quantity"] > single_job_max, (
     trit_lines[0]["quantity"], single_job_max)
 print(f"   two jobs needing Tritanium -> one line of "
       f"{trit_lines[0]['quantity']:,} (not two lines to double-count)")
+
+print("=" * 72)
+print("11. What he already holds of it stays on the list (2026-12-22)")
+print("=" * 72)
+
+HELD.clear()
+HELD[CHEAP] = 150
+requirements = [
+    {"type_id": CHEAP, "name": "Cheap Component", "quantity": 200, "base_quantity": 200},
+]
+lines_only = lambda rows: {r["type_id"]: r["quantity"] for r in rows}
+new_requirements, lines, total, subs, _notes = substitution.price_with_substitutions(
+    requirements, "Jita", JITA, character_id=CHAR, substitute_buildable=True)
+assert [s["qty_needed"] for s in subs] == [50], subs
+assert lines_only(new_requirements)[CHEAP] == 150, (
+    "the 150 in the hangar are used up by this build like anything else; dropping them "
+    "made them free, and told the next plan line they were still there", new_requirements)
+from_stock = {l["type_id"]: l["qty_from_cost_basis"] for l in lines}
+to_buy = {l["type_id"]: l["qty_from_market"] for l in lines}
+assert from_stock[CHEAP] == 150 and to_buy[CHEAP] == 0, (from_stock, to_buy)
+ingredients = sum(i["quantity"] * PRICES[i["type_id"]] for i in subs[0]["requirements"])
+assert abs(total - (150 * 1.0 + ingredients)) < 1e-6, (total, ingredients)
+assert requirements[0]["quantity"] == 200, "the caller's own list is not to be altered"
+print("   150 held + 50 built: both are in the list and in the total")
+HELD.clear()
+
+print("=" * 72)
+print("12. A blueprint that is busy can't be the reason not to buy (2026-12-22)")
+print("=" * 72)
+
+conn = db.get_connection()
+conn.execute("INSERT INTO character_industry_jobs (job_id, character_id, activity_id, blueprint_type_id, blueprint_id, "
+             "product_type_id, runs, status, start_date, end_date) "
+             "VALUES (1, 1001, 4, ?, 9001, ?, 1, 'active', '2026-12-20T00:00:00Z', '2027-01-20T00:00:00Z')",
+             (CHEAP_BP, CHEAP_BP))
+conn.commit()
+_new, _lines, _total, subs_busy, _notes = substitution.price_with_substitutions(
+    requirements, "Jita", JITA, character_id=CHAR, substitute_buildable=True)
+assert not subs_busy, ("it is in research for a month", subs_busy)
+conn.execute("UPDATE character_industry_jobs SET status = 'delivered'")
+conn.commit()
+conn.close()
+assert substitution.price_with_substitutions(
+    requirements, "Jita", JITA, character_id=CHAR, substitute_buildable=True)[3], "and when it's back, it is used"
+print("   in research -> bought; back -> built")
 
 print()
 print("ALL CASES PASSED")

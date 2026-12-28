@@ -48,7 +48,10 @@ resp = client.get("/production?activity=buildable")
 assert resp.status_code == 200, resp.status_code
 html = resp.get_data(as_text=True)
 assert "the maintainer Prime" in html and "the maintainer Alt" in html
-assert 'id="production_character_id"' in html
+# The picker moved into the side menu on 2026-12-22: one for the whole app
+# rather than a copy at the top of three pages.
+assert html.count('action="/settings/character"') == 1, html.count('action="/settings/character"')
+assert 'id="selected_character_id"' in html
 # 2 BPCs (3+4=7 runs) but only 55 Tritanium on hand, needs 10/run -> 5 runs
 # max, materials-limited, combined into ONE row.
 assert "Widget Blueprint" in html

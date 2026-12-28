@@ -34,18 +34,19 @@ import industry_calculator as _ic
 from .constants import (
     MANUFACTURING_ACTIVITY_ID,
     INVENTION_ACTIVITY_ID,
-    BASE_INVENTED_ME,
 )
 from .pricing import (
-    estimate_install_cost,
     price_materials_cheapest_hub,
     price_materials_at_hubs,
-    _sell_orders_at_hub_station,
+    at_normal_price,
+    sale_price,
 )
+from . import decryptors as _decryptors
 from .costing import get_invention_amortization, _acting_character_id, cost_build_from_type
 from .blueprints import list_owned_bpos_with_invention_potential
 from . import blueprints as _blueprints
 from . import job_count as _job_count
+from . import substitution as _substitution
 import report
 
 # ---------------------------------------------------------------------------
@@ -53,7 +54,83 @@ import report
 # right now" across every owned manufacturing blueprint at once
 # ---------------------------------------------------------------------------
 
-def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_id=None):
+def selling(hub_name, product_type_id, book_entry, units, build_cost, shares=None, one_run=None):
+    """
+    What selling `units` of it at one hub's own station would leave over
+    build_cost, which is for all of them. None when nobody is selling any
+    there: then there is no price. book_entry is its orders in that region,
+    out of the shared snapshot, and shares is market_share.measure's.
+
+    It is the half of a row in the two scans below that goes by where it is
+    SOLD. What building it costs is the other half, and it is the same wherever
+    it goes afterwards: what_to_start asks this for every hub (2026-12-25).
+
+        sell_price      for one. The lowest order, or what people really pay
+                        when that is a good deal less: asking_price is then
+                        what the order asks, and otherwise None
+        revenue, margin, margin_pct      before fees
+        net_margin, net_margin_pct       after sales tax, broker fee and
+                        repricing. The maintainer, 2026-09-27: alongside the others and
+                        not instead of them, because the sort options and the
+                        "Shop for" live rescale go by margin/margin_pct
+        sell_fee_rate   the first two of those, as a part of the price
+        repricing       what keeping the order the cheapest is expected to
+                        cost, for all of them
+        at_normal       what they would make at the item's normal price, when
+                        today's is far above it (pricing.at_normal_price)
+        thin_order_book few orders, or little ISK in them: what
+                        market_universe.is_liquid measures. That is what people
+                        ASK, so it says how far to trust the price, not
+                        whether the item sells
+        sellability, daily_volume, volume_checked, volume_days
+                        standing_orders.sellability, from what was really
+                        traded in the region. Read the band, never whether
+                        daily_volume is empty: it is None both for "measured,
+                        nothing sold" and for "never looked", and
+                        volume_checked is what tells them apart
+        profit_per_day, yours_per_day, share_note
+                        standing_orders.earning_rate
+
+    one_run is how many come out of a run, when units are more than that. What
+    repricing costs each of them goes by a run at a time.
+    """
+    import standing_orders      # it imports industry_calculator.pricing
+
+    sell_price, asking_price = sale_price((book_entry or {}).get("sell"), hub_name, product_type_id)
+    if sell_price is None:
+        return None
+    region_id, station_id = market_universe.HUBS.get(hub_name), market_universe.HUB_STATIONS.get(hub_name)
+    fee_rate = db.remembered(("sell fee", station_id), lambda: _ic.get_sell_fee_rate(station_id))[0]
+    sells = standing_orders.sellability(region_id, product_type_id)
+    repricing_each = standing_orders.repricing_each(
+        sell_price, one_run or units,
+        standing_orders.yours_per_day(region_id, product_type_id, sells["volume"], shares), station_id)
+    revenue = sell_price * units
+    repricing = repricing_each * units
+    margin = revenue - build_cost
+    net_margin = _ic.apply_sell_fees(revenue, fee_rate) - repricing - build_cost
+    return {
+        "sell_price": sell_price,
+        "asking_price": asking_price,
+        "revenue": revenue,
+        "margin": margin,
+        "margin_pct": margin / build_cost * 100,
+        "net_margin": net_margin,
+        "net_margin_pct": net_margin / build_cost * 100,
+        "sell_fee_rate": fee_rate,
+        "repricing": repricing,
+        "at_normal": at_normal_price(hub_name, product_type_id, sell_price, units, build_cost,
+                                     1 - fee_rate - repricing_each / sell_price),
+        "thin_order_book": not book_entry.get("liquid"),
+        "sellability": sells["band"],
+        "daily_volume": sells["volume"],
+        "volume_checked": sells["checked"],
+        "volume_days": sells["days"],
+        **standing_orders.earning_rate(region_id, product_type_id, net_margin / units, sells["volume"], shares),
+    }
+
+
+def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_id=None, others=None):
     """
     Ranks every owned manufacturing-eligible blueprint (BPO or BPC alike)
     by profitability at 1 run each -- a fair, run-count-independent
@@ -63,7 +140,7 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
     warm (see below) -- never triggers its own ESI fetch.
 
     Deliberately built around station_trading's shared, already-warm
-    5-hub order-book snapshot (station_trading.peek_full_hub_caches())
+    5-hub order-book snapshot (station_trading.peek_recent_hub_caches())
     instead of live per-item ESI calls -- this is what "linked to the
     market refresh" means in practice, and what makes it safe to scan
     100+ blueprints on demand: looping the single-item Production
@@ -76,12 +153,9 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
 
     IMPORTANT caveat discovered while building this: nothing in the app
     currently keeps that shared cache warm proactively on its own timer
-    -- it's only populated when the Station Trading page's own scan last
-    ran (5-minute TTL from that point). So this scan is only ever as
-    fresh as the last Station Trading scan, not something that
-    self-refreshes on a schedule. app.py's /production/opportunities
-    route surfaces a "warm the cache now" action for when it's cold --
-    see that route's docstring.
+    -- it's populated by the "Get new prices" button (start_opportunities_
+    cache_warm) and by an Arbitrage scan of every hub. A scan of one
+    station, or of some hubs, loads only those and leaves it alone.
 
     A candidate is skipped (not included at all, not shown as
     unprofitable) only when there is no honest margin to show for it: the
@@ -133,34 +207,26 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
     character). See combine_opportunities_by_blueprint for collapsing
     multiple owned copies of the identical blueprint into one row --
     this function itself still returns one row per owned INSTANCE.
+
+    others, if given, are blueprints_to_get's candidates, and are looked at
+    INSTEAD of his own: blueprints he doesn't have. Their materials are at
+    today's prices, whatever he holds, and each row has the candidate's "to_get".
     """
     import station_trading  # lazy -- avoids any import-cycle risk, same reasoning as undercut_check.py
-    hub_caches = station_trading.peek_full_hub_caches()
+    hub_caches = station_trading.peek_recent_hub_caches()
     if hub_caches is None:
         return None
 
     hub_book = hub_caches.get(hub_name, {})
-    owned = _ic.list_owned_blueprints_for_activity(
+    owned = others if others is not None else _ic.list_owned_blueprints_for_activity(
         MANUFACTURING_ACTIVITY_ID, exclude_abyssal=exclude_abyssal, character_id=character_id)
+    today = {"ignore_holdings": True} if others is not None else {}
 
-    # Fetched once per scan, not per row -- the rate is the same for every
-    # blueprint (it's the selling character's, not the builder's; see
-    # _ic.get_sell_fee_rate) and resolving it hits the skills table.
-    sell_fee_rate, _sales_tax_rate, _broker_fee_rate, _fee_source = _ic.get_sell_fee_rate()
-
-    # Lazy, and for the same reason station_trading above is: standing_orders
-    # imports industry_calculator.pricing, so a module-level import here
-    # would close a cycle through this package's own __init__.
-    import standing_orders as _standing_orders
-
-    # Region the sellability bands are measured in. .get rather than [] to
-    # match hub_book above, which already tolerates an unknown hub name by
-    # returning an empty book -- an unknown hub should produce no rows, not
-    # an exception from a line that runs before the loop. If it ever were
-    # None, sellability() reports UNCHECKED rather than raising.
-    hub_region_id = market_universe.HUBS.get(hub_name)
+    import market_share as _market_share
+    shares = _market_share.measure()
 
     opportunities = []
+    part_blueprints = {}
     for bp in owned:
         product_type_id = bp["product_type_id"]
         if product_type_id is None:
@@ -186,29 +252,25 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
         # sell" -- they rarely sell AND they clear this check, because this
         # check was never about selling.
         #
-        # So it stays as information rather than as a verdict: a thin book
-        # is worth flagging on the row, since a lone stale order is a bad
-        # price to trust. The sellability band below, built from traded
-        # history, is what decides where the row sits.
+        # So it stays as information rather than as a verdict (`selling`
+        # above): the sellability band, built from traded history, is what
+        # decides where the row sits.
         #
         # One asymmetry stays deliberate: no order book AT ALL is still a
         # skip. Without a sell order there is no price to compute revenue
         # from, and a margin is not optional the way a volume figure is --
         # same reasoning as the unpriceable-material and unknown-install-
         # cost skips further down.
-        thin_order_book = not product_entry.get("liquid")
+        #
         # Same station-only rule as materials (_sell_orders_at_hub_station)
         # applied to the product's own sell price -- "liquid" above is
         # still a region-wide signal (is this even a real, actively-
         # traded item), but the actual number used for revenue has to
         # come from hub_name's own trade-hub station, not any station in
         # its region. The maintainer, 2026-08-30.
-        product_sell_orders = _sell_orders_at_hub_station(product_entry.get("sell") or [], hub_name)
-        if not product_sell_orders:
+        if sale_price(product_entry.get("sell"), hub_name, product_type_id)[0] is None:
             continue
-        sell_price = min(o["price"] for o in product_sell_orders)
 
-        requirements = _ic.get_material_requirements(bp["type_id"], 1, bp["material_efficiency"])
         # ACTING CHARACTER for this row -- whose materials and skills this
         # opportunity is judged against.
         #
@@ -229,25 +291,33 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
         # the Manufacture tab for the same blueprint said OK. costing.py
         # already had the answer for this; it just wasn't applied here.
         acting_character_id = _acting_character_id(bp["character_id"], character_id)
-        material_line_items, material_cost = _ic.price_materials(
-            requirements, hub_name, hub_caches=hub_caches, character_id=acting_character_id)
-        if any(m["market_unavailable"] for m in material_line_items):
-            continue
-
         system_id = _ic._get_blueprint_system_id(bp["location_id"]) or _ic.HUB_SYSTEM_IDS[hub_name]
-        install_cost_breakdown = estimate_install_cost(bp["type_id"], 1, system_id)
-        # Unlike the single-blueprint detail views (get_build_vs_buy/
-        # get_research_job/get_invention_job), this is a RANKED list --
-        # there's no per-row flag a user would see before the ranking
-        # itself already happened. Collapsing an unknown install cost to
+
+        # The T1 item in a T2 one is built when that is cheaper (the maintainer,
+        # 2026-12-24). His blueprints for the parts are looked up once per
+        # station and builder, not once per row.
+        builder = (bp["location_id"], acting_character_id)
+        if builder not in part_blueprints:
+            part_blueprints[builder] = _substitution.part_blueprints(
+                [b["type_id"] for b in owned], *builder)
+
+        # None when a material has no price or the install cost can't be
+        # worked out. Unlike the single-blueprint detail views
+        # (get_build_vs_buy/get_research_job/get_invention_job), this is a
+        # RANKED list -- there's no per-row flag a user would see before the
+        # ranking itself already happened. Collapsing an unknown cost to
         # 0.0 here doesn't just mislabel one number, it can shove a
         # blueprint whose true cost is unknown (and possibly a real loss)
-        # to the top of the list as the best opportunity. Skip it instead,
-        # same as the market_unavailable check right above already does
-        # for unpriced materials.
-        if install_cost_breakdown is None:
+        # to the top of the list as the best opportunity. Skip it instead.
+        build = cost_build_from_type(
+            bp["type_id"], 1, bp["material_efficiency"], hub_name, system_id,
+            hub_caches=hub_caches, character_id=acting_character_id,
+            parts_from={**part_blueprints[builder], **bp.get("parts", {})}, **today)
+        if build is None:
             continue
-        install_cost = install_cost_breakdown["total"]
+        material_line_items = build["material_line_items"]
+        material_cost = build["material_cost"]
+        install_cost = build["install_cost"]
 
         # Same "skip rather than guess" treatment as the material/install
         # cost checks above, applied to invention cost -- see
@@ -258,12 +328,12 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
         # entirely rather than shown with that whole cost silently
         # treated as zero (which would rank it artificially cheap).
         invention_amortization = get_invention_amortization(
-            bp["type_id"], hub_name, system_id, hub_caches=hub_caches, character_id=acting_character_id)
+            bp["type_id"], hub_name, system_id, hub_caches=hub_caches, character_id=acting_character_id, **today)
         is_invented = invention_amortization is not None
         if is_invented:
             if invention_amortization["invention_cost_is_unknown"]:
                 continue
-            if any(m["market_unavailable"] for m in invention_amortization["material_line_items"]):
+            if _ic.unpriced(invention_amortization["material_line_items"]):
                 continue
         invention_cost = invention_amortization["cost_per_run"] if is_invented else 0.0
 
@@ -289,28 +359,9 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
         # scan_potential_inventions both always did this correctly; this scan
         # was the sole outlier.
         units_per_run = bp.get("product_quantity") or 1
-        revenue = sell_price * units_per_run
-
-        margin = revenue - build_cost
-        margin_pct = margin / build_cost * 100
-        # The maintainer, 2026-09-27: the same numbers after sales tax and broker fee.
-        # Kept ALONGSIDE the gross figures rather than replacing them -- the
-        # sort options, the "Shop for" live rescale and
-        # combine_opportunities_by_blueprint all key off margin/margin_pct,
-        # and quietly redefining what "Margin" means would be a worse change
-        # than adding a column. See _ic.get_sell_fee_rate for why both fee
-        # components apply to something you manufactured: you place the sell
-        # order yourself, so the broker fee is charged on creation and sales
-        # tax on the fill.
-        net_margin = _ic.apply_sell_fees(revenue, sell_fee_rate) - build_cost
-        net_margin_pct = net_margin / build_cost * 100
-
-        # Does the PRODUCT actually sell, as opposed to being listed? See
-        # standing_orders.sellability -- reads stored history only, so this
-        # never turns a scan over every owned blueprint into an ESI burst.
         # Measured on the product, not the blueprint: nobody buys the copy
         # here, they buy what it makes.
-        sell_detail = _standing_orders.sellability(hub_region_id, product_type_id)
+        sold = selling(hub_name, product_type_id, product_entry, units_per_run, build_cost, shares)
 
         opportunities.append({
             "item_id": bp["item_id"],
@@ -328,6 +379,12 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
             # the Shop-for input (min 1 > max -1), which browsers reject
             # outright -- exactly the bug this fixes.
             "runs_available": None if (bp["is_bpo"] or bp["runs_unlimited"]) else bp["runs"],
+            # combine_opportunities_by_blueprint reads these two, and until
+            # 2026-12-22 nothing here passed them on: with 19 of his
+            # blueprints in jobs, this list offered every one of them as
+            # ready to start.
+            "in_use": bp["in_use"],
+            "in_use_until": bp["in_use_until"],
             "material_efficiency": bp["material_efficiency"],
             "location_name": bp["location_name"],
             "character_id": bp["character_id"],
@@ -340,43 +397,83 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
             "is_corp_owned": bp["is_corp_owned"],
             "owner_name": bp["owner_name"],
             "material_cost": material_cost,
+            "short_parts": _ic.short_parts(material_line_items),
+            "built_parts": build["built_parts"],
+            # Where it is built, by whom, and that station's system: cost_of_runs.
+            "built_at": (*builder, system_id),
             "install_cost": install_cost,
             "is_invented": is_invented,
             "invention_cost": invention_cost,
             "build_cost": build_cost,
-            # sell_price stays PER UNIT -- that's what the "Sell price" column
-            # shows and what the live "Shop for" rescale needs. units_per_run
-            # and revenue are what the margin figures are actually built from;
-            # the template stamps units_per_run on the row so the JS can
-            # reproduce the server's arithmetic exactly.
-            "sell_price": sell_price,
+            "to_get": bp.get("to_get"),
+            # sell_price in here is PER UNIT -- that's what the "Sell price"
+            # column shows and what the live "Shop for" rescale needs. The
+            # template stamps units_per_run on the row so the JS can reproduce
+            # the server's arithmetic exactly.
             "units_per_run": units_per_run,
-            "revenue": revenue,
-            "margin": margin,
-            "margin_pct": margin_pct,
-            "net_margin": net_margin,
-            "net_margin_pct": net_margin_pct,
-            # Sellability. band is what the page groups and ranks on;
-            # daily_volume is the figure it came from, shown so "sells" can
-            # be told apart from "sells two a week" -- a band is coarse on
-            # purpose and would otherwise hide that difference.
-            #
-            # daily_volume is None for BOTH bottom bands and the two are not
-            # interchangeable: volume_checked is what separates "measured,
-            # nothing sold" from "never looked". Anything rendering this has
-            # to read the band, not test daily_volume for truthiness.
-            "sellability": sell_detail["band"],
-            "daily_volume": sell_detail["volume"],
-            "volume_checked": sell_detail["checked"],
-            "volume_days": sell_detail["days"],
-            # Order book is thin by market_universe.is_liquid's measure
-            # (order count / ISK depth). Until 2026-12-11 this was a silent
-            # skip; see the comment where it's computed.
-            "thin_order_book": thin_order_book,
+            **sold,
             "skill_gate": _ic.check_activity_skills(acting_character_id, bp["type_id"], MANUFACTURING_ACTIVITY_ID),
         })
 
     return opportunities
+
+
+def build_together(blueprint_type_id, runs, material_efficiency, hub_name, built_at):
+    """
+    (runs, what cost_build_from_type says about them) for a batch he would
+    really start, at the hub's prices of the last hour. built_at is
+    (station, character, system).
+
+    Fewer runs come back when what he has is all there is, and nobody is
+    selling the rest: as many as that is enough for. (0, None) when there
+    isn't enough for one. What it usually costs is no help to him here: this
+    is about starting it today.
+    """
+    import station_trading
+
+    place, who, system_id = built_at
+    hub_caches = station_trading.peek_recent_hub_caches()
+    parts_from = _substitution.part_blueprints([blueprint_type_id], place, who)
+
+    def built(runs):
+        build = cost_build_from_type(
+            blueprint_type_id, runs, material_efficiency, hub_name, system_id,
+            hub_caches=hub_caches, character_id=who, parts_from=parts_from)
+        return None if build and any(li["market_unavailable"] for li in build["material_line_items"]) else build
+    build = built(runs)
+    if build is not None:
+        return runs, build
+    can, cannot = 0, runs
+    while cannot - can > 1:
+        middle = (can + cannot) // 2
+        some = built(middle)
+        if some is None:
+            cannot = middle
+        else:
+            can, build = middle, some
+    return can, build
+
+
+def cost_of_runs(row, runs, hub_name):
+    """
+    (runs, row) for that many runs of a row of scan_manufacturing_opportunities,
+    which is about one: what each of them costs when all of them are bought and
+    built together, and its margin with it. Fewer runs, or none, as
+    build_together has it.
+
+    The materials he has in the hangar cover the first of 400 runs and not the
+    other 399, and the cheapest order on the market is soon gone (2026-12-27).
+    """
+    runs, build = build_together(
+        row["blueprint_type_id"], runs, row["material_efficiency"], hub_name, row["built_at"])
+    if build is None:
+        return 0, row
+    more = build["total"] / runs + row["invention_cost"] - row["build_cost"]
+    dearer = lambda sold: sold and {**sold, "net_margin": sold["net_margin"] - more}
+    return runs, {
+        **dearer(row), "build_cost": row["build_cost"] + more,
+        "at_normal": dearer(row["at_normal"]), "today": dearer(row.get("today")),
+        "built_parts": build["built_parts"], "short_parts": _ic.short_parts(build["material_line_items"])}
 
 
 def combine_opportunities_by_blueprint(opportunities):
@@ -513,16 +610,13 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
     directly with the manufacturing cost of running that BPC's
     final_runs runs, not a per-run figure that would need re-multiplying.
 
-    Same "fresh, no-decryptor" assumption as get_invention_amortization
-    throughout -- a decryptor shifts chance/runs/ME/TE and adds its own
-    cost, but there's no single "right" decryptor to assume for a job
-    that hasn't happened yet, so this sticks to the same base case shown
-    by default on the Invention tab. The resulting BPC is assumed to
-    manufacture at BASE_INVENTED_ME (2%) accordingly -- see
-    get_invention_probability's docstring.
+    Without a decryptor, or with the best one when that makes a unit earn
+    at least a tenth more (decryptors.py, 2026-12-24): the row's chance, runs,
+    ME, TE and every cost are then with it, and "decryptor" says which. Off
+    in Production's Options, every row is without.
 
     Reuses the same shared hub order-book snapshot as
-    scan_manufacturing_opportunities (station_trading.peek_full_hub_caches)
+    scan_manufacturing_opportunities (station_trading.peek_recent_hub_caches)
     for the same reason, just more so -- one candidate here needs to
     price BOTH the invention job's materials AND the resulting Tech 2
     item's manufacturing materials, so a live per-item ESI fetch would be
@@ -535,7 +629,8 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
     its invention job's own cost can't be priced (no cost index on file,
     or a material with no cost-basis/market price at all), the resulting
     Tech 2 blueprint has no imported manufacturing recipe, any of ITS
-    materials can't be priced, its own install cost can't be estimated,
+    materials can't be priced (the T1 item alone may be missing from the
+    market: he builds it), its own install cost can't be estimated,
     or its product has no order book / no live sell orders at this hub's
     own station.
 
@@ -574,21 +669,25 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
     scoping to one character just shrinks which BPOs are even candidates.
     """
     import station_trading  # lazy -- same reasoning as scan_manufacturing_opportunities
-    hub_caches = station_trading.peek_full_hub_caches()
+    hub_caches = station_trading.peek_recent_hub_caches()
     if hub_caches is None:
         return None
     hub_book = hub_caches.get(hub_name, {})
     install_cost_overrides = install_cost_overrides or {}
 
     candidates = list_owned_bpos_with_invention_potential(character_id=character_id)
-    # Once per scan -- same rate for every candidate, see the matching
-    # comment in scan_manufacturing_opportunities.
-    sell_fee_rate, _sales_tax_rate, _broker_fee_rate, _fee_source = _ic.get_sell_fee_rate()
-    # Lazy for the same cycle reason as in scan_manufacturing_opportunities.
-    import standing_orders as _standing_orders
-    hub_region_id = market_universe.HUBS.get(hub_name)
+    import market_share as _market_share
+    shares = _market_share.measure()
     seen_type_ids = set()
     potential_inventions = []
+    # He owns the original of every T1 item here: it is what the copy is
+    # made from. The best researched one, if there are several.
+    best_me = {}
+    t2_blueprints = _blueprints.invention_target_type_ids(b["type_id"] for b in candidates)
+    use_decryptors = _decryptors.are_used()
+    part_blueprints = {}
+    for bpo in candidates:
+        best_me[bpo["type_id"]] = max(best_me.get(bpo["type_id"], 0), bpo["material_efficiency"])
 
     for bpo in candidates:
         if bpo["type_id"] in seen_type_ids:
@@ -613,7 +712,6 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
             continue
 
         t2_blueprint_type_id = probability["product_type_id"]
-        final_runs = probability["final_runs"]
 
         conn = get_connection()
         cur = conn.cursor()
@@ -624,6 +722,10 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
             WHERE sbp.blueprint_type_id = ? AND sbp.activity_id = ?
         """, (t2_blueprint_type_id, MANUFACTURING_ACTIVITY_ID))
         prod_row = cur.fetchone()
+        cur.execute("SELECT product_type_id, quantity FROM sde_blueprint_products "
+                    "WHERE blueprint_type_id = ? AND activity_id = ?",
+                    (bpo["type_id"], MANUFACTURING_ACTIVITY_ID))
+        t1_row = cur.fetchone()
         conn.close()
         if prod_row is None:
             # The T2 blueprint invention would produce has no imported
@@ -645,13 +747,11 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
         # It matters more here, if anything. Invention is a gamble paid for
         # up front, so "will the thing I'm inventing actually sell" is the
         # question the whole tab turns on.
-        thin_order_book = not product_entry.get("liquid")
+        #
         # Same station-only rule as scan_manufacturing_opportunities --
         # see that function's comment just above its own equivalent check.
-        product_sell_orders = _sell_orders_at_hub_station(product_entry.get("sell") or [], hub_name)
-        if not product_sell_orders:
+        if sale_price(product_entry.get("sell"), hub_name, product_type_id)[0] is None:
             continue
-        sell_price = min(o["price"] for o in product_sell_orders)
 
         system_id = _ic._get_blueprint_system_id(bpo["location_id"]) or _ic.HUB_SYSTEM_IDS[hub_name]
 
@@ -662,54 +762,81 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
         # not pooled across every synced character. See
         # report._get_reconciled_holdings_by_type's docstring for the
         # Tritanium discrepancy this fixes.
-        invention_amortization = get_invention_amortization(
-            t2_blueprint_type_id, hub_name, system_id, hub_caches=hub_caches,
-            install_cost_override=install_cost_overrides.get(bpo["type_id"]),
-            character_id=acting_character_id)
-        if invention_amortization is None or invention_amortization["invention_cost_is_unknown"]:
-            continue
-        if any(m["market_unavailable"] for m in invention_amortization["material_line_items"]):
-            continue
-        invention_cost = invention_amortization["cost_per_expected_success"]
-
         # Shared with the LP store comparison via cost_build_from_type --
         # both are costing a build for a blueprint that isn't owned yet,
         # and keeping one copy of those three steps is what stops the two
         # screens disagreeing about the same numbers.
-        build = cost_build_from_type(
-            t2_blueprint_type_id, final_runs, BASE_INVENTED_ME, hub_name,
-            system_id, hub_caches=hub_caches, character_id=acting_character_id)
-        if build is None:
+        #
+        # A T2 item is made out of its T1 version, and he can make that too.
+        # The maintainer, 2026-12-24: "How does potential inventions weigh t2 items
+        # when I can create the t1 cheaper?" It didn't: it always bought it.
+        t1_blueprint = {} if t1_row is None or not t1_row[1] else {t1_row[0]: {
+            "item_id": bpo["item_id"], "blueprint_type_id": bpo["type_id"],
+            "blueprint_name": bpo["blueprint_name"], "material_efficiency": best_me[bpo["type_id"]],
+            "product_qty_per_run": t1_row[1], "location_id": bpo["location_id"],
+            "is_bpo": True, "runs_available": None, "is_t1": True}}
+        builder = (bpo["location_id"], acting_character_id)
+        if builder not in part_blueprints:
+            part_blueprints[builder] = _substitution.part_blueprints(t2_blueprints, *builder)
+        parts_from = {**part_blueprints[builder], **t1_blueprint}
+
+        def priced(probability, **decryptor):
+            """One success, all of its copy's runs built and sold, or None when a piece of it has no price."""
+            invention = get_invention_amortization(
+                t2_blueprint_type_id, hub_name, system_id, hub_caches=hub_caches,
+                install_cost_override=install_cost_overrides.get(bpo["type_id"]),
+                character_id=acting_character_id, **decryptor)
+            if (invention is None or invention["invention_cost_is_unknown"]
+                    or _ic.unpriced(invention["material_line_items"])
+                    # He would start it now, with what is for sale now.
+                    or any(li["market_unavailable"] for li in invention["material_line_items"])):
+                return None
+            runs = probability["final_runs"]
+            build = cost_build_from_type(
+                t2_blueprint_type_id, runs, probability["final_me"], hub_name,
+                system_id, hub_caches=hub_caches, character_id=acting_character_id, parts_from=parts_from)
+            if build is None:
+                return None
+            units = product_qty_per_run * runs
+            cost = invention["cost_per_expected_success"] + build["material_cost"] + build["install_cost"]
+            if cost <= 0:
+                return None
+            # Measured on what the invention eventually makes, not on the
+            # source BPO and not on the T2 blueprint -- those are means to an
+            # end, and the end is what someone has to buy.
+            sold = selling(hub_name, product_type_id, product_entry, units, cost, shares, one_run=product_qty_per_run)
+            return {"probability": probability, "invention": invention, "build": build, "units": units,
+                    "sold": sold, "after_fees": sold["net_margin"] + cost, "cost": cost, "each": sold["net_margin"] / units}
+
+        best = priced(probability)
+        if best is None:
             continue
+        decryptor = None
+        if use_decryptors:
+            runs, invention = probability["final_runs"], best["invention"]
+            key = _decryptors.best_guess(
+                hub_book, hub_name, invention["chance"], runs,
+                invention["material_cost_per_attempt"] + invention["install_cost_per_attempt"],
+                best["build"]["material_cost"] / runs, best["build"]["install_cost"] / runs, best["after_fees"] / runs)
+            with_it = key and priced(
+                _ic.get_invention_probability(bpo["type_id"], acting_character_id, decryptor_key=key), decryptor_key=key)
+            if with_it and _decryptors.is_better(with_it["each"], best["each"]):
+                decryptor = {"key": key, "name": _decryptors.name_of(key),
+                             "without": {"each": best["each"], "chance": probability["chance"], "runs": runs}}
+                best = with_it
+
+        probability, invention_amortization = best["probability"], best["invention"]
+        final_runs = probability["final_runs"]
+        invention_cost = invention_amortization["cost_per_expected_success"]
+        build = best["build"]
         material_line_items = build["material_line_items"]
-        material_cost = build["material_cost"]
-        install_cost_breakdown = build["install_cost_breakdown"]
-        install_cost = build["install_cost"]
-
-        total_units_produced = product_qty_per_run * final_runs
-        total_revenue = sell_price * total_units_produced
-        total_build_cost = invention_cost + material_cost + install_cost
-        if total_build_cost <= 0:
-            continue
-
-        margin = total_revenue - total_build_cost
-        margin_pct = margin / total_build_cost * 100
-        # After sales tax + broker fee -- see scan_manufacturing_opportunities'
-        # matching comment. Additive; the gross figures keep their meaning.
-        net_margin = _ic.apply_sell_fees(total_revenue, sell_fee_rate) - total_build_cost
-        net_margin_pct = net_margin / total_build_cost * 100
-
-        # Does the T2 PRODUCT sell? Measured on what the invention
-        # eventually makes, not on the source BPO and not on the T2
-        # blueprint -- those are means to an end, and the end is what
-        # someone has to buy. Stored history only; see
-        # standing_orders.sellability.
-        sell_detail = _standing_orders.sellability(hub_region_id, product_type_id)
+        material_cost, install_cost = build["material_cost"], build["install_cost"]
 
         potential_inventions.append({
             "source_item_id": bpo["item_id"],
             "source_blueprint_type_id": bpo["type_id"],
             "source_blueprint_name": bpo["blueprint_name"],
+            "system_id": system_id,
             "location_name": bpo["location_name"],
             "character_id": bpo["character_id"],
             "character_name": bpo["character_name"],
@@ -722,28 +849,23 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
             "final_me": probability["final_me"],
             "final_te": probability["final_te"],
             "invention_cost": invention_cost,
+            # {"key", "name", "without": {"each", "chance", "runs"}} when one is
+            # worth using. Every figure here then has it counted in.
+            "decryptor": decryptor,
             "invention_install_cost_is_override": invention_amortization["invention_install_cost_is_override"],
             "manufacturing_material_cost": material_cost,
             "manufacturing_install_cost": install_cost,
-            "total_units_produced": total_units_produced,
-            "sell_price_per_unit": sell_price,
-            "total_revenue": total_revenue,
-            "total_build_cost": total_build_cost,
-            "margin": margin,
-            "margin_pct": margin_pct,
-            "net_margin": net_margin,
-            "net_margin_pct": net_margin_pct,
-            # Sellability of the T2 product -- same three fields, same
-            # meanings, as scan_manufacturing_opportunities' rows, so the
-            # page and the ranking can treat both tabs identically. Read
-            # the band, never daily_volume's truthiness: it is None for
-            # both bottom bands and volume_checked is what tells them
-            # apart.
-            "sellability": sell_detail["band"],
-            "daily_volume": sell_detail["volume"],
-            "volume_checked": sell_detail["checked"],
-            "volume_days": sell_detail["days"],
-            "thin_order_book": thin_order_book,
+            # What cost_build_from_type says about each part it is cheaper to
+            # build than to buy, the T1 item first of all.
+            "built_parts": build["built_parts"],
+            "short_parts": _ic.short_parts(material_line_items),
+            "total_units_produced": best["units"],
+            "units_per_run": product_qty_per_run,
+            "total_build_cost": best["cost"],
+            # For all of it, of the T2 product: the same fields, meaning the
+            # same, as in scan_manufacturing_opportunities' rows, so the page
+            # and the ranking can treat both tabs identically.
+            **best["sold"],
             "invention_skill_gate": _ic.check_activity_skills(acting_character_id, bpo["type_id"], INVENTION_ACTIVITY_ID),
             # The T2 blueprint this would invent isn't owned yet -- there's
             # no real per-character skill fact to check for a manufacturing
@@ -1027,6 +1149,9 @@ def get_shopping_list(blueprint_item_ids, hub_name, runs_by_item_id=None, compar
             pooled_runs, pooled_copies = _pooled_bpc_runs(
                 cur, source, source_params, blueprint_type_id,
                 material_efficiency, in_use_item_ids)
+            copy_runs, _unlimited = _blueprints.free_copy_runs(
+                cur, blueprint_type_id, corp_ids_in_scope,
+                material_efficiency=material_efficiency, in_use=in_use_item_ids)
             if pooled_runs is None:
                 # An unlimited-runs copy in the pool: no ceiling at all.
                 runs_unlimited = True
@@ -1034,6 +1159,7 @@ def get_shopping_list(blueprint_item_ids, hub_name, runs_by_item_id=None, compar
                 bpc_runs_available = pooled_runs
         else:
             pooled_copies = 1
+            copy_runs = []
 
         try:
             runs = int(runs_by_item_id.get(item_id, 1))
@@ -1077,10 +1203,14 @@ def get_shopping_list(blueprint_item_ids, hub_name, runs_by_item_id=None, compar
         # the work as MORE jobs than that needs more material still, so
         # this is a floor -- which is why the page says what it assumed
         # rather than presenting the number as the only possibility.
+        #
+        # Each copy is its own job, so the copies go in one by one. Handing
+        # over their total as if it were one big copy (until 2026-12-22)
+        # made five 1-run copies one job, on the page and in the rounding.
         cap = _blueprints.max_runs_per_job(cur, blueprint_type_id)
         run_split = _job_count.job_run_split(
             runs,
-            [] if (is_bpo or runs_unlimited) else [bpc_runs_available or 0],
+            copy_runs,
             has_unlimited=(is_bpo or runs_unlimited),
             max_runs_per_job=cap,
         )
@@ -1199,11 +1329,17 @@ def get_shopping_list(blueprint_item_ids, hub_name, runs_by_item_id=None, compar
         # their share -- floored at 0, since "minus 12,000 free" means
         # the plans are short too, which is a different statement and
         # not one this column is making.
-        li["free_after_commitments"] = max(0, held - claimed)
+        #
+        # With the subtract toggle on, `held` already IS what is left:
+        # price_materials was told to keep its hands off the plans' share.
+        # Taking it off again called stock that is free "promised to
+        # another build", under a note saying nothing had been adjusted
+        # (2026-12-22).
+        li["free_after_commitments"] = held if subtract_committed else max(0, held - claimed)
         # The part of this line that the list counted as already owned
         # but that something else is also counting on. This is the
         # number that turns into a shortage at the bench.
-        li["contested_quantity"] = max(0, min(held, claimed))
+        li["contested_quantity"] = 0 if subtract_committed else max(0, min(held, claimed))
 
     # Direct 2-hub comparison -- see price_materials_at_hubs. Opt-in only
     # (compare_hub given and actually different from hub_name) since it's
@@ -1267,7 +1403,8 @@ def get_shopping_list(blueprint_item_ids, hub_name, runs_by_item_id=None, compar
     }
 
 
-def get_invention_shopping_list(source_item_ids, hub_name, runs_by_item_id=None, compare_hub=None, character_id=None):
+def get_invention_shopping_list(source_item_ids, hub_name, runs_by_item_id=None, compare_hub=None, character_id=None,
+                                decryptor_by_item_id=None):
     """
     Combined, deduped INVENTION-materials-only shopping list for N owned
     BLUEPRINT ORIGINALS with invention potential (see
@@ -1302,10 +1439,8 @@ def get_invention_shopping_list(source_item_ids, hub_name, runs_by_item_id=None,
     rounding subtlety here: requested attempts multiplies straight
     through.
 
-    No decryptor is priced in -- matches the same fresh, no-decryptor
-    base case already shown elsewhere on this tab (the Chance / Runs /
-    ME / TE columns), since there's no single "right" decryptor to
-    assume for a job that hasn't happened yet.
+    decryptor_by_item_id is {item_id: DECRYPTORS key} for the rows that
+    were worked out with one: one goes on the list for every attempt.
 
     compare_hub -- same direct hub-vs-hub comparison as get_shopping_list.
 
@@ -1316,12 +1451,20 @@ def get_invention_shopping_list(source_item_ids, hub_name, runs_by_item_id=None,
     character_id -- same "already have it" scoping as get_shopping_list's
     own character_id param (the maintainer, 2026-09-07); defaults to None (pooled
     across every synced character, the original behavior).
+
+    Which decryptor is for which job (the maintainer, 2026-12-26: "the shopping list and
+    job should show which decrypter goes with each job"): on each of
+    "blueprints" the "decryptor" it takes, or None, with the "product_type_id"
+    and "product_name" it invents, the "chance" of one attempt and how many
+    "a_copy_makes"; and on a decryptor's own line in "line_items" its
+    "for_jobs", [{"name", "attempts"}].
     """
     runs_by_item_id = runs_by_item_id or {}
     conn = get_connection()
     cur = conn.cursor()
     blueprints = []
     combined_requirements = {}  # type_id -> {"name": ..., "quantity": ...}
+    decryptor_jobs = {}
 
     # Same 2026-10-03 fix as get_shopping_list above -- the Potential
     # Inventions tab lists corp-owned BPOs too, so this had the identical
@@ -1360,18 +1503,35 @@ def get_invention_shopping_list(source_item_ids, hub_name, runs_by_item_id=None,
             attempts = 1
         attempts = max(1, attempts)
 
-        materials = _ic.get_invention_materials(inventor_type_id, attempts=attempts)
+        decryptor_key = (decryptor_by_item_id or {}).get(item_id)
+        with_it = {"decryptor_key": decryptor_key} if decryptor_key else {}
+        materials = _ic.get_invention_materials(inventor_type_id, attempts=attempts, **with_it)
         if not materials:
             # No invention recipe imported for this blueprint -- nothing
             # to shop for (same "skip rather than guess" treatment as
             # get_shopping_list's own not-found item_ids).
             continue
 
+        invented = _ic.get_invention_probability(
+            inventor_type_id, character_id or db.get_primary_character_id(), **with_it) or {}
+        product = cur.execute(
+            "SELECT p.product_type_id, i.name, p.quantity FROM sde_blueprint_products p "
+            "JOIN items i ON i.type_id = p.product_type_id WHERE p.blueprint_type_id = ? AND p.activity_id = ?",
+            (invented.get("product_type_id"), MANUFACTURING_ACTIVITY_ID)).fetchone() or (None, None, None)
         blueprints.append({
             "item_id": item_id,
             "name": blueprint_name,
             "attempts": attempts,
+            "decryptor": _decryptors.name_of(decryptor_key),
+            "decryptor_key": decryptor_key if decryptor_key in _decryptors.DECRYPTORS else None,
+            "product_type_id": product[0],
+            "product_name": product[1],
+            "chance": invented.get("chance"),
+            "a_copy_makes": (invented.get("final_runs") or 1) * (product[2] or 1),
         })
+        if blueprints[-1]["decryptor"]:
+            decryptor_jobs.setdefault(_decryptors.DECRYPTORS[decryptor_key]["type_id"], []).append(
+                {"name": product[1] or blueprint_name, "attempts": attempts})
 
         for r in materials:
             entry = combined_requirements.setdefault(r["type_id"], {"name": r["name"], "quantity": 0})
@@ -1397,6 +1557,9 @@ def get_invention_shopping_list(source_item_ids, hub_name, runs_by_item_id=None,
     line_items, total_cost = _ic.price_materials(
         requirements, hub_name, character_id=character_id,
         location_id=build_location_id, owned_breakdown=owned_breakdown)
+    for line in line_items:
+        if line["type_id"] in decryptor_jobs:
+            line["for_jobs"] = decryptor_jobs[line["type_id"]]
     cheapest_hub_option = price_materials_cheapest_hub(
         requirements, hub_name, character_id=character_id, location_id=build_location_id)
 

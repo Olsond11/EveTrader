@@ -162,6 +162,8 @@ print("=" * 70)
 # get_or_refresh_character_data would try real ESI calls -- stub it out,
 # already covered by test_app_multichar_wiring.py's dedicated test.
 app_module.get_or_refresh_character_data = lambda *a, **k: None
+import app_routes.character_data
+app_routes.character_data.top_up_sales_figures = lambda: None      # asks EVE, in the background
 # 2026-10-02: _refresh_industry_data now also resolves each character's
 # corporation_id from the PUBLIC /characters/{id}/ endpoint (corp-hangar
 # support). Stubbed like every other ESI call here -- unstubbed it still

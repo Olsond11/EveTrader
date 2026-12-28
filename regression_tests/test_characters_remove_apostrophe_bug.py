@@ -89,6 +89,22 @@ with sync_playwright() as p:
         print("error from the unescaped apostrophe breaking the JS string literal) --")
         print("this means clicking Remove for D'Argent would submit the form IMMEDIATELY,")
         print("with NO confirmation dialog at all, silently bypassing the safety check.")
+    assert onsubmit_is_function
+
+    # And it really asks, with the name in it, and Cancel means no. It is the
+    # page's own box since 2026-12-23, not the browser's.
+    form.evaluate("el => { window.sent = 0; el.submit = () => { window.sent += 1; }; }")
+    remove_button.click()
+    assert page.is_visible("#ask") and "Remove D'Argent?" in page.inner_text("#ask h2")
+    assert page.evaluate("window.sent") == 0, "it was removed before he answered"
+    page.click("#ask button[value=no]")
+    page.wait_for_timeout(50)
+    assert page.evaluate("window.sent") == 0 and not page.is_visible("#ask"), "Cancel removed it"
+    remove_button.click()
+    page.click("#ask button[value=yes]")
+    page.wait_for_timeout(50)
+    assert page.evaluate("window.sent") == 1, "yes has to do it"
+    print("OK: it asks first, Cancel means no, and yes does it")
 
     browser.close()
 

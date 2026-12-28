@@ -1,0 +1,31 @@
+# Development-only dependencies. NOT needed to run the app, and
+# deliberately absent from requirements.txt.
+#
+# WHY THEY ARE SPLIT. eve_trader.spec excludes both of these from the
+# PyInstaller bundle by name, so putting them in requirements.txt would
+# ask every install to carry packages the build then throws away. They
+# belong to the suite, not to the product.
+#
+# WHY THIS FILE EXISTS AT ALL (2026-12-11). Until today they were in the
+# virtualenv and written down nowhere. Recreating that venv from
+# requirements.txt therefore dropped them silently, and the next run of
+# the suite failed eight browser tests at once with errors that looked
+# like application bugs rather than a missing package. An undeclared
+# dependency is only invisible until someone rebuilds the environment.
+#
+#     python -m pip install -r requirements-dev.txt
+#     python -m playwright install chromium
+#
+# The second line is not optional: the playwright package is the driver,
+# and the browser binary it drives is a separate download. Installing the
+# package alone leaves every browser test failing to launch.
+
+# Drives a real headless browser for the UI tests -- sortable tables,
+# sticky scrollbars, the hover explainers, the theme switch.
+playwright
+
+# pytest.ini configures it, and some ad-hoc runs use it. The suite's own
+# entry point is regression_tests/run_all.py, which executes each file
+# directly and does NOT require pytest -- so this is a convenience, not a
+# prerequisite for running the tests.
+pytest

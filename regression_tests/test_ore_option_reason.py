@@ -51,7 +51,7 @@ print(f"   bare database -> {reasons[0]!r}")
 
 # The ore-data branch specifically, exercised rather than just read:
 # with a warm book in front of it, an empty sde_ores table is the thing
-# that stops it, and that reason has to name the command -- it's the one
+# that stops it, and that reason has to name the way out -- it's the one
 # decline the user can actually act on.
 import station_trading
 _real_peek = station_trading.peek_full_hub_caches
@@ -64,9 +64,10 @@ try:
     result = pricing.price_ore_option(
         [{"type_id": 34, "quantity": 1000}], "Jita", reasons=reasons)
     assert result is None, "sde_ores is empty in this scratch DB -- nothing to price"
-    assert reasons and "sde_import.py --ores" in reasons[0], (
-        "with a warm book and no ore data, the reason has to name the import "
-        "command", reasons
+    assert reasons and "Update game data" in reasons[0], (
+        "with a warm book and no ore data, the reason has to name something he can "
+        "press. It named a Python command until 2026-12-22, and whoever installed "
+        "this has no Python", reasons
     )
     print(f"   warm book, empty ore table -> {reasons[0]!r}")
 finally:
@@ -76,11 +77,11 @@ finally:
 # of the code path the check above proves is reachable).
 src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "industry_calculator", "pricing.py"), encoding="utf-8").read()
-assert "sde_import.py --ores" in src.split("def price_ore_option")[1], (
-    "the no-ore-data branch has to name the import command -- a reason the user "
+assert "Update game data" in src.split("def price_ore_option")[1], (
+    "the no-ore-data branch has to name the button -- a reason the user "
     "can't act on is barely better than silence"
 )
-print("   the no-ore-data reason names `sde_import.py --ores`")
+print("   the no-ore-data reason names the button that fixes it")
 
 print("=" * 72)
 print("2. A successful comparison reports no reason")
@@ -99,16 +100,16 @@ print("=" * 72)
 print("3. The page renders it")
 print("=" * 72)
 tpl = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "templates", "production.html"), encoding="utf-8").read()
-assert "shopping_list.ore_option_note" in tpl, (
-    "production.html never prints ore_option_note, so the reason exists but the "
+                        "templates", "_production_macros.html"), encoding="utf-8").read()
+assert "sl.ore_option_note" in tpl, (
+    "the shopping list never prints ore_option_note, so the reason exists but the "
     "user still sees a blank space"
 )
-assert "{% elif shopping_list.ore_option_note %}" in tpl, (
+assert "{% elif sl.ore_option_note %}" in tpl, (
     "the note belongs on the ELSE of the ore_option block -- printed alongside a "
     "real comparison it would contradict it"
 )
-print("   production.html prints the note where the comparison would have gone")
+print("   the shopping list prints the note where the comparison would have gone")
 
 opp = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "industry_calculator", "opportunities.py"), encoding="utf-8").read()

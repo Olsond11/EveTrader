@@ -19,6 +19,7 @@ The ranking rule is deliberately NOT duplicated: both tabs sort through
 _sort_by_band_then, so they cannot come to order rows differently while
 each looks correct on its own. Case 4 asserts that shared path.
 """
+import datetime
 import json
 import os
 import sys
@@ -103,7 +104,8 @@ for item_offset, (bpo, t2bp, product, _state) in enumerate(CASES):
 # THE THREE HISTORY STATES, as the storage itself distinguishes them:
 # rows + a sync row / a sync row alone / nothing at all.
 for day in range(1, 31):
-    date = f"2026-11-{day:02d}"
+    # Counted back from today: only the last 30 days are looked at.
+    date = (datetime.date.today() - datetime.timedelta(days=day)).isoformat()
     conn.execute("INSERT INTO market_history (region_id, type_id, date, average_price, "
                  "highest_price, lowest_price, order_count, volume) "
                  "VALUES (?, 300, ?, 20000.0, 21000.0, 19000.0, 40, 250)", (JITA_REGION, date))
@@ -260,7 +262,7 @@ print("=" * 72)
 client = flaskapp.app.test_client()
 page = client.get("/production?activity=potential_inventions&hub=Jita&pi_limit=all").get_data(as_text=True)
 check("the page renders at all",
-      "What you could invent" in page, page[-500:])
+      'id="potential-inventions-form"' in page, page[-500:])
 check("the Sold/day column is present",
       ">Sold/day</th>" in page,
       "matched on the <th>: the words also appear in prose, which is how the Opportunities "
@@ -268,11 +270,11 @@ check("the Sold/day column is present",
 check("the sells band heading is shown",
       ">Sells " in page or "Sells <span" in page)
 check("the not-checked band says it is a gap in our data",
-      "No sales history has been synced" in page)
+      "nobody has looked up whether these sell" in page)
 check("the no-recorded-sales band explains why it ranks last",
-      "records nothing traded" in page)
+      "nothing traded in the last 30 days" in page)
 check("the measured volume is printed",
-      "250.0" in page,
+      ">250<" in page,
       "the band is coarse; the figure behind it is what separates a trickle from a torrent")
 check("the thin-book flag is shown",
       "thin book" in page)
@@ -281,9 +283,9 @@ check("the fetch button is wired to the shared route with tab=potential_inventio
       and "/production/opportunities/fetch_history" in page,
       "without the tab field the shared route would fetch for the OTHER tab's rows")
 check("the page states nothing is hidden for selling slowly",
-      "Nothing is hidden for selling slowly" in page)
+      "Slow items are never hidden" in page)
 check("and still admits what IS left out",
-      "can't be costed" in page)
+      "can't be worked out" in page)
 # EACH ROW ONCE, not once per band. The row loop lives inside the per-band
 # loop, so iterating the whole list renders every row under every heading.
 # The Opportunities tab shipped with exactly that bug on 2026-12-11 --
@@ -322,7 +324,7 @@ body = resp.get_data(as_text=True)
 check("the route returns a page rather than a 500",
       resp.status_code == 200, f"status {resp.status_code}")
 check("it re-rendered the INVENTIONS tab, not Opportunities",
-      "What you could invent" in body,
+      'id="potential-inventions-form"' in body,
       "the shared route has to come back to the tab that asked, or the button throws the user "
       "onto a different table")
 check("it fetched the not-checked product",

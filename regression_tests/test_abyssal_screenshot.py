@@ -40,6 +40,7 @@ with sync_playwright() as p:
     page = browser.new_page(viewport={"width": 1100, "height": 500})
     page.goto(f"http://127.0.0.1:{PORT}/production?activity=opportunities&hub=Jita")
     page.wait_for_timeout(200)
+    page.click(".menu.options summary")      # under Options since 2026-12-23
     checkbox = page.locator('input[name="exclude_abyssal_blueprints"]')
     print("checkbox visible:", checkbox.is_visible())
     print("checkbox checked:", checkbox.is_checked())

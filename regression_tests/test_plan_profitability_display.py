@@ -115,7 +115,7 @@ print("=" * 72)
 snapshot["value"] = None
 live_fetches.clear()
 flat = page()
-assert "not priced yet" in flat, flat[flat.find("Widget"):][:300]
+assert "Not priced yet." in flat, flat[flat.find("Widget"):][:300]
 assert live_fetches == [], (
     "opening the Build Plan must not go to ESI. Pricing on render is the obvious "
     "implementation and it would put dozens of live fetches behind a page he "
@@ -209,7 +209,7 @@ assert "can't price this" in flat and "Tritanium" in flat, (
     "a material that can't be priced has to be NAMED on the page. An item that "
     "drops silently out of a profitability check reads exactly like one that "
     "passed it", flat[flat.find("Widget"):][:400])
-assert "makes" not in flat.split("Planned")[-1][:600], (
+assert " ISK on 10" not in flat.split('class="line-detail"')[1], (
     "and it must not fall back to a cheerful number", flat[flat.find("Widget"):][:300])
 print("   \"can't price this: no price for Tritanium at Jita\"")
 

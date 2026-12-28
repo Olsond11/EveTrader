@@ -55,7 +55,7 @@ conn.execute("INSERT INTO stations (location_id, name, system_id, is_structure) 
 now = time.time()
 conn.execute("INSERT INTO characters (character_id, name, is_primary, is_active, added_at, corporation_id) "
              "VALUES (1001, 'Pilot Alpha', 1, 1, ?, ?)", (now, CORP))
-conn.execute("INSERT INTO corporations (corporation_id, name, ticker, fetched_at) VALUES (?, 'CidCo', 'CID', ?)", (CORP, now))
+conn.execute("INSERT INTO corporations (corporation_id, name, ticker, fetched_at) VALUES (?, 'Test Corp', 'CID', ?)", (CORP, now))
 # A corp nobody is in -- the orphan case.
 conn.execute("INSERT INTO corporations (corporation_id, name, ticker, fetched_at) VALUES (?, 'Old Corp', 'OLD', ?)", (OTHER_CORP, now))
 conn.execute("INSERT INTO corporation_assets (item_id, corporation_id, type_id, location_id, location_flag, "
@@ -243,7 +243,7 @@ _c.executescript("""
 _c.execute("INSERT INTO items (type_id,name) VALUES (?, 'Tritanium')", (TRIT,))
 _c.execute("INSERT INTO characters (character_id,name,is_primary,is_active,added_at,corporation_id) "
            "VALUES (1001,'Pilot Alpha',1,1,?,?)", (time.time(), CORP))
-_c.execute("INSERT INTO corporations (corporation_id,name,ticker,fetched_at) VALUES (?, 'CidCo','CID',?)",
+_c.execute("INSERT INTO corporations (corporation_id,name,ticker,fetched_at) VALUES (?, 'Test Corp','CID',?)",
            (CORP, time.time()))
 _c.execute("INSERT INTO corporation_assets (item_id,corporation_id,type_id,location_id,location_flag,"
            "location_type,quantity) VALUES (8001,?,?,?, 'CorpSAG1','station',1000000)", (CORP, TRIT, JITA))
@@ -275,7 +275,7 @@ conn.commit(); conn.close()
 health = report.describe_corp_sync_health(character_id=1001)
 entry = next(h for h in health if h["corporation_id"] == CORP)
 assert entry["counted"] is False and entry["failures"] == db.CORP_SYNC_FAILURE_LIMIT, entry
-assert entry["name"] == "CidCo" and entry["last_success_age_hours"] is not None, entry
+assert entry["name"] == "Test Corp" and entry["last_success_age_hours"] is not None, entry
 print(f"OK: reports {entry['name']!r} not counted, {entry['failures']} failures, "
       f"last good sync {entry['last_success_age_hours']:.2f}h ago")
 

@@ -16,8 +16,12 @@ a warm local cache (~17s of SQLite across one sweep, which is merely
 wasteful), and a full ESI round-trip per lookup against a cold one, which
 is not.
 
-Two fixes, both tested here:
-  - the watcher reads only what's already stored and never fetches, the
+The watcher itself was removed on 2026-12-22. The cache-only mode it used
+(allow_history_fetch=False) is still an option on the scanner and is still
+tested here.
+
+Two fixes:
+  - a cache-only scan reads what's already stored and never fetches, the
     same peek-vs-build split station_trading.peek_full_hub_caches exists
     for; items with no stored history are left uncapped rather than
     dropped, since "not fetched yet" is not evidence about an item;
@@ -45,7 +49,7 @@ FETCHED, PEEKED = [], []
 STORED = {34: 50.0}        # the only item anything has ever pulled history for
 
 
-def fake_get_history(region_id, type_id, days=30):
+def fake_get_history(region_id, type_id, days=30, max_age=None):
     FETCHED.append(type_id)
     return [{"volume": STORED.get(type_id, 7.0)}] * days
 
@@ -127,34 +131,6 @@ assert len(kept) == 1 and kept[0]["max_units"] == 500 and kept[0]["days_to_sell"
 print("   uncapped, days unknown, still present")
 
 print("=" * 72)
-print("The watcher actually asks for the cache-only mode")
-print("=" * 72)
-
-import station_trading as st
-st.peek_full_hub_caches = lambda: {}
-st.get_hub_cache_status = lambda: {"has_data": False, "seconds_remaining": 0}
-import app as flaskapp
-from app_routes import alerts
-
-seen = {}
-
-
-def fake_scan(origin_hub, cargo_m3, **kwargs):
-    seen[origin_hub] = kwargs
-    return {}
-
-
-alerts.scan_hub_against_all = fake_scan
-alerts._check_alerts()
-assert seen, "the alert sweep never scanned anything"
-for origin_hub, kwargs in seen.items():
-    assert kwargs.get("allow_history_fetch") is False, (
-        f"the alert watcher scanned {origin_hub} with allow_history_fetch={kwargs.get('allow_history_fetch')}. "
-        f"Left to fetch, this five-minute sweep pulls market history for every candidate on every hub pair."
-    )
-print(f"   all {len(seen)} origin hubs swept with allow_history_fetch=False")
-
-print("=" * 72)
 print("A cache-only result is never served to a scan that can fetch")
 print("=" * 72)
 
@@ -163,9 +139,9 @@ key_peeking = None
 real_cache = dict(ac._ROUTE_RESULTS_CACHE)
 ac._ROUTE_RESULTS_CACHE.clear()
 EMPTY = {hub: {} for hub in ac.TRADE_HUBS}
-ac.get_or_build_hub_caches = lambda: EMPTY
+ac.get_or_build_hub_caches = lambda hubs: EMPTY
 ac.get_effective_fee_rate = lambda: 0.05
-ac.get_effective_fee_components = lambda: (0.05, 0.02, "stub")
+ac.get_effective_fee_components = lambda location_id=None: (0.05, 0.02, "stub")
 scan_calls = []
 ac.scan_direction = lambda *a, **k: scan_calls.append(1) or []
 

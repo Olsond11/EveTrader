@@ -1,499 +1,466 @@
 {% extends "base.html" %}
 {% from "_macros.html" import info with context %}
-{% block title %}Settings - EVE Trading Report{% endblock %}
+{% block title %}Settings{% endblock %}
+{% block page_class %}fill{% endblock %}
+{#
+   ONE SCREEN (2026-12-23). Eleven boxes one under the other, five screens of
+   them, with six different Save buttons. The sections are a list on the left
+   now and one shows at a time. Each keeps its own form: they go to different
+   places, and a mistake in one must not stop another being saved.
+#}
 {% block extra_style %}
-        .action-btn {
-            display: inline-block;
-            padding: 10px 14px;
-            border-radius: 8px;
-            border: 1px solid var(--line);
-            background: var(--panel-alt);
-            color: var(--text);
-            text-decoration: none;
-            font-weight: 600;
-        }
-        .action-btn { cursor: pointer; font-size: 1em; }
-        .panel {
-            background: rgba(var(--panel-rgb), 0.95);
-            border: 1px solid var(--line);
-            border-radius: 12px;
-            padding: 18px 22px;
-            margin-bottom: 24px;
-        }
-        h1, h2, h3 { margin-top: 0; }
-        .panel h2 { font-size: 1.05rem; margin-bottom: 4px; }
-        .panel .section-note { color: var(--muted); font-size: 13px; margin: 0 0 18px; max-width: 800px; }
-        .field-row {
-            display: flex;
-            align-items: center;
-            gap: 16px;
-            margin-bottom: 14px;
-            flex-wrap: wrap;
-        }
-        .field-row label {
-            width: 280px;
-            flex-shrink: 0;
-            font-weight: 600;
-        }
-        .field-row .hint { color: var(--muted); font-size: 12px; margin-top: 3px; }
-        .field-input { display: flex; flex-direction: column; }
-        select, input {
-            background: var(--panel-alt);
-            color: var(--text);
-            border: 1px solid var(--line);
-            border-radius: 8px;
-            padding: 9px 10px;
-            width: 220px;
-        }
-        .error-banner {
-            background: rgba(255, 107, 107, 0.12);
-            border: 1px solid var(--bad);
-            color: var(--text);
-            border-radius: 10px;
-            padding: 12px 16px;
-            margin-bottom: 18px;
-        }
-        .success-banner {
-            background: rgba(87, 217, 139, 0.12);
-            border: 1px solid var(--good);
-            color: var(--text);
-            border-radius: 10px;
-            padding: 12px 16px;
-            margin-bottom: 18px;
-        }
-        .muted { color: var(--muted); font-size: 13px; }
-        .save-row { display: flex; justify-content: flex-end; }
+        .why { display: block; white-space: normal; font-size: 12.5px; }
+        .job { grid-template-columns: 220px minmax(0, 1fr); }
+        .picker button { padding: 11px 14px; }
+        .section { min-height: 0; overflow-y: auto; padding: 18px 24px 24px; }
+        .section[hidden] { display: none; }
+        .section > * { max-width: 860px; }
+        .section h2 { margin: 0 0 4px; font-size: 17px; }
+        .section h3 { margin: 22px 0 2px; font-size: 14.5px; }
+        .section p { margin: 0 0 12px; color: var(--muted); line-height: 1.5; }
+        .section p strong { color: var(--text); }
+        .section a { color: var(--accent); }
+        .section code { font-size: 13px; overflow-wrap: anywhere; user-select: all; }
+        .section form { margin: 0; }
+        .field { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 2px 18px; align-items: baseline; padding: 9px 0;
+                 border-top: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
+        .field:first-of-type { margin-top: 10px; }
+        .field > :nth-child(n + 3) { grid-column: 2; }
+        .field small { color: var(--muted); font-size: 13px; line-height: 1.45; }
+        .field input[type="number"] { width: 130px; }
+        .field input[type="text"] { width: min(360px, 100%); }
+        .field select { width: 180px; }
+        .section .save { margin-top: 14px; }
+        .section .list { margin: 6px 0 4px; border: 1px solid var(--line); }
+        .section .list td { padding: 7px 9px; }
+        .section .list input { width: 84px; }
+        .section .list input.wide { width: 160px; }
+        @media (max-width: 1190px) { .section .list input.wide { width: 90px; } }
+        .good-box { flex: none; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--good) 55%, transparent); border-radius: 6px;
+                    background: color-mix(in srgb, var(--good) 10%, transparent); font-size: 13px; }
 {% endblock %}
 {% block content %}
-        <h1 class="page-title">Settings {% call info("Settings") %}
-Everything below is a real-world assumption this app can't compute for you (a freight quote, your own station's tax rate, a last-resort fee estimate, which hub you default to) -- change any of it here, no source edit needed. Rates are entered as plain percentages (e.g. "0.25" for 0.25%); this app converts and stores them the same way it always has internally.
-        {% endcall %}</h1>
+        <div class="page-head"><h1>Settings {% call info("Settings") %}
+What the app can't find out by itself: your station's tax rate, where you usually trade, what a blueprint cost you.
+            <br><br>
+            Everything here starts out at a sensible figure. Rates are typed as percentages, so 0.25 means 0.25%.
+            {% endcall %}</h1></div>
+        {% if saved %}<div class="good-box" role="status">Settings saved.</div>{% endif %}
+        {% if request.args.get("shown") == "1" %}<div class="good-box" role="status">It is in the bottom right corner of the screen this window is on, for {{ message_seconds }} seconds.</div>{% endif %}
+        {% set said = {"saved": "Settings saved.", "made": "Made a copy.",
+                       "back": "Everything is back as it was then. Now close EVE Trader and start it again, before you do anything else."}.get(request.args.get("backup")) %}
+        {% if said %}<div class="good-box" role="status">{{ said }}</div>{% endif %}
+        {% if error %}<div class="warn-box" role="alert">{{ error }}</div>{% endif %}
 
-        {% if saved %}
-        <div class="success-banner">Settings saved.</div>
-        {% endif %}
-        {% if error %}
-        <div class="error-banner">{{ error }}</div>
-        {% endif %}
+        <div class="box" style="flex: 1"><div class="job">
+            <div class="picker"><div class="scroller" id="sections">
+                <button type="button" data-section="general">Trading and fees</button>
+                <button type="button" data-section="structures">Player structures</button>
+                <button type="button" data-section="refining">Refining</button>
+                <button type="button" data-section="blueprints">Bought blueprints</button>
+                <button type="button" data-section="alerts">Undercut alerts</button>
+                <button type="button" data-section="app">The app</button>
+                <button type="button" data-section="backups">Backups</button>
+                <button type="button" data-section="esi">EVE application</button>
+            </div></div>
 
-        <form method="POST" action="/settings">
-            <div class="panel">
-                <h2>Cargo capacity</h2>
-                <p class="section-note">How much you can move in one trip. Arbitrage's freight-mode
-                    scans use this to cap a trade at what actually fits, so a "profitable" route is
-                    never larger than a hold.
-                    <br>The third-party courier fee estimate that used to live here &mdash; a flat
-                    fee plus a percentage of cargo value &mdash; was removed on 2026-12-01 at the maintainer's
-                    request: it priced a service he does not buy, and a fee that does not apply is
-                    worse than no fee, because it quietly penalised sourcing that was in fact fine.
-                    Transport cost is now simply not modelled anywhere.</p>
-
-                <div class="field-row">
-                    <label for="hauler_max_cargo_m3">Max cargo per contract (m&sup3;):</label>
-                    <div class="field-input">
-                        <input type="number" id="hauler_max_cargo_m3" name="hauler_max_cargo_m3" value="{{ values.hauler_max_cargo_m3 }}" min="1" step="1000">
-                        <span class="hint">Your hauler's hold, or the cap of the service tier you use</span>
-                    </div>
-                </div>
-            </div>
-
-            <div class="panel">
-                <h2>Manufacturing install cost</h2>
-                <p class="section-note">Facility tax is CCP's fixed 0.25% at any NPC station, but player structures range 0%-10% depending on the owner. SCC surcharge is a flat 4% game-wide addition. Only change these if you actually build at a player structure with a non-default tax rate.</p>
-
-                <div class="field-row">
-                    <label for="facility_tax_rate_pct">Facility tax rate (%):</label>
-                    <div class="field-input">
-                        <input type="number" id="facility_tax_rate_pct" name="facility_tax_rate_pct" value="{{ values.facility_tax_rate_pct }}" min="0" step="0.01">
-                        <span class="hint">0.25 = CCP's NPC-station default</span>
-                    </div>
-                </div>
-                <div class="field-row">
-                    <label for="scc_surcharge_rate_pct">SCC surcharge rate (%):</label>
-                    <div class="field-input">
-                        <input type="number" id="scc_surcharge_rate_pct" name="scc_surcharge_rate_pct" value="{{ values.scc_surcharge_rate_pct }}" min="0" step="0.01">
-                        <span class="hint">4 = the game-wide default since the 2023 industry rework</span>
-                    </div>
-                </div>
-            </div>
-
-            <div class="panel">
-                <h2>Base fee rates</h2>
-                <p class="section-note"><strong>These affect every margin in the app, always.</strong> They are EVE's
-                pre-skill base rates, and your synced Accounting and Broker Relations levels are applied as
-                REDUCTIONS to them -- so the number here sets the ceiling your real rate is computed down from. Set
-                the sales tax to 0 and the app will believe selling costs you nothing in tax, and show losses as
-                profits. Journal history is used instead only when skills haven't been synced; these values still
-                back the whole model either way.</p>
-                <p class="section-note muted">Corrected 2026-10-03: this panel previously said "last resort only...
-                they rarely matter in practice", which was simply wrong -- get_skill_based_fee_components reads both
-                values on every call. Zeroing them (an entirely reasonable thing to do given that old wording) turned
-                a -1.1% loss into a displayed +4.2% profit, still labelled as coming from your character's trained
-                skills.</p>
-
-                <div class="field-row">
-                    <label for="sales_tax_rate_pct">Fallback sales tax rate (%):</label>
-                    <div class="field-input">
-                        <input type="number" id="sales_tax_rate_pct" name="sales_tax_rate_pct" value="{{ values.sales_tax_rate_pct }}" min="0" max="15" step="0.01">
-                        <span class="hint">7.5 = EVE's current base rate, before skills. Capped at 15% -- anything
-                        higher is treated as a typo (150 for 1.50) rather than a preference.</span>
-                    </div>
-                </div>
-                <div class="field-row">
-                    <label for="broker_fee_rate_pct">Fallback broker fee rate (%):</label>
-                    <div class="field-input">
-                        <input type="number" id="broker_fee_rate_pct" name="broker_fee_rate_pct" value="{{ values.broker_fee_rate_pct }}" min="0" max="6" step="0.01">
-                        <span class="hint">3 = EVE's current base rate, before skills. Capped at 6%.</span>
-                    </div>
-                </div>
-            </div>
-
-            <div class="panel">
-                <h2>Default trade hub</h2>
-                <p class="section-note">Used to pre-fill Arbitrage, Station Trading, Production, and Trends whenever a page loads with no hub already chosen (e.g. before you've run a scan).</p>
-
-                <div class="field-row">
-                    <label for="default_hub">Default hub:</label>
-                    <div class="field-input">
+            <div class="section" id="section-general">
+                <h2>Trading and fees</h2>
+                <form method="POST" action="/settings">
+                    <div class="field">
+                        <label for="default_hub">Default trade hub</label>
                         <select id="default_hub" name="default_hub">
                             {% for h in hub_names %}
                             <option value="{{ h }}" {{ "selected" if h == values.default_hub else "" }}>{{ h }}</option>
                             {% endfor %}
                         </select>
+                        <small>Where Arbitrage, Station Trading, Production and Trends start until you pick another.</small>
                     </div>
-                </div>
+                    <div class="field">
+                        <label for="hauler_max_cargo_m3">Hauling service, m&sup3; a trip</label>
+                        <input type="number" id="hauler_max_cargo_m3" name="hauler_max_cargo_m3" value="{{ values.hauler_max_cargo_m3 }}" min="1" step="any">
+                        <small>The most someone else will haul for you in one contract. Arbitrage uses it when you tick that someone else hauls it.</small>
+                    </div>
+
+                    <h3>Market fees</h3>
+                    <p><strong>Every margin in the app depends on these.</strong> They are EVE's own rates before skills. The app takes your Accounting and
+                        Broker Relations off them, so change them only if EVE does. With the sales tax at 0, losses would show as profit.</p>
+                    <div class="field">
+                        <label for="sales_tax_rate_pct">Sales tax, %</label>
+                        <input type="number" id="sales_tax_rate_pct" name="sales_tax_rate_pct" value="{{ values.sales_tax_rate_pct }}" min="0" max="15" step="any">
+                        <small>EVE's rate is 7.5. No more than 15.</small>
+                    </div>
+                    <div class="field">
+                        <label for="broker_fee_rate_pct">Broker fee, %</label>
+                        <input type="number" id="broker_fee_rate_pct" name="broker_fee_rate_pct" value="{{ values.broker_fee_rate_pct }}" min="0" max="6" step="any">
+                        <small>EVE's rate is 3. No more than 6.</small>
+                    </div>
+
+                    <h3>What starting a job costs</h3>
+                    <div class="field">
+                        <label for="facility_tax_rate_pct">Facility tax, %</label>
+                        <input type="number" id="facility_tax_rate_pct" name="facility_tax_rate_pct" value="{{ values.facility_tax_rate_pct }}" min="0" step="any">
+                        <small>0.25 in any NPC station. A player structure's owner sets their own, up to 10.</small>
+                    </div>
+                    <div class="field">
+                        <label for="scc_surcharge_rate_pct">SCC surcharge, %</label>
+                        <input type="number" id="scc_surcharge_rate_pct" name="scc_surcharge_rate_pct" value="{{ values.scc_surcharge_rate_pct }}" min="0" step="any">
+                        <small>4 everywhere in EVE.</small>
+                    </div>
+                    <button type="submit" class="btn primary save">Save</button>
+                </form>
             </div>
 
+            <div class="section" id="section-structures" hidden>
+                <h2>Player structures {% call info("structure broker fees") %}
+EVE charges the broker fee in two ways, and only one of them can be worked out from your skills.
+                    <br><br>
+                    At an <strong>NPC station</strong> it is 3%, less 0.3 for each level of Broker Relations, less your standings with the station's owners.
+                    {% if charged_stations %}The app goes by what EVE last charged you: {{ charged_stations }}.
+                    Anywhere else it uses {{ skill_broker_pct }}%, which is without the standings.
+                    {% else %}Without the standings yours comes to {{ skill_broker_pct }}%. Once you have put up a few orders the app goes by what EVE really charged you.{% endif %}
+                    There is nothing to type, so NPC stations aren't listed here.
+                    <br><br>
+                    In a <strong>player structure</strong> Broker Relations does nothing. The owner sets a rate, and EVE adds {{ scc_surcharge_pct }}% on top.
+                    EVE doesn't tell apps the owner's rate. The app goes by what you were last charged there. Before that, by the structure's name, if the owner put the rate in it.
+                    <br><br>
+                    If that is wrong, type what the structure shows, like 0.3. The {{ scc_surcharge_pct }}% is added for you. What you type is used until you empty the box.
+                    <br><br>
+                    With no rate at all, the app uses your NPC rate. In a cheap structure that is too high, and hides trades worth making.
+                    {% endcall %}</h2>
+                <p>What the owner of each structure charges you to put up an order. The app fills it in from your last orders there or from the structure's name, and you can type another. A structure shows here once you have an order in it.</p>
+                {% if market_venues %}
+                <table class="list">
+                    <thead><tr><th class="name">Structure</th><th>Owner's rate, %</th><th title="With EVE's own surcharge added.">You pay</th><th class="txt">Note</th><th></th></tr></thead>
+                    <tbody>
+                        {% for venue in market_venues %}
+                        <tr>
+                            <td class="name" title="{{ venue.name }}">{{ venue.name }}
+                                <span class="muted why">
+                                {%- if venue.source == "typed" -%}
+                                    {% if venue.charged_pct not in ("", venue.owner_rate_pct) %}EVE last charged you {{ venue.charged_pct }}%
+                                    {%- elif venue.in_name_pct not in ("", venue.owner_rate_pct) %}Its name says {{ venue.in_name_pct }}%
+                                    {%- else %}You typed it{% endif %}
+                                {%- elif venue.source == "charged" %}EVE last charged you {{ venue.owner_rate_pct }}%{% if venue.in_name_pct not in ("", venue.owner_rate_pct) %}, its name says {{ venue.in_name_pct }}%{% endif %}
+                                {%- elif venue.source == "name" %}From its name
+                                {%- else %}No rate known, so this is your NPC station rate{% endif -%}
+                                </span></td>
+                            <td><input type="text" inputmode="decimal" name="broker_fee_pct" form="venue-{{ venue.location_id }}" value="{{ venue.owner_rate_pct }}" placeholder="like 0.3" aria-label="Owner's rate at {{ venue.name }}"></td>
+                            <td>{{ venue.effective_pct }}%</td>
+                            <td class="txt"><input type="text" class="wide" name="note" form="venue-{{ venue.location_id }}" value="{{ venue.note }}" aria-label="Note about {{ venue.name }}"></td>
+                            <td><form method="post" action="/settings/market_venue" id="venue-{{ venue.location_id }}">
+                                <input type="hidden" name="location_id" value="{{ venue.location_id }}">
+                                <button type="submit" class="btn">Save</button></form></td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% else %}
+                <p>You have no orders in a player structure.</p>
+                {% endif %}
             </div>
-        </form>
 
-        <div class="panel">
-            <h2>Bought blueprint copies</h2>
-            <p class="section-note">
-                What one COPY of a blueprint cost you to obtain &mdash; for copies you bought rather than
-                invented, such as faction BPCs from a loyalty-point store. Without a figure here a bought
-                copy is costed at nothing, which overstates the margin on everything built from it and
-                makes it look better than an invented blueprint competing in the same table.
-                The cost is spread evenly across the copy's runs.
-            </p>
+            <div class="section" id="section-refining" hidden>
+                <h2>Refining {% call info("the refining setup") %}
+Used when Production works out if buying compressed ore and refining it beats buying the minerals.
+                    <br><br>
+                    Your reprocessing skills come from EVE. This is the station's half: its base rate, the owner's tax, and any Zainou 'Beancounter' implant
+                    you have in.
+                    <br><br>
+                    An NPC station or a plain structure is 50%, which is what the app assumes. An Athanor is 51% and a Tatara 52%, and rigs add a lot more.
+                    If you refine somewhere with rigs, the real figure can change whether buying ore is worth it.
+                    {% endcall %}</h2>
+                <p>How well each station refines. Stations where you have blueprints are listed. Empty a rate to go back to {{ refining_default_rate_pct }}%.</p>
+                {% if refining_stations %}
+                <table class="list">
+                    <thead><tr><th>Station</th><th>Base rate, %</th><th>Tax, %</th><th>Implant, %</th><th></th></tr></thead>
+                    <tbody>
+                        {% for station in refining_stations %}
+                        <tr>
+                            <td title="{{ station.name }}">{{ station.name }}{% if not station.configured %} <span class="muted">(default)</span>{% endif %}</td>
+                            {% for field, what in (("base_rate_pct", "Base rate"), ("tax_rate_pct", "Tax"), ("implant_bonus_pct", "Implant")) %}
+                            <td><input type="text" inputmode="decimal" name="{{ field }}" form="refining-{{ station.location_id }}" value="{{ station[field] }}" aria-label="{{ what }} at {{ station.name }}"></td>
+                            {% endfor %}
+                            <td><form method="post" action="/settings/refining_station" id="refining-{{ station.location_id }}">
+                                <input type="hidden" name="location_id" value="{{ station.location_id }}">
+                                <button type="submit" class="btn">Save</button></form></td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% else %}
+                <p>No stations yet. They show here once you have blueprints somewhere.</p>
+                {% endif %}
+            </div>
 
-            <form method="post" action="/settings/lp_rate" class="field-row">
-                <label for="lp_isk_rate">ISK per loyalty point:</label>
-                <div class="field-input">
-                    <input type="number" name="lp_isk_rate" id="lp_isk_rate" min="0" step="any"
-                           value="{{ lp_isk_rate }}" style="width: 140px;">
-                    <button type="submit" class="action-btn">Save rate</button>
-                    <span class="muted" style="display:block; margin-top:4px;">
-                        Used only to turn an LP price into ISK for cost basis. LP is stored separately from
-                        ISK, so changing this re-costs every affected build rather than being baked in.
-                    </span>
-                </div>
-            </form>
-
-            {% if blueprint_costs %}
-            <table style="margin-top: 12px;">
-                <thead>
-                    <tr><th>Blueprint</th><th>LP</th><th>ISK</th><th>Runs per copy</th>
-                        <th>ME</th><th>Cost per run</th><th>Where from</th><th></th></tr>
-                </thead>
-                <tbody>
-                    {% for bc in blueprint_costs %}
-                    <tr>
-                        <td>{{ bc.name }}</td>
-                        <td>{{ "{:,.0f}".format(bc.lp_cost) }}</td>
-                        <td>{{ "{:,.2f}".format(bc.isk_cost) }}</td>
-                        <td>{{ bc.runs_per_copy }}</td>
-                        <td>{{ bc.material_efficiency }}</td>
-                        <td>{{ "{:,.2f}".format((bc.isk_cost + bc.lp_cost * lp_isk_rate|float) / bc.runs_per_copy) }} ISK</td>
-                        <td class="muted">{{ bc.source or "" }}</td>
-                        <td>
-                            <form method="post" action="/settings/blueprint_cost" style="display:inline;">
+            <div class="section" id="section-blueprints" hidden>
+                <h2>Bought blueprints</h2>
+                <p>What a blueprint <strong>copy</strong> cost you, when you bought it instead of inventing it, like a faction one from a loyalty point store. Without a
+                    figure here it counts as free, which makes everything you build from it look better than it is. The cost is spread over the copy's runs.</p>
+                {% if blueprint_costs %}
+                <table class="list">
+                    <thead><tr><th>Blueprint</th><th>LP</th><th>ISK</th><th>Runs</th><th>ME</th><th>ISK a run</th><th class="txt">Where from</th><th></th></tr></thead>
+                    <tbody>
+                        {% for bc in blueprint_costs %}
+                        <tr>
+                            <td title="{{ bc.name }}">{{ bc.name }}</td>
+                            <td>{{ "{:,.0f}".format(bc.lp_cost) }}</td>
+                            <td>{{ bc.isk_cost | price }}</td>
+                            <td>{{ bc.runs_per_copy }}</td>
+                            <td>{{ bc.material_efficiency }}</td>
+                            <td>{{ ((bc.isk_cost + bc.lp_cost * lp_isk_rate|float) / bc.runs_per_copy) | price }}</td>
+                            <td class="txt muted">{{ bc.source or "" }}</td>
+                            <td><form method="post" action="/settings/blueprint_cost">
                                 <input type="hidden" name="action" value="delete">
                                 <input type="hidden" name="blueprint_type_id" value="{{ bc.blueprint_type_id }}">
-                                <button type="submit" class="action-btn">Remove</button>
-                            </form>
-                        </td>
-                    </tr>
+                                <button type="submit" class="btn" data-sure="Really remove it?">Remove</button></form></td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% else %}
+                <p>None yet.</p>
+                {% endif %}
+
+                <h3>What a loyalty point is worth</h3>
+                <form method="post" action="/settings/lp_rate" class="field">
+                    <label for="lp_isk_rate">ISK for one LP</label>
+                    <span><input type="number" name="lp_isk_rate" id="lp_isk_rate" min="0" step="any" value="{{ lp_isk_rate }}">
+                        <button type="submit" class="btn">Save</button></span>
+                    <small>Turns the LP price of a copy into ISK. Changing it works out every build that uses one again.</small>
+                </form>
+
+                <h3>Add a copy</h3>
+                <form method="post" action="/settings/blueprint_cost">
+                    <div class="field">
+                        <label for="blueprint_name">Blueprint</label>
+                        <input type="text" name="blueprint_name" id="blueprint_name" placeholder="Dominix Navy Issue Blueprint">
+                        <small>Its full name.</small>
+                    </div>
+                    <div class="field">
+                        <label for="lp_cost">Price of one copy</label>
+                        <span><input type="number" name="lp_cost" id="lp_cost" min="0" step="any" value="0"> LP and
+                            <input type="number" name="isk_cost" id="isk_cost" min="0" step="any" value="0" aria-label="ISK for one copy"> ISK</span>
+                    </div>
+                    <div class="field">
+                        <label for="runs_per_copy">Runs on it</label>
+                        <input type="number" name="runs_per_copy" id="runs_per_copy" min="1" value="1">
+                    </div>
+                    <div class="field">
+                        <label for="material_efficiency">Its ME</label>
+                        <input type="number" name="material_efficiency" id="material_efficiency" min="0" max="10" value="0">
+                        <small>0 to 10. A bought copy is usually 0.</small>
+                    </div>
+                    <div class="field">
+                        <label for="source">Where from</label>
+                        <input type="text" name="source" id="source" placeholder="Federation Navy LP store">
+                        <small>If you want to remember.</small>
+                    </div>
+                    <button type="submit" class="btn primary save">Add it</button>
+                </form>
+            </div>
+
+            <div class="section" id="section-alerts" hidden>
+                <h2>Undercut alerts</h2>
+                <p>Only for <code>undercut_check.py</code>, if you run it on a timer to post to Discord. The app itself doesn't send alerts, and My Orders always
+                    shows every undercut. What these keep quiet is counted at the bottom of an alert.</p>
+                <form method="POST" action="/settings">
+                    <input type="hidden" name="alerts_submitted" value="1">
+                    <div class="field">
+                        <label for="undercut_tolerance_pct">Ignore undercuts under, %</label>
+                        <input type="number" id="undercut_tolerance_pct" name="undercut_tolerance_pct" value="{{ values.undercut_tolerance_pct }}" min="0" max="50" step="any">
+                        <small>Of your own price. 0 tells you about every one. Answering an undercut costs a fee, so a tiny one isn't worth it.</small>
+                    </div>
+                    <div class="field">
+                        <label for="alert_respect_floor">Say nothing if I'd sell at a loss</label>
+                        <span><input type="checkbox" id="alert_respect_floor" name="alert_respect_floor" value="1" {{ "checked" if values.alert_respect_floor else "" }}></span>
+                        <small>When beating the other price would put yours under your breakeven.</small>
+                    </div>
+                    <button type="submit" class="btn primary save">Save</button>
+                </form>
+            </div>
+
+            <div class="section" id="section-app" hidden>
+                <h2>The app</h2>
+                <form method="post" action="/settings/open_in" class="field">
+                    <label for="open_in">Open EVE Trader in</label>
+                    <span><select id="open_in" name="open_in">
+                            <option value="window" {{ "selected" if open_in != "browser" else "" }}>Its own window</option>
+                            <option value="browser" {{ "selected" if open_in == "browser" else "" }}>My web browser</option>
+                        </select>
+                        <button type="submit" class="btn">Save</button></span>
+                    <small>{% if window_unavailable -%}
+                        It opens in the browser either way for now: {{ window_unavailable }}.
+                    {%- else -%}
+                        From the next time it starts. The browser is there for having several pages open at once.
+                    {%- endif %}</small>
+                </form>
+                <form method="post" action="/settings/tell_when_jobs_finish" class="field">
+                    <label for="tell_when_jobs_finish">Tell me when a job finishes</label>
+                    <span><input type="checkbox" name="on" id="tell_when_jobs_finish" value="1" {{ "checked" if tell_when_jobs_finish else "" }}>
+                        <button type="submit" class="btn">Save</button>
+                        <button type="submit" class="btn" name="try" value="1">Show me one</button></span>
+                    <small>In the corner of the screen this window is on, while the app is open in its own window. It never takes the keyboard from
+                        what you are doing. Click it to open Jobs. A game set to Full Screen can still cover it; Fixed Window doesn't.</small>
+                </form>
+                <form method="post" action="/settings/update_check" class="field">
+                    <label for="update_check_enabled">Check for new versions</label>
+                    <span title="One request a day to the project's public releases page. It sends nothing about you or your characters; the site sees your IP, as any web request does.">
+                        <input type="checkbox" name="update_check_enabled" id="update_check_enabled" value="1" {{ "checked" if update_check_enabled else "" }}>
+                        <button type="submit" class="btn">Save</button></span>
+                    <small>You have version <strong>{{ app_version }}</strong>.
+                        {% set _u = update_state | default({}) %}
+                        {% if _u.get('newer') %}
+                            Version {{ _u.get('latest') }} is available: <a href="{{ update_download_url }}" target="_blank" rel="noopener">download it</a>.
+                        {% elif _u.get('error') %}
+                            {# Shown rather than hidden: "couldn't check" and "nothing new" look
+                               identical from the outside, and only one of them means the check
+                               is working. #}
+                            The last check didn't get through ({{ _u.get('error') }}). Nothing is wrong with the app.
+                        {% elif _u.get('latest') %}
+                            {{ _u.get('latest') }} is the newest release, so you're up to date.
+                        {% else %}
+                            Nothing has been checked yet.
+                        {% endif %}
+                        Once a day, and it only shows a link. You download and run the installer yourself, and it keeps your data.</small>
+                </form>
+                <div class="field">
+                    <span>Game data</span>
+                    <span><span id="game-data-date">{{ game_data_date or "not noted" }}</span>
+                        <button type="button" class="btn" id="game-data-btn">Update game data</button>
+                        <span class="muted" id="game-data-message" role="status"></span></span>
+                    <small>What every blueprint needs and makes, and what ore refines into. Get it again after EVE adds or changes blueprints. It takes a few minutes, and you can keep using the app.</small>
+                </div>
+                <div class="field">
+                    <span>Log file</span>
+                    {# Selectable rather than a button that opens the folder: this app
+                       does not launch other programs on your machine, and a path you
+                       can copy is enough to find it. #}
+                    <code>{{ log_path }}</code>
+                    <small>If something goes wrong, this is the file to send. {% if log_size is not none %}It is {{ "{:,.0f}".format(log_size / 1024) }} KB now. At 1 MB it starts a new one and keeps the last two next to it
+                        ({{ log_name }}.1 and {{ log_name }}.2).{% else %}It isn't there yet: it is made when the app next starts.{% endif %}</small>
+                </div>
+            </div>
+
+            <div class="section" id="section-backups" hidden>
+                <h2>Backups</h2>
+                <p>EVE only gives out the last 30 days of what you bought and sold, and nothing about an order once it's gone. Everything older is in one
+                    file on this PC. Once a day the app puts a copy of it in another folder: every purchase, sale, job and price change, your Build Plan and
+                    these settings. <strong>Your EVE logins aren't in it</strong>, and neither are market prices, because EVE gives those again.</p>
+                {% if backup_error %}<div class="warn-box">The last try didn't work. {{ backup_error }} It tries again after an hour.</div>{% endif %}
+                <form method="post" action="/settings/backups">
+                    <div class="field">
+                        <label for="backup_on">Once a day</label>
+                        <span><input type="checkbox" name="on" id="backup_on" value="1" {{ "checked" if backup_on else "" }}></span>
+                        <small>While the app is open. The newest {{ backups_kept[0] }} are kept, and after that one for each month, up to a year.</small>
+                    </div>
+                    <div class="field">
+                        <label for="backup_folder">In this folder</label>
+                        <input type="text" name="folder" id="backup_folder" value="{{ backup_folder }}">
+                        <small>Another drive, or one that is copied to the cloud, is best. Leave it empty for your Documents folder.</small>
+                    </div>
+                    <button type="submit" class="btn primary save">Save</button>
+                </form>
+                <h3>Copies there now</h3>
+                <form method="post" action="/settings/backups/now"><button type="submit" class="btn">Make one now</button></form>
+                {% if backups %}
+                <table class="list">
+                    <tbody>
+                    {% for one in backups %}
+                    <tr><td>{{ one.when.strftime("%b %d, %Y at %H:%M") }}{% if one.before %} <span class="muted">(before you put one back)</span>{% endif %}</td>
+                        <td class="muted">{{ "{:,.1f}".format(one.bytes / 1e6) }} MB</td>
+                        <td><form method="post" action="/settings/backups/put_back"><input type="hidden" name="name" value="{{ one.name }}">
+                            <button type="submit" class="btn" data-sure="Everything since then goes. Sure?" title="Puts everything back as it was then. What you have now is copied first.">Put it back</button></form></td></tr>
                     {% endfor %}
-                </tbody>
-            </table>
-            {% else %}
-            <p class="muted">Nothing recorded yet &mdash; any copy you didn't invent is currently costed as free.</p>
-            {% endif %}
+                    </tbody>
+                </table>
+                <p>Putting one back replaces everything the app has with what it had then, after making a copy of how it is now. On a new PC, point the folder
+                    above at your copies, put the newest one back, and log your characters in again.</p>
+                {% else %}
+                <p>None yet. {% if backup_on %}The first one is made after the next time the app reads your data.{% endif %}</p>
+                {% endif %}
+            </div>
 
-            <form method="post" action="/settings/blueprint_cost" style="margin-top: 14px;">
-                <div class="field-row">
-                    <label for="blueprint_name">Blueprint name:</label>
-                    <div class="field-input">
-                        <input type="text" name="blueprint_name" id="blueprint_name"
-                               placeholder="Dominix Navy Issue Blueprint" style="width: 280px;">
-                        <span class="muted" style="display:block; margin-top:4px;">
-                            Full name. A name matching more than one item is reported rather than guessed at.
-                        </span>
-                    </div>
-                </div>
-                <div class="field-row">
-                    <label for="lp_cost">LP cost per copy:</label>
-                    <div class="field-input">
-                        <input type="number" name="lp_cost" id="lp_cost" min="0" step="any" value="0" style="width: 140px;">
-                    </div>
-                </div>
-                <div class="field-row">
-                    <label for="isk_cost">ISK cost per copy:</label>
-                    <div class="field-input">
-                        <input type="number" name="isk_cost" id="isk_cost" min="0" step="any" value="0" style="width: 160px;">
-                    </div>
-                </div>
-                <div class="field-row">
-                    <label for="runs_per_copy">Runs per copy:</label>
-                    <div class="field-input">
-                        <input type="number" name="runs_per_copy" id="runs_per_copy" min="1" value="1" style="width: 100px;">
-                    </div>
-                </div>
-                <div class="field-row">
-                    <label for="material_efficiency">Material efficiency:</label>
-                    <div class="field-input">
-                        <input type="number" name="material_efficiency" id="material_efficiency"
-                               min="0" max="10" value="0" style="width: 100px;">
-                        <span class="muted" style="display:block; margin-top:4px;">
-                            The ME printed on the copy itself, 0&ndash;10. Bought copies are usually
-                            ME 0, so that is the default &mdash; but a copy's ME changes what it
-                            costs to build from, and an LP offer ranked at the wrong ME is ranked wrong.
-                        </span>
-                    </div>
-                </div>
-                <div class="field-row">
-                    <label for="source">Where from (optional):</label>
-                    <div class="field-input">
-                        <input type="text" name="source" id="source" placeholder="Federation Navy LP store" style="width: 280px;">
-                    </div>
-                </div>
-                <button type="submit" class="action-btn">Save blueprint cost</button>
-            </form>
-        </div>
-
-        <div class="panel">
-            <h2>EVE application (ESI)</h2>
-            <p class="section-note">
-                How this app identifies itself to EVE. Both fields are optional on a machine that
-                already works &mdash; they matter when you install a fresh copy, or hand one to
-                somebody else.
-            </p>
-
-            <form method="post" action="/settings/esi_identity">
-                <div class="field-row">
-                    <label for="esi_client_id">Application ID:</label>
-                    <div class="field-input">
-                        <input type="text" name="esi_client_id" id="esi_client_id"
-                               value="{{ esi_client_id }}" style="width: 340px;"
-                               placeholder="paste your application ID, or leave blank">
-                        <span class="muted" style="display:block; margin-top:4px;">
+            <div class="section" id="section-esi" hidden>
+                <h2>EVE application (ESI)</h2>
+                <p>How the app says who it is to EVE. If logging a character in works, there is nothing to do here.</p>
+                <form method="post" action="/settings/esi_identity">
+                    <div class="field">
+                        <label for="esi_client_id">Application ID</label>
+                        <input type="text" name="esi_client_id" id="esi_client_id" value="{{ esi_client_id }}" placeholder="Leave empty to use the built-in one">
+                        <small>
                             {# The point of this line: more than one source can be populated at
                                once (a .env AND this box is the normal dev-machine case), and
                                stating the winner is cheaper than letting someone work it out
                                from a login that fails for no visible reason. #}
                             {% if esi_client_id_configured %}
-                                Currently using the ID from <strong>{{ esi_client_id_source }}</strong>.
-                                An ID set here overrides the environment, the
-                                <code>esi_client_id.txt</code> file and the built-in default;
-                                clearing this box falls back to those.
+                                The app is using the ID from <strong>{{ esi_client_id_source }}</strong>. One typed here goes before the environment, the
+                                <code>esi_client_id.txt</code> file and the built-in one.
                             {% else %}
-                                <strong class="bad">No application ID is configured anywhere, so logging a
-                                character in will fail.</strong> Paste one here to fix it without a rebuild.
+                                <strong class="bad">No application ID is configured anywhere, so logging a character in will fail.</strong> Paste one here.
                             {% endif %}
-                        </span>
-                        <span class="muted" style="display:block; margin-top:4px;">
-                            Register a free application at
-                            <a href="https://developers.eveonline.com/" target="_blank" rel="noopener">developers.eveonline.com</a>.
-                            This app uses PKCE, so there is no client secret to configure &mdash; only the
-                            ID. Two things have to match or the login fails: the callback URL must be
-                            exactly <code>{{ esi_callback_url }}</code>, and all {{ esi_scope_count }}
-                            scopes this app requests must be enabled on the registration. A missing scope
-                            fails as <code>invalid_scope</code>, where EVE never redirects back and the
-                            login simply hangs rather than saying what was wrong.
-                        </span>
+                        </small>
+                        <small>To have your own, register a free application at <a href="https://developers.eveonline.com/" target="_blank" rel="noopener">developers.eveonline.com</a>.
+                            There is no secret to copy, only the ID. Its callback URL has to be exactly <code>{{ esi_callback_url }}</code>, and all
+                            {{ esi_scope_count }} scopes the app asks for have to be switched on. If one is missing, EVE says <code>invalid_scope</code> and the login never comes back.</small>
                     </div>
-                </div>
-                <div class="field-row">
-                    <label for="esi_contact">Contact (optional):</label>
-                    <div class="field-input">
-                        <input type="text" name="esi_contact" id="esi_contact"
-                               value="{{ esi_contact }}" style="width: 340px;"
-                               placeholder="you@example.com">
-                        <span class="muted" style="display:block; margin-top:4px;">
-                            Sent in the User-Agent on every ESI request. CCP asks third-party apps to
-                            identify themselves and says unidentified traffic can get an app banned from
-                            the API, so this is worth filling in before you hand a build to anyone else
-                            &mdash; it is how CCP would reach whoever is running it. Nothing is sent
-                            anywhere other than ESI.
-                        </span>
-                        <span class="muted" style="display:block; margin-top:4px;">
-                            Currently sending: <code>{{ esi_user_agent }}</code>
-                        </span>
+                    <div class="field">
+                        <label for="esi_contact">Your contact address</label>
+                        <input type="text" name="esi_contact" id="esi_contact" value="{{ esi_contact }}" placeholder="you@example.com">
+                        <small>If you want to. It goes along with every request to EVE, and nowhere else, so CCP can reach you if the app misbehaves. They ask apps to have one.</small>
+                        <small>Sent now: <code>{{ esi_user_agent }}</code></small>
                     </div>
-                </div>
-                <button type="submit" class="action-btn">Save application settings</button>
-            </form>
-        </div>
-
-        <div class="panel">
-            <h2>Updates</h2>
-            <p class="section-note">
-                This app can check once a day whether a newer version has been released, and show a
-                link if so. It never downloads or installs anything &mdash; you fetch the installer and
-                run it yourself, and it upgrades in place without touching your database, saved logins
-                or market history.
-            </p>
-            <form method="post" action="/settings/update_check">
-                <label style="display: block;"
-                       title="One request a day to the project's public releases page. It sends nothing about you or your characters; the site sees your IP, as any web request does.">
-                    <input type="checkbox" name="update_check_enabled" value="1"
-                           {{ "checked" if update_check_enabled else "" }}>
-                    Check for new versions
-                </label>
-                <span class="muted" style="display:block; margin-top:6px;">
-                    Running version <strong>{{ app_version }}</strong>.
-                    {% set _u = update_state | default({}) %}
-                    {% if _u.get('newer') %}
-                        Version {{ _u.get('latest') }} is available &mdash;
-                        <a href="{{ update_download_url }}" target="_blank" rel="noopener">download</a>.
-                    {% elif _u.get('error') %}
-                        {# Shown rather than hidden: "couldn't check" and "nothing new" look
-                           identical from the outside, and only one of them means the check
-                           is working. #}
-                        Last check didn't complete ({{ _u.get('error') }}). Nothing is wrong with
-                        the app; it just couldn't reach the releases page.
-                    {% elif _u.get('latest') %}
-                        {{ _u.get('latest') }} is the newest release, so you're up to date.
-                    {% else %}
-                        No release information yet.
-                    {% endif %}
-                </span>
-                <button type="submit" class="action-btn" style="margin-top: 10px;">Save update setting</button>
-            </form>
-        </div>
-
-        <form method="POST" action="/settings">
-            <div class="panel">
-                <h2>Undercut alerts</h2>
-                <p class="section-note">What the Discord undercut alert is allowed to wake you up for. Both are about the same thing: answering an undercut costs a relist fee, so an alert you shouldn't act on is worse than no alert. Whatever these suppress is counted and reported at the bottom of the alert, so a quiet channel can be told apart from a broken one.</p>
-
-                <input type="hidden" name="alerts_submitted" value="1">
-                <div class="field-row">
-                    <label for="undercut_tolerance_pct">Ignore undercuts smaller than %:</label>
-                    <div class="field-input">
-                        <input type="number" id="undercut_tolerance_pct" name="undercut_tolerance_pct"
-                               value="{{ values.undercut_tolerance_pct }}" min="0" max="50" step="0.1">
-                        <span class="field-note">A percentage of your own price, not an ISK amount &mdash; 0.01 ISK off a stack of Tritanium and 0.01 ISK off a battleship are not the same event. 0 alerts on every undercut, as it used to.</span>
-                    </div>
-                </div>
-
-                <div class="field-row">
-                    <label for="alert_respect_floor">Stay quiet when you can't follow:</label>
-                    <div class="field-input">
-                        <input type="checkbox" id="alert_respect_floor" name="alert_respect_floor"
-                               value="1" {{ "checked" if values.alert_respect_floor else "" }}>
-                        <span class="field-note">Don't alert when beating the competitor would put your price under your own breakeven. Following someone below your floor isn't a response, it's a slower loss &mdash; and it isn't urgent. The undercut stays flagged on My Orders either way, and isn't marked as handled, so it alerts later if your floor moves.</span>
-                    </div>
-                </div>
+                    <button type="submit" class="btn primary save">Save</button>
+                </form>
             </div>
+        </div></div>
+{% endblock %}
+{% block extra_scripts %}
+<script>
+    // One section at a time. Kept, because every Save loads the page again.
+    (function () {
+        const KEY = 'settingsSection';
+        const buttons = Array.from(document.querySelectorAll('#sections button'));
+        function open(name) {
+            const chosen = buttons.find((b) => b.dataset.section === name) || buttons[0];
+            buttons.forEach(function (b) {
+                b.classList.toggle('active', b === chosen);
+                document.getElementById('section-' + b.dataset.section).hidden = b !== chosen;
+            });
+            try { sessionStorage.setItem(KEY, chosen.dataset.section); } catch (e) { /* not kept */ }
+        }
+        buttons.forEach((b) => b.addEventListener('click', () => open(b.dataset.section)));
+        let kept = null;
+        try { kept = sessionStorage.getItem(KEY); } catch (e) { /* not kept */ }
+        open(location.hash.slice(1) || kept);
+    })();
 
-            <div class="save-row">
-                <button type="submit" class="action-btn">Save settings</button>
-            </div>
-        </form>
-
-        <h2 style="margin-top: 28px;">Market venues {% call info("structure broker fees") %}
-EVE charges the broker fee two different ways, and only one of them can be worked out from your
-            skills.
-<br><br>
-At an <strong>NPC station</strong> it's 3% less 0.3 percentage points per level of Broker Relations
-            (yours currently works out to {{ skill_broker_pct }}%), less standings. Nothing to configure --
-            that's computed for you, which is why NPC stations don't appear in this list.
-<br><br>
-In a <strong>player structure</strong> Broker Relations has no effect at all. The owner posts a rate and
-            a fixed {{ scc_surcharge_pct }}% SCC surcharge is added on top. None of that is in ESI, so the
-            owner's rate is the one thing the app has to be told. Enter what the structure advertises --
-            0.3 for a market advertising "0.3%" -- and the surcharge is added for you.
-<br><br>
-Structures you currently have orders in are listed automatically. Leaving a rate blank falls back to
-            your NPC-station rate, which overstates the cost in a cheap structure and so hides trades that
-            are actually worth doing.
-{% endcall %}</h2>
-
-        <table style="margin-bottom: 8px;">
-            <thead>
-                <tr>
-                    <th>Structure</th>
-                    <th>Owner's rate %</th>
-                    <th>Effective (with SCC)</th>
-                    <th>Note</th>
-                    <th></th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for venue in market_venues %}
-                <tr>
-                    <td>{{ venue.name }}{% if not venue.configured %}
-                        <span class="muted">(using your NPC rate)</span>{% endif %}</td>
-                    <form method="post" action="/settings/market_venue">
-                    <input type="hidden" name="location_id" value="{{ venue.location_id }}">
-                    <td><input type="text" name="broker_fee_pct" value="{{ venue.owner_rate_pct }}"
-                               size="6" placeholder="e.g. 0.3"></td>
-                    <td>{{ venue.effective_pct }}%</td>
-                    <td><input type="text" name="note" value="{{ venue.note }}" size="20"></td>
-                    <td><button type="submit" class="action-btn">Save</button></td>
-                    </form>
-                </tr>
-                {% else %}
-                <tr><td colspan="5" class="muted">No player structures with orders yet. They appear here
-                    once you have an order in one.</td></tr>
-                {% endfor %}
-            </tbody>
-        </table>
-
-        <h2 style="margin-top: 28px;">Refining {% call info("the refining setup") %}
-Used by the Production page's "buy compressed ore and refine it here instead" comparison. Your
-            reprocessing SKILLS come from ESI and need nothing here; this is the station half, which ESI
-            can't tell us: the owner's equipment rate, the tax they take, and any Zainou 'Beancounter'
-            implant you have plugged in.
-<br><br>
-A plain NPC station or an un-rigged Upwell is 50%, which is what an unconfigured station is assumed to
-            be. An Athanor is 51% and a Tatara 52% before rigs, and reprocessing rigs add a lot more again
-            (more still in low or null sec) -- so if you refine somewhere rigged, setting the real number
-            here can flip whether buying ore is worth it at all.
-<br><br>
-Stations you hold blueprints at are listed automatically. Clearing a rate removes that station's entry
-            and puts it back on the default.
-{% endcall %}</h2>
-
-        <table style="margin-bottom: 8px;">
-            <thead>
-                <tr>
-                    <th>Station</th>
-                    <th>Base rate %</th>
-                    <th>Tax %</th>
-                    <th>Implant %</th>
-                    <th></th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for station in refining_stations %}
-                <tr>
-                    <td>{{ station.name }}{% if not station.configured %}
-                        <span class="muted">(default)</span>{% endif %}</td>
-                    <form method="post" action="/settings/refining_station">
-                    <input type="hidden" name="location_id" value="{{ station.location_id }}">
-                    <td><input type="text" name="base_rate_pct" value="{{ station.base_rate_pct }}" size="6"></td>
-                    <td><input type="text" name="tax_rate_pct" value="{{ station.tax_rate_pct }}" size="6"></td>
-                    <td><input type="text" name="implant_bonus_pct" value="{{ station.implant_bonus_pct }}" size="6"></td>
-                    <td><button type="submit" class="action-btn">Save</button></td>
-                    </form>
-                </tr>
-                {% else %}
-                <tr><td colspan="5" class="muted">No stations yet &mdash; they appear here once you own
-                    blueprints somewhere, or you can add one from the Production page's ore comparison.</td></tr>
-                {% endfor %}
-            </tbody>
-        </table>
+    (function () {
+        const btn = document.getElementById('game-data-btn');
+        const said = document.getElementById('game-data-message');
+        function show(s) {
+            btn.disabled = s.status === 'running';
+            if (s.status === 'running') {
+                said.textContent = s.message;
+                setTimeout(() => ask('/sde_import/status'), 1000);
+            } else if (s.status === 'error') {
+                said.textContent = s.message + '. What you had before is still in use.';
+            } else if (s.status === 'done') {
+                said.textContent = 'Done.';
+                document.getElementById('game-data-date').textContent = 'just now';
+            }
+        }
+        function ask(url, how) {
+            fetch(url, how).then((r) => r.json()).then(show).catch(() => {
+                said.textContent = 'The app did not answer.';
+                btn.disabled = false;
+            });
+        }
+        btn.addEventListener('click', () => ask('/sde_import/update', { method: 'POST' }));
+        // One that is already under way, started here earlier or by the app itself.
+        fetch('/sde_import/status').then((r) => r.json()).then((s) => {
+            if (s.status === 'running') show(s);
+        }).catch(() => {});
+    })();
+</script>
 {% endblock %}

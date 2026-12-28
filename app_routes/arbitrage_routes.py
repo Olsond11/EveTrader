@@ -28,12 +28,13 @@ app.py registers itself in `sys.modules["app"]` before importing any of
 these files (see the comment there), so `import app as _app` here always
 resolves to that one real, shared module object.
 """
-from arbitrage_calculator import ALL_SECURITY_LEVELS
 from arbitrage_calculator import TRADE_HUBS
 from db import get_connection
 from arbitrage_calculator import get_hub_cache_status
 from flask import jsonify
+import hauler_config
 import market_browser
+import market_share
 import market_universe
 from flask import redirect
 from flask import render_template
@@ -60,6 +61,35 @@ def arbitrage_hub_prices(type_id):
         return jsonify({"ok": False, "message": str(exc)}), 502
 
 
+def _all_routes(results_by_hub, origin_hub, by_volume):
+    """
+    (rows, how many were found) -- every hub's routes, both ways, as the one
+    list the page shows: best first, by the measure the scan itself used,
+    and the ones whose sales aren't known after the ones whose are.
+
+    Two things are added to each. Where it goes, because a row on its own no
+    longer sits under a heading that says so. And how long HE would take to
+    sell it: the scan's days_to_sell is how long the whole market would,
+    which is the right limit on how much to bring and a poor answer to "when
+    do I have my ISK back" (2026-12-23, see market_share.py).
+    """
+    shares = market_share.measure()
+    rows, found = [], 0
+    for hub, data in (results_by_hub or {}).items():
+        found += (data.get("outbound_total") or 0) + (data.get("inbound_total") or 0)
+        for way, sell_hub in (("outbound", hub), ("inbound", origin_hub)):
+            for route in data.get(way) or []:
+                share = market_share.share_for(TRADE_HUBS.get(sell_hub), route["type_id"], False, shares)
+                days = route.get("days_to_sell")
+                rows.append({**route, "other_hub": hub, "way": "out" if way == "outbound" else "back",
+                             "days_to_sell": days,
+                             "your_days": market_share.days_to_sell(days, 1, share["share"]),
+                             "share_note": market_share.in_words(share, False)})
+    measure = "profit_per_m3" if by_volume else "net_profit"
+    rows.sort(key=lambda r: (r["days_to_sell"] is not None, r[measure]), reverse=True)
+    return rows, max(found, len(rows))
+
+
 @_app.app.route("/arbitrage")
 def arbitrage():
     all_hubs = list(TRADE_HUBS.keys())
@@ -67,8 +97,8 @@ def arbitrage():
         last_origin_hub = _app.LAST_SCAN_PARAMS["origin_hub"]
         last_cargo_m3 = _app.LAST_SCAN_PARAMS["cargo_m3"]
         last_target_hubs = _app.LAST_SCAN_PARAMS["target_hubs"]
+        last_both_ways = _app.LAST_SCAN_PARAMS["both_ways"]
         last_min_margin_pct = _app.LAST_SCAN_PARAMS["min_profit_margin_pct"]
-        last_security_levels = _app.LAST_SCAN_PARAMS["security_levels"]
         last_min_order_count = _app.LAST_SCAN_PARAMS["min_order_count"]
         last_min_isk_depth = _app.LAST_SCAN_PARAMS["min_isk_depth"]
         last_min_fill_value_isk = _app.LAST_SCAN_PARAMS["min_fill_value_isk"]
@@ -93,6 +123,7 @@ def arbitrage():
         # scan overwrites it. Resetting here, right after this "done" state
         # has been read for the one render that's entitled to show it,
         # means every subsequent load starts from a clean idle bar again.
+        scan_error = _app.SCAN_PROGRESS["message"] if _app.SCAN_PROGRESS["status"] == "error" else None
         if _app.SCAN_PROGRESS["status"] in ("done", "error"):
             _app.SCAN_PROGRESS["status"] = "idle"
             _app.SCAN_PROGRESS["percent"] = 0
@@ -106,10 +137,11 @@ def arbitrage():
             _app.SCAN_PROGRESS["started_at"] = None
             _app.SCAN_PROGRESS["segment_started_at"] = None
             _app.SCAN_PROGRESS["updated_at"] = None
-    # None (no scan run yet this process) -> every hub/security level
+    # None (no scan run yet this process) -> every hub
     # defaults to checked, same as the old always-checked behavior.
+    if last_target_hubs is None:
+        last_origin_hub = _app.get_default_hub()        # his own, until there has been a scan
     selected_target_hubs = last_target_hubs if last_target_hubs is not None else all_hubs
-    selected_security_levels = last_security_levels if last_security_levels is not None else list(ALL_SECURITY_LEVELS)
 
     # Which named liquidity preset (see market_universe.LIQUIDITY_PRESETS)
     # matches the currently-saved raw values, so the dropdown opens on the
@@ -182,18 +214,22 @@ def arbitrage():
             if selected_hold_key:
                 break
 
+    results_by_hub = _app.SCAN_RESULTS
+    routes, routes_found = _all_routes(results_by_hub, last_origin_hub, by_volume=not last_freight_mode)
     return render_template(
         "arbitrage.html",
         active_page="arbitrage",
-        results_by_hub=_app.SCAN_RESULTS,
-        alerts=_app.ALERTS,
+        results_by_hub=results_by_hub,
+        routes=routes,
+        routes_found=routes_found,
+        not_checked=sum(data.get("not_checked") or 0 for data in (results_by_hub or {}).values()),
+        scan_error=scan_error,
         cargo_m3=last_cargo_m3,
         origin_hub=last_origin_hub,
         hub_names=all_hubs,
         all_hubs=all_hubs,
         selected_target_hubs=selected_target_hubs,
-        all_security_levels=["high", "low", "null"],
-        selected_security_levels=selected_security_levels,
+        both_ways=last_both_ways,
         scan_progress=_app.SCAN_PROGRESS,
         min_profit_margin_pct=last_min_margin_pct,
         min_order_count=last_min_order_count,
@@ -211,6 +247,7 @@ def arbitrage():
         selected_hold_category_names_csv=",".join(last_hold_category_names) if last_hold_category_names else "",
         hub_cache_status=get_hub_cache_status(),
         freight_mode=last_freight_mode,
+        hauling_service_m3=hauler_config.get_hauler_rates()["max_cargo_m3"],
         exit_mode=last_exit_mode,
         exit_sell_order=_app.EXIT_SELL_ORDER,
         isk_budget=last_isk_budget,
@@ -239,7 +276,6 @@ def cargo_profiles_add():
 
     if name and cargo_m3 and cargo_m3 > 0:
         conn = get_connection()
-        conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute(
             """
             INSERT INTO cargo_profiles (name, cargo_m3) VALUES (?, ?)
@@ -256,7 +292,6 @@ def cargo_profiles_add():
 @_app.app.route("/cargo-profiles/delete/<int:profile_id>", methods=["POST"])
 def cargo_profiles_delete(profile_id):
     conn = get_connection()
-    conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("DELETE FROM cargo_profiles WHERE id = ?", (profile_id,))
     conn.commit()
     conn.close()
@@ -278,8 +313,9 @@ def arbitrage_status():
             "hub_done": _app.SCAN_PROGRESS["hub_done"],
             "started_at": _app.SCAN_PROGRESS["started_at"],
             "updated_at": _app.SCAN_PROGRESS["updated_at"],
-            "results_by_hub": _app.SCAN_RESULTS,
-            "alerts": _app.ALERTS,
+            # How many hubs there is something to show for. The routes
+            # themselves are on the page: this is asked every second.
+            "hubs_ready": len(_app.SCAN_RESULTS or {}),
         }
     return jsonify(payload)
 
@@ -299,18 +335,11 @@ def arbitrage_scan():
     cargo_m3 = max(1, cargo_m3)
     origin_hub = request.form.get("origin_hub", _app.get_default_hub())
 
-    # Get selected target hubs from form (multi-select or checkboxes)
-    target_hubs_param = request.form.getlist("target_hubs")
-    target_hubs = target_hubs_param if target_hubs_param else list(TRADE_HUBS.keys())
-    # Remove origin hub from targets if present
-    target_hubs = [h for h in target_hubs if h != origin_hub]
-
-    # Same pattern as target_hubs: an empty selection defaults back to
-    # "everything" rather than "nothing", so a checkbox group that didn't
-    # get submitted for any reason fails open (no filtering) instead of
-    # silently hiding every result.
-    security_levels_param = request.form.getlist("security_levels")
-    security_levels = security_levels_param if security_levels_param else list(ALL_SECURITY_LEVELS)
+    # The hubs ticked, the one he is at among them if it is: the scan leaves
+    # that one out, and the page has to open with it still ticked. It came
+    # back unticked, so picking another hub to start from next left Dodixie
+    # out of the comparison without a word (2026-12-26).
+    target_hubs = [hub for hub in TRADE_HUBS if hub in request.form.getlist("target_hubs")] or list(TRADE_HUBS)
 
     try:
         min_profit_margin_pct = float(request.form.get("min_profit_margin_pct", _app.DEFAULT_MIN_PROFIT_MARGIN_PCT))
@@ -379,8 +408,9 @@ def arbitrage_scan():
     max_units_days_of_volume = max(0.0, max_units_days_of_volume)
 
     started = _app.start_background_scan(
-        cargo_m3, origin_hub, target_hubs=target_hubs, min_profit_margin=min_profit_margin,
-        security_levels=security_levels, min_order_count=min_order_count,
+        cargo_m3, origin_hub, target_hubs=target_hubs, both_ways="both_ways" in request.form,
+        min_profit_margin=min_profit_margin,
+        min_order_count=min_order_count,
         min_isk_depth=min_isk_depth, min_fill_value_isk=min_fill_value_isk,
         hold_category_names=hold_category_names, freight_mode=freight_mode,
         exit_mode=exit_mode, isk_budget=isk_budget, max_units_days_of_volume=max_units_days_of_volume,

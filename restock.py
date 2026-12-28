@@ -29,11 +29,17 @@ SALES RATE comes from his own wallet: units sold per day over the last
 anything. Which window was used is reported, because "0.4 a day" from
 two sales and from sixty are very different claims.
 
-LEAD TIME is measured from his own delivered jobs rather than assumed:
-the median real duration of each activity in the chain. A Tech 2 item's
-chain is copy + invent + manufacture, which is days, where the
+LEAD TIME is from starting the first job to collecting the last. A Tech 2
+item's chain is copy + invent + manufacture, which is days, where the
 manufacturing job alone is a couple of hours -- planning against the
-manufacturing step alone would start the restock far too late.
+manufacturing step alone would start the restock far too late. And when he
+builds the Tech 1 item in it himself, that is a job too (2026-12-26): beside
+the copying and inventing, and before the last one. See lead_time_days.
+
+Each job counts for what it takes the character who would run it, at the
+size it would be (industry_calculator.job_time). It was the median of his
+own past jobs until then, which said 6 hours for 50 Ion Blaster Cannon II
+he had never built. That is 12, after 26 for the Tech 1 ones.
 """
 import datetime
 import statistics
@@ -165,6 +171,30 @@ def sales_rate(cur, type_id):
     }
 
 
+def how_fast(cur, type_id):
+    """
+    sales_rate, unless he has sold none for a month because he had none for
+    sale (2026-12-26). That says nothing about how fast it goes. Then it is how
+    fast it went while he had it: from its first sale in the last
+    SALES_FALLBACK_WINDOW_DAYS to its last, over a month at the least, so that
+    one good weekend isn't a rate. "none_for_sale" is the day of that last sale,
+    and otherwise None.
+    """
+    rate = {**sales_rate(cur, type_id), "none_for_sale": None}
+    if rate["is_live"] or rate["sales"] < MIN_SALES_FOR_SHORT_WINDOW or _listed(cur, type_id):
+        return rate
+    first, last = (datetime.date.fromisoformat(day[:10]) for day in cur.execute(
+        "SELECT MIN(date), MAX(date) FROM transactions WHERE type_id = ? AND is_buy = 0 AND date >= ?",
+        (type_id, _cutoff(rate["window_days"]))).fetchone())
+    return {**rate, "per_day": rate["units"] / max(SALES_WINDOW_DAYS, (last - first).days), "none_for_sale": last.isoformat()}
+
+
+def _listed(cur, type_id):
+    """How many he has up for sale."""
+    return cur.execute("SELECT COALESCE(SUM(volume_remain), 0) FROM character_orders "
+                       "WHERE type_id = ? AND is_buy_order = 0", (type_id,)).fetchone()[0]
+
+
 def stock_position(cur, type_id, corp_ids=(), in_flight=0):
     """
     {"on_hand", "listed", "in_flight", "total"} -- everything that could
@@ -181,10 +211,7 @@ def stock_position(cur, type_id, corp_ids=(), in_flight=0):
                     (type_id, *corp_ids))
         on_hand += cur.fetchone()[0] or 0
 
-    cur.execute("SELECT COALESCE(SUM(volume_remain), 0) FROM character_orders "
-                "WHERE type_id = ? AND is_buy_order = 0", (type_id,))
-    listed = cur.fetchone()[0] or 0
-
+    listed = _listed(cur, type_id)
     return {"on_hand": on_hand, "listed": listed, "in_flight": in_flight,
             "total": on_hand + listed + in_flight}
 
@@ -220,25 +247,59 @@ def _activity_days(cur, blueprint_type_id, activity_id, corp_ids=()):
     return statistics.median(durations), True
 
 
+def _days_until(moment):
+    """From now to an ISO date out of ESI, 0 once it has passed."""
+    end = datetime.datetime.strptime(moment[:19], "%Y-%m-%dT%H:%M:%S")
+    return max(0.0, (end - datetime.datetime.utcnow()).total_seconds() / 86400)
+
+
 def lead_time_days(cur, steps, corp_ids=()):
     """
-    How long the whole chain takes, from his own job history.
+    How long the whole chain takes, start to finish.
 
-    `steps` is build_plan.expand_steps' output, so a Tech 2 item sums
-    copy + invent + manufacture. Does NOT model queuing or how many jobs
-    run at once -- it is the time for the chain to run once, which is
-    what "start now or you'll be short" turns on.
+    `steps` is a build_plan item's: copy, invent, manufacture, each after the
+    one before it, and with materials attached the parts he builds himself.
+    A part is waited for by the step it is for (its "parts"), and runs beside
+    whatever else that step is waiting for: a Tech 1 gun can be built while
+    the blueprint for the Tech 2 one is being invented. What is in a job
+    already takes what is left of that job.
+
+    "seconds" on a step is its own time. Without it, because nobody can run
+    it yet or EVE's times aren't here, the median of his past jobs for it.
+    Does NOT model queuing for a slot, or him not being there when one ends:
+    it is the least it can take, which is what "start now or you'll be short"
+    turns on.
+
+    {"days", "all_measured", "breakdown", "part"}. part is what the last job
+    waits for longer than for its blueprint, {"name", "days"}: how much of
+    days is because of it. None when there is no such thing.
     """
-    total, measured_all = 0.0, True
     breakdown = []
+
+    def takes(step):
+        if step.get("runs") == 0 and step.get("running_until"):
+            days, measured = _days_until(step["running_until"]), True
+        elif step.get("seconds") is not None:
+            days, measured = step["seconds"] / 86400, True
+        else:
+            days, measured = _activity_days(cur, step["blueprint_type_id"], step["activity_id"], corp_ids)
+        breakdown.append({"activity_id": step["activity_id"], "days": days, "measured": measured})
+        return days
+
+    def parts_of(step):
+        """(how long until they are there, the name of the last one)"""
+        waits = [(parts_of(part)[0] + takes(part), part["part"]["name"]) for part in step.get("parts") or ()]
+        waits += [(_days_until(part["until"]), part["name"]) for part in step.get("running_parts") or ()]
+        return max(waits, default=(0.0, None))
+
+    done, part = 0.0, None
     for step in steps:
-        days, measured = _activity_days(cur, step["blueprint_type_id"],
-                                        step["activity_id"], corp_ids)
-        total += days
-        measured_all = measured_all and measured
-        breakdown.append({"activity_id": step["activity_id"], "days": days,
-                          "measured": measured})
-    return {"days": total, "all_measured": measured_all, "breakdown": breakdown}
+        if step.get("part"):
+            continue                    # counted with the step it is for
+        there, name = parts_of(step)
+        part = {"name": name, "days": there - done} if there > done else None
+        done = max(done, there) + takes(step)
+    return {"days": done, "all_measured": all(b["measured"] for b in breakdown), "breakdown": breakdown, "part": part}
 
 
 def restock_status(cur, type_id, steps, corp_ids=(), in_flight=0, target_cover_days=None,
@@ -264,10 +325,10 @@ def restock_status(cur, type_id, steps, corp_ids=(), in_flight=0, target_cover_d
     if safety_margin_days is None:
         safety_margin_days = get_safety_margin_days()
 
-    rate = sales_rate(cur, type_id)
+    rate = how_fast(cur, type_id)
     position = stock_position(cur, type_id, corp_ids, in_flight=in_flight)
     lead = lead_time_days(cur, steps, corp_ids) if steps else {
-        "days": 0.0, "all_measured": False, "breakdown": []}
+        "days": 0.0, "all_measured": False, "breakdown": [], "part": None}
 
     per_day = rate["per_day"]
     if per_day <= 0:

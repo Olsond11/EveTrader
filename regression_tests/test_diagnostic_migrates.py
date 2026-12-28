@@ -88,14 +88,18 @@ print("   built a database missing BOTH the column and the table")
 # early enough to matter here.
 stub_dir = Path(tempfile.mkdtemp(prefix="evetrader_stubs_"))
 (stub_dir / "sitecustomize.py").write_text(
-    "import sys\n"
+    # test_support gives itself an empty data folder; this run needs the
+    # stale one below.
+    "import os, sys\n"
+    "data = os.environ['APPDATA']\n"
     f"sys.path.insert(0, {str(HERE)!r})\n"
     f"sys.path.insert(0, {str(APP)!r})\n"
     "try:\n"
     "    import test_support\n"
     "    test_support.install_stubs()\n"
     "except Exception:\n"
-    "    pass\n",
+    "    pass\n"
+    "os.environ['APPDATA'] = data\n",
     encoding="utf-8")
 
 env = dict(os.environ)

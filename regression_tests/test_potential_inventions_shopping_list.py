@@ -128,9 +128,9 @@ assert resp.status_code == 200, resp.status_code
 html = resp.get_data(as_text=True)
 assert 'name="source_item_id" value="8001"' in html
 assert 'name="runs_8001" value="1"' in html  # pre-filled with 1, not final_runs
-assert "Build shopping list from checked rows" in html
+assert "Make shopping list" in html
 assert 'formaction="/production/potential_inventions/shopping_list"' in html
-assert "Apply install cost overrides" in html
+assert "Rank again with my costs" in html
 print("OK: GET /production?activity=potential_inventions renders the checkbox column, Shop-for input defaulting to 1, and both submit buttons")
 
 # --- 7. Route: POST with no rows checked shows the same error as Opportunities' version ---
@@ -155,13 +155,15 @@ assert "5 attempts" in html2
 # the shopping-list panel itself -- it's fine if "Widget Parts" appears
 # elsewhere on the page (the underlying table's Manufacturing cost column
 # text doesn't name materials), but the materials table must not have a row for it.
-shopping_list_start = html2.index("Shopping list")
-assert "Widget Parts" not in html2[shopping_list_start:]
+assert "Widget Parts" not in html2[html2.index('id="view-list"'):]
 print("OK: POST with a checked row renders a clean invention-only shopping list -- no manufacturing materials, no batch/chance summary table")
 
-# --- 9. Route: the underlying Potential Inventions table still re-renders under the shopping list ---
-assert "What you could invent from BPOs you already own" in html2
-print("OK: the Potential Inventions table itself still re-renders beneath the new shopping list")
+# --- 9. Route: the table is still there to go back to, as it was left ---
+table = html2[html2.index('id="view-table"'):]
+row = table[table.index('name="source_item_id" value="8001"'):][:400]
+assert " checked" in row, row
+assert 'name="runs_8001" value="5"' in table
+print("OK: the table is still there behind the list, with the row ticked and its 5 attempts")
 
 print()
 print("ALL POTENTIAL-INVENTIONS SHOPPING LIST CASES PASSED")

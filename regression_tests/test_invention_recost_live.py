@@ -17,7 +17,7 @@ with nothing to indicate it. The endpoint reuses the same scan the
 table was rendered from, and returns PRE-FORMATTED strings so even the
 number formatting isn't duplicated.
 """
-import sys, types, tempfile, json, time
+import re, sys, types, tempfile, json, time
 
 import test_support
 test_support.install_stubs()
@@ -98,13 +98,19 @@ base = client.post("/production/potential_inventions/recost",
                    json={"type_id": BPO_TYPE, "install_cost": "", "hub": "Jita"})
 assert base.status_code == 200, (base.status_code, base.get_data(as_text=True))
 estimate = base.get_json()
-assert estimate["is_override"] is False, estimate
+assert estimate["override_tag"] == "", estimate
 
 bumped = client.post("/production/potential_inventions/recost",
                      json={"type_id": BPO_TYPE, "install_cost": "9000000", "hub": "Jita"})
 assert bumped.status_code == 200, bumped.get_data(as_text=True)
 high = bumped.get_json()
-assert high["is_override"] is True, high
+assert high["override_tag"] == " (yours)", high
+# Everything the endpoint sends has a cell to go in, and every cell a figure:
+# the script fills in whatever is tagged, so a name changed on one side only
+# leaves an old number on the row.
+tagged = set(re.findall(r'data-pi="(\w+)"', page))
+sent = {k for k in high if not k.endswith(("_good", "_before_fees"))}
+assert tagged == sent, (tagged - sent, sent - tagged)
 print(f"   estimated invention cost {estimate['invention_cost']}")
 print(f"   with a 9,000,000 override  {high['invention_cost']}")
 
@@ -154,7 +160,7 @@ st.peek_full_hub_caches = lambda: None
 r = client.post("/production/potential_inventions/recost",
                 json={"type_id": BPO_TYPE, "install_cost": "1", "hub": "Jita"})
 assert r.status_code == 503, (r.status_code, r.get_data(as_text=True))
-assert "cold" in r.get_json()["error"], r.get_json()
+assert "Prices need loading again" in r.get_json()["error"], r.get_json()
 print("   a cold market cache is reported, not rendered as zeros")
 
 print("")

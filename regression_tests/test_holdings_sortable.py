@@ -93,7 +93,7 @@ st.get_hub_cache_status = lambda: {"has_data": False, "seconds_remaining": 0}
 import app as flaskapp
 flaskapp.get_or_refresh_character_data = lambda *a, **k: None
 import app_routes.report_and_holdings as rh
-rh.get_order_statuses = lambda: []
+rh.known_order_statuses = lambda: []
 
 from werkzeug.serving import make_server
 PORT = 5853
@@ -108,7 +108,7 @@ from playwright.sync_api import sync_playwright
 ITEM, QTY, AVG_COST, VALUE, BREAKEVEN = 0, 1, 2, 3, 4
 ACTION_COLUMN = 6
 
-HOLDINGS_TABLE = "table[data-sortable]"
+HOLDINGS_TABLE = "#holdings-table"
 
 
 def column_text(page, table_selector, column_index):
@@ -133,48 +133,37 @@ with sync_playwright() as p:
     print("Which tables opt in")
     print("=" * 72)
 
+    # Each list is a tab of its own since 2026-12-22.
     tables = page.eval_on_selector_all(
-        "table",
-        """tables => tables.map(t => ({
-               heading: (() => {
-                   // The heading now carries an info-icon button (the "i"
-                   // tooltip trigger). It is part of the widget, not part of
-                   // the section's name -- strip it before reading the title,
-                   // or every heading reads "Current Holdings i".
-                   const h = (t.closest('.panel') || document.body).querySelector('h1,h2').cloneNode(true);
-                   h.querySelectorAll('.info-wrap').forEach(n => n.remove());
-                   return h.textContent.replace(/\s+/g, ' ').trim();
-               })(),
+        ".pane",
+        """panes => panes.map(p => { const t = p.querySelector('table'); return {
+               pane: p.id.replace('pane-', ''),
                sortable: t.hasAttribute('data-sortable'),
                wiredHeaders: t.querySelectorAll('th.sortable').length,
-               totalsRows: t.querySelectorAll('tr.totals').length,
-           }))""",
+           }; })""",
     )
     for t in tables:
-        print(f"   {t['heading']:<34} sortable={str(t['sortable']):<5} "
-              f"wired headers={t['wiredHeaders']}  totals rows={t['totalsRows']}")
+        print(f"   {t['pane']:<10} sortable={str(t['sortable']):<5} wired headers={t['wiredHeaders']}")
 
-    by_heading = {t["heading"]: t for t in tables}
-    assert by_heading["Current Holdings"]["sortable"], "Current Holdings is not marked data-sortable"
-    assert by_heading["Personal Holdings (Not For Sale)"]["sortable"], (
-        "Personal Holdings didn't get sorting -- it has the same columns as Current Holdings "
-        "directly below it, so sorting one and not the other reads as broken."
-    )
-    profit = by_heading["Profit by Item"]
-    assert not profit["sortable"] and profit["totalsRows"] > 0, (
-        f"Profit by Item carries {profit['totalsRows']} tr.totals footer rows and must stay "
-        f"un-sortable until those are explicitly pinned; got sortable={profit['sortable']}."
-    )
-    assert by_heading["Current Holdings"]["wiredHeaders"] == 6, (
+    by_pane = {t["pane"]: t for t in tables}
+    assert all(t["sortable"] for t in tables), (
+        "every list on the Overview sorts; one that doesn't reads as broken", tables)
+    # Profit by Item used to end in seven summary rows that sorting would
+    # have shuffled in among the items. They are below the table now.
+    assert "Total (after broker fees)" not in page.inner_text("#profit-table"), (
+        "a totals row is back in a table that sorts")
+    assert "Total (after broker fees)" in page.text_content(".adds-up")
+    assert by_pane["holdings"]["wiredHeaders"] == 6, (
         f"expected 6 clickable headers (the 7th is the blank action column), got "
-        f"{by_heading['Current Holdings']['wiredHeaders']}"
+        f"{by_pane['holdings']['wiredHeaders']}"
     )
+    page.click("[data-pane=holdings]")
     action_is_sortable = page.eval_on_selector(
         HOLDINGS_TABLE,
         "t => t.rows[0].querySelectorAll('th')[6].classList.contains('sortable')",
     )
     assert not action_is_sortable, "the blank action column header was made clickable"
-    print("OK: both Holdings tables wired, Profit by Item left alone, action column inert")
+    print("OK: every list wired, totals kept out of the sort, action column inert")
 
     print("=" * 72)
     print("Numbers sort numerically, biggest first")
@@ -190,16 +179,16 @@ with sync_playwright() as p:
 
     page.click(f"{HOLDINGS_TABLE} th:nth-child(4)")
     got = column_text(page, HOLDINGS_TABLE, VALUE)
-    assert got == ["7,000.00", "2,000.00", "500.00", "90.00"], (
+    assert got == ["7,000", "2,000", "500", "90"], (
         f"first click on Value should put the biggest holding on top; got {got}. "
-        f"Sorted as text it would be ['2,000.00', '500.00', '7,000.00', '90.00'] -- "
+        f"Sorted as text it would be ['2,000', '500', '7,000', '90'] -- "
         f"check the thousands separators are stripped before comparing."
     )
     print(f"   Value, 1st click: {got}")
 
     page.click(f"{HOLDINGS_TABLE} th:nth-child(4)")
     got = column_text(page, HOLDINGS_TABLE, VALUE)
-    assert got == ["90.00", "500.00", "2,000.00", "7,000.00"], f"second click should reverse; got {got}"
+    assert got == ["90", "500", "2,000", "7,000"], f"second click should reverse; got {got}"
     print(f"   Value, 2nd click: {got}")
 
     arrow = page.eval_on_selector(f"{HOLDINGS_TABLE} th:nth-child(4)", "th => th.className + '|' + th.getAttribute('aria-sort')")
@@ -210,7 +199,7 @@ with sync_playwright() as p:
 
     page.click(f"{HOLDINGS_TABLE} th:nth-child(2)")
     got = column_text(page, HOLDINGS_TABLE, QTY)
-    assert got == ["1000", "200", "50", "9"], (
+    assert got == ["1,000", "200", "50", "9"], (
         f"Qty should sort numerically biggest-first; got {got} (as text it would be "
         f"['9', '50', '200', '1000'] reversed, i.e. ['9', '50', '200', '1000'] -> lexical order)"
     )
@@ -242,20 +231,17 @@ with sync_playwright() as p:
     print("The two tables sort independently, and headers work from the keyboard")
     print("=" * 72)
 
-    personal_tables = page.locator("table[data-sortable]")
-    assert personal_tables.count() == 2, f"expected 2 sortable tables, found {personal_tables.count()}"
-
     before = column_text(page, HOLDINGS_TABLE, ITEM)
-    page.eval_on_selector_all(
-        "table[data-sortable]",
-        """tables => { const th = tables[1].rows[0].querySelectorAll('th')[0];
+    page.eval_on_selector(
+        "#pane-personal table",
+        """table => { const th = table.rows[0].querySelectorAll('th')[0];
                        th.focus();
                        th.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true})); }""",
     )
     page.wait_for_timeout(50)
-    second = page.eval_on_selector_all(
-        "table[data-sortable]",
-        """tables => Array.from(tables[1].rows).slice(1).map(r => r.children[0].textContent.trim())""",
+    second = page.eval_on_selector(
+        "#pane-personal table",
+        """table => Array.from(table.rows).slice(1).map(r => r.children[0].textContent.trim())""",
     )
     assert second == ["Avatar", "Zealot"], (
         f"Enter on the Personal Holdings Item header should sort it A-Z; got {second}"

@@ -61,7 +61,7 @@ print("OK: get_invention_job still returns None for a no-recipe blueprint with n
 # --- Control: real-recipe blueprint (item_id=2) + decryptor selected must
 # still work normally (the decryptor line must still be included when
 # there IS a real recipe -- this fix must not break the normal case).
-ic.price_materials = lambda requirements, hub_name, hub_caches=None, character_id=None: (
+ic.price_materials = lambda requirements, hub_name, **kw: (
     [{"type_id": r["type_id"], "name": "x", "line_cost": 10.0} for r in requirements],
     sum(10.0 for r in requirements),
 )

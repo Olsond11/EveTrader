@@ -86,7 +86,7 @@ print("=" * 72)
 print("Priced just under the best ask, and not capped by the buy book")
 print("=" * 72)
 
-expected_price = 1400.0 * (1 - ac.SELL_ORDER_UNDERCUT_FRACTION)
+expected_price = 1399.0         # one price step under 1,400
 assert abs(listed["sell_unit_price"] - expected_price) < 1e-9, (
     f"listed at {listed['sell_unit_price']}, expected a touch under the 1,400 best ask ({expected_price})"
 )
@@ -165,7 +165,7 @@ import market_history
 VOLUMES = {34: 50.0, 35: 0.5, 36: 0.0}
 
 
-def fake_history(region_id, type_id, days=30):
+def fake_history(region_id, type_id, days=30, max_age=None):
     if type_id == 37:
         raise RuntimeError("ESI hiccup")
     if type_id not in VOLUMES or VOLUMES[type_id] <= 0:
@@ -181,7 +181,7 @@ ac.market_history = market_history
 ladder_entry = {"sell": [{"price": 100.0, "volume_remain": 5, "location_id": JITA},
                          {"price": 1000.0, "volume_remain": 500, "location_id": JITA}],
                 "buy": []}
-dest_entry = {"sell": [{"price": 4000.0, "volume_remain": 50, "location_id": DODIXIE}],
+dest_entry = {"sell": [{"price": 1900.0, "volume_remain": 50, "location_id": DODIXIE}],
               "buy": [{"price": 10.0, "volume_remain": 500, "location_id": DODIXIE}]}
 origin_cache = {t: ladder_entry for t in (34, 35, 36, 37)}
 destination_cache = {t: dest_entry for t in (34, 35, 36, 37)}
@@ -279,12 +279,10 @@ flaskapp.LAST_SCAN_PARAMS["exit_mode"] = ac.EXIT_SELL_ORDER
 html = client.get("/arbitrage").get_data(as_text=True)
 for control in ('name="exit_mode"', 'name="isk_budget"', 'name="max_units_days_of_volume"'):
     assert control in html, f"the scan form is missing {control}"
-# Matched on the header's own tooltip text rather than the bare label:
-# the live-progress JS builds its own copy of this table and carries both
-# labels as literal strings in its source, so a plain substring search
-# finds them whatever mode the page is in and would assert nothing.
+# Matched on the header's own tooltip text rather than the bare label,
+# which the explanations on the page use too.
 ISK_IN_HEADER = 'title="What this trade ties up'
-DAYS_HEADER = 'title="How long the whole position'
+DAYS_HEADER = 'title="How long it would take you to sell all of it'
 
 assert ISK_IN_HEADER in html, (
     "the results table doesn't show what a trade costs. capital_required was computed on every row and "
@@ -292,7 +290,12 @@ assert ISK_IN_HEADER in html, (
     "the list with nothing saying so."
 )
 assert DAYS_HEADER in html, "a sell-order exit has to show how long the position would take to clear"
-assert "48,200,000" in html and "2.4" in html, "the new columns rendered headers but not values"
+assert "48,200,000" in html, "the new columns rendered headers but not values"
+# 2.4 days for the whole market to take it. Nothing is known here about how
+# much of the market is his, so it is the guess, a fifth: twelve days, and the
+# few hours before the first one goes.
+assert '<td data-sort="12.250" title="2,000.0 trade in that region in a day, and 20% of what trades is a guess' in html, (
+    "Days to sell is how long it would take HIM, not everyone selling there")
 print("   sell-order exit: controls present, ISK In and Days to Sell both rendered")
 
 flaskapp.LAST_SCAN_PARAMS["exit_mode"] = ac.EXIT_INSTANT

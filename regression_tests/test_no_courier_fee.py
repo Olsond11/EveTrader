@@ -174,15 +174,15 @@ print("5. The page says so too, where the figure is shown")
 print("=" * 72)
 # A caveat in a docstring protects the next developer. The person
 # reading the saving needs it on screen.
-page = open("../templates/production.html", encoding="utf-8").read()
+page = open("../templates/_production_macros.html", encoding="utf-8").read()
 assert "total_hauler_fee" not in page, (
     "the template still reads a fee total that no longer exists")
 assert "Est. hauler fee" not in page, "an orphaned fee column header survives"
-assert "transport not costed" in page, (
+saving = page[page.index('id="list-cheapest"'):]
+saving = saving[:saving.index("</p>")]
+assert "Transport is not costed" in saving, (
     "the shopping list shows a cheapest-hub saving without saying transport "
     "is not in it")
-assert "Transport is not costed" in page, (
-    "the explanatory note is missing from the shopping list")
 print("   template has no fee figures, and states transport is excluded")
 
 settings_page = open("../templates/settings.html", encoding="utf-8").read()

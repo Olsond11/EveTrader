@@ -153,7 +153,7 @@ print("2. The saving is paid price less the bid plus one tick")
 print("=" * 72)
 
 bulk = rows["Bulk Part"]
-expected_target = 1_000.0 + station_trading.MIN_ORDER_INCREMENT
+expected_target = 1_001.0       # the next price up that EVE accepts
 assert abs(bulk["target_price"] - expected_target) < 1e-9, bulk
 assert abs(bulk["saving_per_unit"] - (1_100.0 - expected_target)) < 1e-9, bulk
 assert abs(bulk["window_saving"] - bulk["saving_per_unit"] * 300_000) < 0.01, bulk

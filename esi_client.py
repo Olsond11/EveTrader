@@ -1,3 +1,6 @@
+import collections
+import contextlib
+import threading
 import time
 
 import requests
@@ -26,7 +29,13 @@ BASE_URL = "https://esi.evetech.net/latest"
 # (report.get_total_broker_fees, matching.get_tax_totals_by_date,
 # arbitrage_calculator's fee totals), so widening this cannot contaminate
 # any existing fee or tax number.
-RELEVANT_REF_TYPES = {"transaction_tax", "brokers_fee", "lp_store"}
+#
+# "market_provider_tax" (2026-12-23) is the SCC's 0.5% on an order in a
+# player structure. There the brokers_fee entry is the owner's share alone:
+# his were exactly 0.300% of the order at a structure called "0.3%", until
+# the owner raised it. The SCC's share was thrown away here, so his fees
+# came out too low. report.BROKER_FEES_SQL counts both.
+RELEVANT_REF_TYPES = {"transaction_tax", "brokers_fee", "lp_store", "market_provider_tax"}
 
 # requests has NO default timeout -- a call with none can block forever if
 # ESI accepts the TCP connection but never responds (a slow/hanging
@@ -39,6 +48,54 @@ RELEVANT_REF_TYPES = {"transaction_tax", "brokers_fee", "lp_store"}
 # remote-command calls) had the exact same gap. Every requests.get/post
 # call below now passes a timeout; this constant is the shared default.
 ESI_REQUEST_TIMEOUT = 15
+
+
+# One request that fails for a reason that has nothing to do with this app
+# (an ESI server error, a dropped connection, a slow reply) is asked again
+# once. These calls run in long chains -- every page of the wallet
+# journal, then six characters' assets -- where one 504 used to lose the
+# whole step until the next refresh.
+_SERVER_TROUBLE = {500, 502, 503, 504}
+RETRY_PAUSE_SECONDS = 1.0
+
+# url -> when ESI said it may be asked again. Until then the answer can
+# only be another refusal: on 2026-12-18 the wallet journal was asked for
+# and refused eleven times in forty minutes.
+_REFUSED_UNTIL = {}
+RETRY_AFTER_FALLBACK_SECONDS = 60.0
+
+
+class EsiRateLimited(requests.exceptions.RequestException):
+    """ESI has asked for a pause and it isn't over. Nothing was requested."""
+
+
+def _send(method, url, **kwargs):
+    waiting = _REFUSED_UNTIL.get(url, 0) - time.time()
+    if waiting > 0:
+        raise EsiRateLimited(
+            f"ESI asked for a {waiting:.0f}s pause on {url}; not asked again yet")
+    for attempt in (1, 2):
+        try:
+            # Looked up on `requests` each time, not bound once: the test
+            # suite replaces requests.get to keep itself off the network.
+            resp = getattr(requests, method)(url, **kwargs)
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            if attempt == 2:
+                raise
+        else:
+            if resp.status_code == 429:
+                try:
+                    pause = float(resp.headers.get("Retry-After"))
+                except (TypeError, ValueError):
+                    pause = RETRY_AFTER_FALLBACK_SECONDS
+                _REFUSED_UNTIL[url] = time.time() + pause
+            if resp.status_code not in _SERVER_TROUBLE or attempt == 2:
+                return resp
+        time.sleep(RETRY_PAUSE_SECONDS)
+
+
+def _get(url, **kwargs):
+    return _send("get", url, **kwargs)
 
 
 def get_headers(token):
@@ -77,7 +134,7 @@ def fetch_all_pages(url, token, extra_params=None):
         params = {"page": page}
         if extra_params:
             params.update(extra_params)
-        resp = requests.get(url, headers=headers, params=params, timeout=ESI_REQUEST_TIMEOUT)
+        resp = _get(url, headers=headers, params=params, timeout=ESI_REQUEST_TIMEOUT)
         resp.raise_for_status()
         results.extend(resp.json())
         total_pages = int(resp.headers.get("X-Pages", 1))
@@ -123,7 +180,7 @@ def fetch_wallet_transactions(character_id, token):
     # anywhere close to this many batches).
     for _ in range(2000):
         params = {"from_id": from_id} if from_id is not None else {}
-        resp = requests.get(url, headers=headers, params=params, timeout=ESI_REQUEST_TIMEOUT)
+        resp = _get(url, headers=headers, params=params, timeout=ESI_REQUEST_TIMEOUT)
         resp.raise_for_status()
         batch = resp.json()
         if not batch:
@@ -155,45 +212,49 @@ def fetch_wallet_journal(character_id, token):
 
 def store_transactions(transactions):
     conn = get_connection()
-    cur = conn.cursor()
-    for t in transactions:
-        cur.execute("""
-            INSERT OR IGNORE INTO transactions
-            (transaction_id, date, type_id, quantity, unit_price, is_buy, location_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            t["transaction_id"], t["date"], t["type_id"],
-            t["quantity"], t["unit_price"], int(t["is_buy"]), t["location_id"]
-        ))
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        for t in transactions:
+            cur.execute("""
+                INSERT OR IGNORE INTO transactions
+                (transaction_id, date, type_id, quantity, unit_price, is_buy, location_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                t["transaction_id"], t["date"], t["type_id"],
+                t["quantity"], t["unit_price"], int(t["is_buy"]), t["location_id"]
+            ))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def store_journal_entries(journal):
     conn = get_connection()
-    cur = conn.cursor()
-    for j in journal:
-        if j["ref_type"] not in RELEVANT_REF_TYPES:
-            continue
-        cur.execute("""
-            INSERT OR IGNORE INTO journal_entries
-            (journal_id, date, ref_type, amount, context_id, description)
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            j["id"], j["date"], j["ref_type"], j["amount"], j.get("context_id"),
-            # Stored from 2026-09-26 for lp_store's sake: the journal entry
-            # carries no type_id, so its free-text description is the only
-            # field that hints at WHAT an LP purchase actually bought. Kept
-            # for every ref_type rather than just lp_store, since it costs
-            # nothing and the column has to exist either way. Rows written
-            # before this stay NULL -- there's no way to backfill a field
-            # that was never stored, though a later sync re-fetches the
-            # whole journal and INSERT OR IGNORE means those rows keep
-            # their NULL rather than being updated.
-            j.get("description"),
-        ))
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        for j in journal:
+            if j["ref_type"] not in RELEVANT_REF_TYPES:
+                continue
+            cur.execute("""
+                INSERT OR IGNORE INTO journal_entries
+                (journal_id, date, ref_type, amount, context_id, description)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (
+                j["id"], j["date"], j["ref_type"], j["amount"], j.get("context_id"),
+                # Stored from 2026-09-26 for lp_store's sake: the journal entry
+                # carries no type_id, so its free-text description is the only
+                # field that hints at WHAT an LP purchase actually bought. Kept
+                # for every ref_type rather than just lp_store, since it costs
+                # nothing and the column has to exist either way. Rows written
+                # before this stay NULL -- there's no way to backfill a field
+                # that was never stored, though a later sync re-fetches the
+                # whole journal and INSERT OR IGNORE means those rows keep
+                # their NULL rather than being updated.
+                j.get("description"),
+            ))
+        conn.commit()
+    finally:
+        conn.close()
 
 def open_market_details(type_id, token):
     """
@@ -274,7 +335,7 @@ def fetch_item_names(type_ids):
                if i not in _UNRESOLVABLE_TYPE_IDS]
 
     def fetch(batch):
-        resp = requests.post(url, json=batch, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+        resp = _send("post", url, json=batch, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
         if resp.status_code in (400, 404):
             if len(batch) == 1:
                 unresolved.append(batch[0])
@@ -302,18 +363,48 @@ def fetch_item_names(type_ids):
     return results
 
 
+def unnamed_type_ids(type_ids):
+    """
+    The type_ids this app has no name for yet -- the only ones worth
+    passing to fetch_item_names, since store_items keeps the name it has.
+
+    Every sync used to ask ESI for the names of everything it touched:
+    every item in every hangar, for six characters and the corporation,
+    every five minutes, and then discard all of it. That was also a reason
+    to fail. On 2026-12-20 and 21 a /universe/names/ outage stopped
+    skills, assets and blueprints from updating, none of which needed it.
+    """
+    wanted = set(type_ids)
+    if not wanted:
+        return wanted
+    conn = get_connection()
+    try:
+        ids = list(wanted)
+        for i in range(0, len(ids), 900):
+            chunk = ids[i:i + 900]
+            wanted.difference_update(row[0] for row in conn.execute(
+                f"SELECT type_id FROM items WHERE type_id IN "
+                f"({','.join('?' * len(chunk))}) AND name NOT LIKE 'type_id %'",
+                chunk))
+    finally:
+        conn.close()
+    return wanted
+
+
 def store_items(names_data):
     conn = get_connection()
-    cur = conn.cursor()
-    for entry in names_data:
-        if entry["category"] != "inventory_type":
-            continue  # /universe/names/ can return other categories if IDs overlap
-        cur.execute("""
-            INSERT OR IGNORE INTO items (type_id, name)
-            VALUES (?, ?)
-        """, (entry["id"], entry["name"]))
-    conn.commit()
-    conn.close()
+    try:
+        conn.executemany("""
+            INSERT INTO items (type_id, name) VALUES (?, ?)
+            ON CONFLICT(type_id) DO UPDATE SET name = excluded.name
+            -- Only ever replaces the "type_id 12345" stand-in, never a name.
+            WHERE items.name LIKE 'type_id %'
+        """, [(entry["id"], entry["name"]) for entry in names_data
+              # /universe/names/ can return other categories if IDs overlap
+              if entry["category"] == "inventory_type"])
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def fetch_type_ids_by_exact_name(names):
@@ -363,7 +454,7 @@ def fetch_type_ids_by_exact_name(names):
 def fetch_character_skills(character_id, token):
     """Needs esi-skills.read_skills.v1. Returns {skills: [...], total_sp, ...}."""
     url = f"{BASE_URL}/characters/{character_id}/skills/"
-    resp = requests.get(url, headers=get_headers(token), timeout=ESI_REQUEST_TIMEOUT)
+    resp = _get(url, headers=get_headers(token), timeout=ESI_REQUEST_TIMEOUT)
     resp.raise_for_status()
     return resp.json()
 
@@ -387,36 +478,38 @@ def store_character_skills(character_id, skills_data):
     Same reasoning applies to every other store_* function in this file.
     """
     conn = get_connection()
-    cur = conn.cursor()
-    skills = skills_data.get("skills", [])
+    try:
+        cur = conn.cursor()
+        skills = skills_data.get("skills", [])
 
-    current_ids = {s["skill_id"] for s in skills}
-    cur.execute("SELECT skill_type_id FROM character_skills WHERE character_id = ?", (character_id,))
-    existing_ids = {row[0] for row in cur.fetchall()}
-    for stale_id in existing_ids - current_ids:
-        # A skill can't actually be untrained in EVE, but handle it anyway
-        # for symmetry with every other sync function in this app (and in
-        # case a respec or a data correction ever removes one).
-        cur.execute(
-            "DELETE FROM character_skills WHERE character_id = ? AND skill_type_id = ?",
-            (character_id, stale_id),
-        )
+        current_ids = {s["skill_id"] for s in skills}
+        cur.execute("SELECT skill_type_id FROM character_skills WHERE character_id = ?", (character_id,))
+        existing_ids = {row[0] for row in cur.fetchall()}
+        for stale_id in existing_ids - current_ids:
+            # A skill can't actually be untrained in EVE, but handle it anyway
+            # for symmetry with every other sync function in this app (and in
+            # case a respec or a data correction ever removes one).
+            cur.execute(
+                "DELETE FROM character_skills WHERE character_id = ? AND skill_type_id = ?",
+                (character_id, stale_id),
+            )
 
-    for s in skills:
-        cur.execute("""
-            INSERT INTO character_skills
-            (character_id, skill_type_id, trained_skill_level, skillpoints_in_skill, active_skill_level)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(character_id, skill_type_id) DO UPDATE SET
-                trained_skill_level = excluded.trained_skill_level,
-                skillpoints_in_skill = excluded.skillpoints_in_skill,
-                active_skill_level = excluded.active_skill_level
-        """, (
-            character_id, s["skill_id"], s["trained_skill_level"], s["skillpoints_in_skill"],
-            s.get("active_skill_level"),
-        ))
-    conn.commit()
-    conn.close()
+        for s in skills:
+            cur.execute("""
+                INSERT INTO character_skills
+                (character_id, skill_type_id, trained_skill_level, skillpoints_in_skill, active_skill_level)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(character_id, skill_type_id) DO UPDATE SET
+                    trained_skill_level = excluded.trained_skill_level,
+                    skillpoints_in_skill = excluded.skillpoints_in_skill,
+                    active_skill_level = excluded.active_skill_level
+            """, (
+                character_id, s["skill_id"], s["trained_skill_level"], s["skillpoints_in_skill"],
+                s.get("active_skill_level"),
+            ))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def fetch_character_blueprints(character_id, token):
@@ -441,36 +534,38 @@ def store_character_blueprints(character_id, blueprints_data):
     each row alongside every other field.
     """
     conn = get_connection()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    current_ids = {b["item_id"] for b in blueprints_data}
-    cur.execute("SELECT item_id FROM character_blueprints WHERE character_id = ?", (character_id,))
-    existing_ids = {row[0] for row in cur.fetchall()}
-    for stale_id in existing_ids - current_ids:
-        cur.execute(
-            "DELETE FROM character_blueprints WHERE character_id = ? AND item_id = ?",
-            (character_id, stale_id),
-        )
+        current_ids = {b["item_id"] for b in blueprints_data}
+        cur.execute("SELECT item_id FROM character_blueprints WHERE character_id = ?", (character_id,))
+        existing_ids = {row[0] for row in cur.fetchall()}
+        for stale_id in existing_ids - current_ids:
+            cur.execute(
+                "DELETE FROM character_blueprints WHERE character_id = ? AND item_id = ?",
+                (character_id, stale_id),
+            )
 
-    for b in blueprints_data:
-        cur.execute("""
-            INSERT INTO character_blueprints
-            (item_id, character_id, type_id, location_id, quantity, material_efficiency, time_efficiency, runs)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(item_id) DO UPDATE SET
-                character_id = excluded.character_id,
-                type_id = excluded.type_id,
-                location_id = excluded.location_id,
-                quantity = excluded.quantity,
-                material_efficiency = excluded.material_efficiency,
-                time_efficiency = excluded.time_efficiency,
-                runs = excluded.runs
-        """, (
-            b["item_id"], character_id, b["type_id"], b["location_id"], b["quantity"],
-            b["material_efficiency"], b["time_efficiency"], b.get("runs"),
-        ))
-    conn.commit()
-    conn.close()
+        for b in blueprints_data:
+            cur.execute("""
+                INSERT INTO character_blueprints
+                (item_id, character_id, type_id, location_id, quantity, material_efficiency, time_efficiency, runs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(item_id) DO UPDATE SET
+                    character_id = excluded.character_id,
+                    type_id = excluded.type_id,
+                    location_id = excluded.location_id,
+                    quantity = excluded.quantity,
+                    material_efficiency = excluded.material_efficiency,
+                    time_efficiency = excluded.time_efficiency,
+                    runs = excluded.runs
+            """, (
+                b["item_id"], character_id, b["type_id"], b["location_id"], b["quantity"],
+                b["material_efficiency"], b["time_efficiency"], b.get("runs"),
+            ))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def fetch_character_contracts(character_id, token):
@@ -507,7 +602,7 @@ def fetch_contract_items(character_id, contract_id, token):
     404 as "nothing here" instead of a failure.
     """
     url = f"{BASE_URL}/characters/{character_id}/contracts/{contract_id}/items/"
-    resp = requests.get(url, headers=get_headers(token),
+    resp = _get(url, headers=get_headers(token),
                         timeout=ESI_REQUEST_TIMEOUT)
     if resp.status_code == 404:
         return []
@@ -660,7 +755,7 @@ def store_contract_items(contract_id, items_data):
 def fetch_character_industry_jobs(character_id, token, include_completed=False):
     """Needs esi-industry.read_character_jobs.v1."""
     url = f"{BASE_URL}/characters/{character_id}/industry/jobs/"
-    resp = requests.get(
+    resp = _get(
         url, headers=get_headers(token),
         params={"include_completed": include_completed},
         timeout=ESI_REQUEST_TIMEOUT,
@@ -682,41 +777,44 @@ def store_character_industry_jobs(character_id, jobs_data):
     characters), so the ON CONFLICT target is unchanged.
     """
     conn = get_connection()
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    current_ids = {j["job_id"] for j in jobs_data}
-    cur.execute("SELECT job_id FROM character_industry_jobs WHERE character_id = ?", (character_id,))
-    existing_ids = {row[0] for row in cur.fetchall()}
-    for stale_id in existing_ids - current_ids:
-        cur.execute(
-            "DELETE FROM character_industry_jobs WHERE character_id = ? AND job_id = ?",
-            (character_id, stale_id),
-        )
+        current_ids = {j["job_id"] for j in jobs_data}
+        cur.execute("SELECT job_id FROM character_industry_jobs WHERE character_id = ?", (character_id,))
+        existing_ids = {row[0] for row in cur.fetchall()}
+        for stale_id in existing_ids - current_ids:
+            cur.execute(
+                "DELETE FROM character_industry_jobs WHERE character_id = ? AND job_id = ?",
+                (character_id, stale_id),
+            )
 
-    for j in jobs_data:
-        cur.execute("""
-            INSERT INTO character_industry_jobs
-            (job_id, character_id, activity_id, blueprint_type_id, blueprint_id, product_type_id, runs, status, start_date, end_date, facility_id, cost)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(job_id) DO UPDATE SET
-                character_id = excluded.character_id,
-                activity_id = excluded.activity_id,
-                blueprint_type_id = excluded.blueprint_type_id,
-                blueprint_id = excluded.blueprint_id,
-                product_type_id = excluded.product_type_id,
-                runs = excluded.runs,
-                status = excluded.status,
-                start_date = excluded.start_date,
-                end_date = excluded.end_date,
-                facility_id = excluded.facility_id,
-                cost = excluded.cost
-        """, (
-            j["job_id"], character_id, j["activity_id"], j["blueprint_type_id"], j.get("blueprint_id"), j.get("product_type_id"),
-            j["runs"], j["status"], j["start_date"], j["end_date"],
-            j.get("facility_id"), j.get("cost"),
-        ))
-    conn.commit()
-    conn.close()
+        for j in jobs_data:
+            cur.execute("""
+                INSERT INTO character_industry_jobs
+                (job_id, character_id, activity_id, blueprint_type_id, blueprint_id, product_type_id, runs, status, start_date, end_date, facility_id, cost, completed_date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    character_id = excluded.character_id,
+                    activity_id = excluded.activity_id,
+                    blueprint_type_id = excluded.blueprint_type_id,
+                    blueprint_id = excluded.blueprint_id,
+                    product_type_id = excluded.product_type_id,
+                    runs = excluded.runs,
+                    status = excluded.status,
+                    start_date = excluded.start_date,
+                    end_date = excluded.end_date,
+                    facility_id = excluded.facility_id,
+                    cost = excluded.cost,
+                    completed_date = excluded.completed_date
+            """, (
+                j["job_id"], character_id, j["activity_id"], j["blueprint_type_id"], j.get("blueprint_id"), j.get("product_type_id"),
+                j["runs"], j["status"], j["start_date"], j["end_date"],
+                j.get("facility_id"), j.get("cost"), j.get("completed_date"),
+            ))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def fetch_character_assets(character_id, token):
@@ -832,7 +930,7 @@ def fetch_character_corporation_id(character_id):
     an error -- a missing corp is a quiet no-op, not a crash).
     """
     url = f"{BASE_URL}/characters/{character_id}/"
-    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+    resp = _get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     resp.raise_for_status()
     return resp.json().get("corporation_id")
 
@@ -844,7 +942,7 @@ def fetch_corporation_info(corporation_id):
     fetch_character_corporation_id above.
     """
     url = f"{BASE_URL}/corporations/{corporation_id}/"
-    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+    resp = _get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     resp.raise_for_status()
     return resp.json()
 
@@ -1112,8 +1210,9 @@ def store_corporation_industry_jobs(corporation_id, jobs_data):
             cur.execute("""
                 INSERT INTO corporation_industry_jobs
                 (job_id, corporation_id, installer_id, activity_id, blueprint_type_id, blueprint_id,
-                 product_type_id, runs, status, start_date, end_date, facility_id, cost)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 product_type_id, runs, status, start_date, end_date, facility_id, cost,
+                 completed_date)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(job_id) DO UPDATE SET
                     corporation_id = excluded.corporation_id,
                     installer_id = excluded.installer_id,
@@ -1126,12 +1225,13 @@ def store_corporation_industry_jobs(corporation_id, jobs_data):
                     start_date = excluded.start_date,
                     end_date = excluded.end_date,
                     facility_id = excluded.facility_id,
-                    cost = excluded.cost
+                    cost = excluded.cost,
+                    completed_date = excluded.completed_date
             """, (
                 j["job_id"], corporation_id, j.get("installer_id"), j["activity_id"],
                 j["blueprint_type_id"], j.get("blueprint_id"), j.get("product_type_id"),
                 j["runs"], j["status"], j["start_date"], j["end_date"],
-                j.get("facility_id"), j.get("cost"),
+                j.get("facility_id"), j.get("cost"), j.get("completed_date"),
             ))
         # Stamp the jobs endpoint's freshness inside the same transaction
         # as the rows it just wrote, exactly as the asset and blueprint
@@ -1149,7 +1249,7 @@ def fetch_industry_cost_indices():
     Used to estimate job install cost; does NOT need any new scope.
     """
     url = f"{BASE_URL}/industry/systems/"
-    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+    resp = _get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     resp.raise_for_status()
     return resp.json()
 
@@ -1166,7 +1266,7 @@ def fetch_market_prices():
     (eve-industry.org) while building that feature.
     """
     url = f"{BASE_URL}/markets/prices/"
-    resp = requests.get(url, timeout=20, headers=app_identity.request_headers())
+    resp = _get(url, timeout=20, headers=app_identity.request_headers())
     resp.raise_for_status()
     return resp.json()
 
@@ -1190,7 +1290,7 @@ def fetch_loyalty_store_offers(corporation_id):
     fills that gap from elsewhere.
     """
     url = f"{BASE_URL}/loyalty/stores/{corporation_id}/offers/"
-    resp = requests.get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+    resp = _get(url, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     resp.raise_for_status()
     return resp.json()
 
@@ -1258,7 +1358,7 @@ def fetch_all_pages_public(url, params=None):
         query = {"page": page}
         if params:
             query.update(params)
-        resp = requests.get(url, params=query, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
+        resp = _get(url, params=query, timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
         # BEFORE raise_for_status, so an error response's budget headers
         # are recorded too. Those are the ones that matter: a stream of
         # 404s is exactly how the budget gets spent, and reading the
@@ -1297,7 +1397,7 @@ def resolve_universe_ids(names):
 
 def fetch_universe_system(system_id):
     """One solar system: name, constellation, security, its stations. PUBLIC."""
-    resp = requests.get(f"{BASE_URL}/universe/systems/{system_id}/",
+    resp = _get(f"{BASE_URL}/universe/systems/{system_id}/",
                         timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     note_error_budget(resp)
     resp.raise_for_status()
@@ -1306,7 +1406,7 @@ def fetch_universe_system(system_id):
 
 def fetch_universe_constellation(constellation_id):
     """One constellation, which is the only thing that names its REGION. PUBLIC."""
-    resp = requests.get(f"{BASE_URL}/universe/constellations/{constellation_id}/",
+    resp = _get(f"{BASE_URL}/universe/constellations/{constellation_id}/",
                         timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     note_error_budget(resp)
     resp.raise_for_status()
@@ -1315,7 +1415,7 @@ def fetch_universe_constellation(constellation_id):
 
 def fetch_universe_station(station_id):
     """One NPC station: name, system, owner. PUBLIC."""
-    resp = requests.get(f"{BASE_URL}/universe/stations/{station_id}/",
+    resp = _get(f"{BASE_URL}/universe/stations/{station_id}/",
                         timeout=ESI_REQUEST_TIMEOUT, headers=app_identity.request_headers())
     note_error_budget(resp)
     resp.raise_for_status()
@@ -1358,6 +1458,58 @@ def fetch_public_contract_items(contract_id):
     return fetch_all_pages_public(url)
 
 
+# MARKET HISTORY HAS ITS OWN, MUCH TIGHTER LIMIT: 100 requests a minute per
+# IP address, whatever the region (developers.eveonline.com, ESI rate
+# limiting, "Monolith Rate Limits"). Past it ESI answers 429 with none of
+# the usual headers.
+#
+# Until 2026-12-22 nothing here knew that. A Station Trading scan asks about
+# 200 items as fast as it can, so on a cold cache the second hundred were
+# refused, and a refusal was read as "this item doesn't sell".
+HISTORY_REQUESTS_PER_MINUTE = 90
+_HISTORY_LOCK = threading.Lock()
+_HISTORY_SENT = collections.deque()         # when each recent one went out
+_HISTORY_PAUSED_UNTIL = [0.0]
+
+# How long a caller will stand in line for its turn. A page is being waited
+# for by a person; a scan has a progress message and says so (see
+# willing_to_wait).
+HISTORY_PATIENCE_SECONDS = 15
+_PATIENCE = threading.local()
+
+
+@contextlib.contextmanager
+def willing_to_wait(seconds=900):
+    """For work in the background: queue for market history, however long it takes."""
+    before = getattr(_PATIENCE, "seconds", None)
+    _PATIENCE.seconds = seconds
+    try:
+        yield
+    finally:
+        _PATIENCE.seconds = before
+
+
+def _wait_for_history_turn():
+    patience = getattr(_PATIENCE, "seconds", None)
+    give_up_at = time.monotonic() + (HISTORY_PATIENCE_SECONDS if patience is None else patience)
+    while True:
+        with _HISTORY_LOCK:
+            now = time.monotonic()
+            while _HISTORY_SENT and now - _HISTORY_SENT[0] >= 60:
+                _HISTORY_SENT.popleft()
+            wait = _HISTORY_PAUSED_UNTIL[0] - now
+            if len(_HISTORY_SENT) >= HISTORY_REQUESTS_PER_MINUTE:
+                wait = max(wait, 60 - (now - _HISTORY_SENT[0]))
+            if wait <= 0:
+                _HISTORY_SENT.append(now)
+                return
+        if now + wait > give_up_at:
+            raise EsiRateLimited(
+                f"ESI allows 100 market-history lookups a minute and they are used up; "
+                f"the next one is in {wait:.0f}s")
+        time.sleep(wait)
+
+
 def fetch_market_history(region_id, type_id, timeout=15):
     """
     Public, no auth needed. Daily aggregated trade history for one item in
@@ -1373,9 +1525,16 @@ def fetch_market_history(region_id, type_id, timeout=15):
     filter.
     """
     url = f"{BASE_URL}/markets/{region_id}/history/"
-    resp = requests.get(url, params={"type_id": type_id}, timeout=timeout, headers=app_identity.request_headers())
+    _wait_for_history_turn()
+    resp = _get(url, params={"type_id": type_id}, timeout=timeout, headers=app_identity.request_headers())
     if resp.status_code == 404:
         return []
+    if resp.status_code == 429:
+        # Something else on this connection is using it up too. A minute is
+        # what the limit is measured over.
+        with _HISTORY_LOCK:
+            _HISTORY_PAUSED_UNTIL[0] = time.monotonic() + 60
+        _REFUSED_UNTIL.pop(url, None)       # every region, so counted above
     resp.raise_for_status()
     return resp.json()
 

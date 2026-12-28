@@ -84,7 +84,8 @@ def _install(blueprint_type_id, runs, system_id, *a, **k):
 pricing.estimate_install_cost = _install
 build_economics.estimate_install_cost = _install
 build_economics.get_invention_amortization = lambda *a, **k: None   # T1 item
-pricing.get_sell_fee_rate = lambda location_id=None: (0.10, 0.075, 0.025, "test")
+fee_asked_for = set()
+pricing.get_sell_fee_rate = lambda location_id=None: fee_asked_for.add(location_id) or (0.10, 0.075, 0.025, "test")
 build_economics._pricing.get_sell_fee_rate = pricing.get_sell_fee_rate
 
 
@@ -242,6 +243,10 @@ print(f"   \"{unlisted['reason']}\"")
 cold = economics(hubs=None)
 assert cold["priced"] is False and cold["reason"], cold
 print(f"   cold cache -> \"{cold['reason']}\"")
+
+import market_universe
+assert fee_asked_for == {market_universe.HUB_STATIONS["Jita"]}, (
+    "every sale here is at Jita, so it is Jita's broker fee", fee_asked_for)
 
 print()
 print("ALL CASES PASSED")

@@ -65,7 +65,7 @@ conn.execute("INSERT INTO stations (location_id, name, system_id, is_structure) 
 now = time.time()
 conn.execute("INSERT INTO characters (character_id, name, is_primary, is_active, added_at, corporation_id) "
              "VALUES (1001, 'Pilot Alpha', 1, 1, ?, ?)", (now, CORP))
-conn.execute("INSERT INTO corporations (corporation_id, name, ticker, fetched_at) VALUES (?, 'CidCo', 'CID', ?)", (CORP, now))
+conn.execute("INSERT INTO corporations (corporation_id, name, ticker, fetched_at) VALUES (?, 'Test Corp', 'CID', ?)", (CORP, now))
 conn.execute("INSERT INTO sde_blueprint_products (blueprint_type_id, activity_id, product_type_id, quantity, probability) "
              "VALUES (100, 1, 300, ?, NULL)", (UNITS_PER_RUN,))
 conn.execute("INSERT INTO sde_blueprint_materials (blueprint_type_id, activity_id, material_type_id, quantity) "
@@ -176,6 +176,7 @@ def sqlite3_error():
     return sqlite3.OperationalError("database is locked")
 
 flaskapp.get_or_refresh_character_data = exploding_refresh
+cd.top_up_sales_figures = lambda: None      # asks EVE, after each tick
 flaskapp._CHARACTER_DATA_CACHE_TTL_SECONDS = 0.01
 
 import threading
@@ -198,7 +199,7 @@ import sqlite3
 blueprints_called = []
 flaskapp.fetch_item_names = lambda ids: []
 flaskapp.store_items = lambda names: None
-flaskapp.fetch_corporation_info = lambda cid: {"name": "CidCo", "ticker": "CID"}
+flaskapp.fetch_corporation_info = lambda cid: {"name": "Test Corp", "ticker": "CID"}
 # Default stub for the jobs endpoint so the unexercised path doesn't call
 # CCP for real (2026-10-30 audit). The section further down that replaces
 # this with a failing fetch, on purpose, still does so.

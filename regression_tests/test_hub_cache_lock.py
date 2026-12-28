@@ -14,7 +14,7 @@ build_calls = {"count": 0}
 def slow_build_all_hub_caches(allowed_type_ids=None):
     build_calls["count"] += 1
     time.sleep(0.2)  # simulate a real multi-hub ESI fetch taking a while
-    return {"Jita": {}}
+    return {hub: {} for hub in ac.TRADE_HUBS}
 
 ac.market_universe.build_allowed_type_ids = lambda: set()
 ac.market_universe.ensure_item_volumes_cached = lambda allowed: None

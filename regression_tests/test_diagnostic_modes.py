@@ -115,15 +115,14 @@ market_history.ensure_history_synced = lambda region_id, type_id, force=False: N
 JITA_REGION = 10000002
 station_trading._verify_hub_station = lambda hub_name: None
 station_trading.HUB_STATIONS = dict(station_trading.HUB_STATIONS, Jita=JITA)
-station_trading.get_or_build_full_hub_caches = lambda force_refresh=False: {"Jita": None}
-station_trading._station_orders = lambda hub_cache, location_id: {
+station_trading.orders_at = lambda hub_name: {
     ITEM: {"buy": [{"price": 100.0, "location_id": JITA}] * 3,
            "sell": [{"price": 130.0, "location_id": JITA}] * 3},
 }
 station_trading._add_item_names = lambda rows: [
     r.update({"name": "Widget II"}) for r in rows]
 import arbitrage_calculator
-arbitrage_calculator.get_effective_fee_components = lambda: (0.075, 0.025, "test")
+arbitrage_calculator.get_effective_fee_components = lambda location_id=None: (0.075, 0.025, "test")
 
 _hist_conn = db.get_connection()
 for _day in range(30):

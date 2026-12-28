@@ -93,7 +93,7 @@ assert row["final_me"] == 2
 assert row["final_te"] == 4
 
 expected_material_cost_invention = 1 * 6000.0
-expected_eiv_invention = 1 * 1 * 5000.0
+expected_eiv_invention = 1 * 0.02 * 10 * 1000.0      # 2% of what the T2 item is made of
 expected_install_invention = expected_eiv_invention * (0.02 + 0.0025 + 0.04)
 expected_cost_per_success = (expected_material_cost_invention + expected_install_invention) / 0.34
 assert abs(row["invention_cost"] - expected_cost_per_success) < 0.01, (row["invention_cost"], expected_cost_per_success)
@@ -114,7 +114,7 @@ assert abs(row["total_build_cost"] - expected_total_build_cost) < 0.01, (row["to
 
 assert row["total_units_produced"] == 10  # 1 unit/run * 10 runs
 expected_revenue = 10 * 50000.0
-assert abs(row["total_revenue"] - expected_revenue) < 0.01
+assert abs(row["revenue"] - expected_revenue) < 0.01
 
 expected_margin = expected_revenue - expected_total_build_cost
 assert abs(row["margin"] - expected_margin) < 0.01

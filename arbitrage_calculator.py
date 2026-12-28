@@ -1,21 +1,21 @@
 import db
 from db import get_connection, get_primary_character_id, get_setting, set_setting
-from esi_client import BASE_URL
 from undercut_check import get_item_name
-import requests
+import re
 import sqlite3
 import threading
 import time
+import requests
+
+import esi_client
 import hauler_config
 import market_history
 import market_universe
+import price_tick
 
 # Single source of truth for hub->region mapping now lives in market_universe;
 # reuse it here instead of keeping a second copy in sync.
 TRADE_HUBS = market_universe.HUBS
-# Same for the security-level labels the scan filter accepts -- re-exported
-# here so app.py doesn't need its own import of market_universe just for this.
-ALL_SECURITY_LEVELS = market_universe.ALL_SECURITY_LEVELS
 
 # Was 50. That's how many results per hub pair/direction actually reach
 # the browser -- results are ranked by profit_per_m3 and truncated to
@@ -78,13 +78,17 @@ EXIT_MODES = (EXIT_INSTANT, EXIT_SELL_ORDER)
 # made this page look like it had nothing to offer.
 DEFAULT_EXIT_MODE = EXIT_SELL_ORDER
 
-# How far under the destination's best ask to assume you list. A token
-# amount: being top of book is what gets you filled, and the gap between
-# "best ask" and "a hair under best ask" is noise next to the thing that
-# actually decides the outcome -- whether somebody undercuts you back
-# before your order fills. That risk isn't priced here (it can't be);
-# days_to_sell is the honest proxy for it.
-SELL_ORDER_UNDERCUT_FRACTION = 0.001
+# Past this, a price at one hub against the price at another is a typo or a
+# joke rather than a margin. Station Trading's rule, applied to hauling.
+MAX_SANE_PRICE_RATIO = 20
+
+# How many items a scan may ask ESI for the sales history of, for each hub and
+# each way. It answers 100 of those a minute, so this is most of what a scan
+# with nothing stored spends its time on: every hub, both ways, is 240 of
+# them, close to three minutes on 2026-12-25. A scan of one or two hubs asks
+# for more, as many as one minute's worth allows, because those need no
+# waiting for. See cap_to_daily_volume.
+HISTORY_LOOKUPS_EACH_WAY = 20
 
 # HOW MUCH THE FAR END CAN ACTUALLY ABSORB (the maintainer, 2026-10-05: "It appears
 # to be asking me to buy large amounts of very slow selling items").
@@ -153,8 +157,8 @@ _HUB_CACHE = {"expires_at": 0.0, "data": None}
 _HUB_CACHE_GENERATION = 0
 
 # {route_cache_key: results_by_hub} -- see scan_hub_against_all's docstring
-# for what's in a key and why this is always populated for every OTHER
-# hub as a target, not just whatever target_hubs a given call asked for.
+# for what's in a key. It holds the hubs that have been compared so far, and
+# another is added to them when it is asked for.
 # Cleared below every time _HUB_CACHE_GENERATION is bumped, since a new
 # order-book snapshot invalidates every route computed from the old one.
 _ROUTE_RESULTS_CACHE = {}
@@ -166,10 +170,11 @@ _ROUTE_RESULTS_CACHE = {}
 _HUB_CACHE_LOCK = threading.Lock()
 
 
-def get_or_build_hub_caches(force_refresh=False, top_n=DEFAULT_TOP_N):
+def get_or_build_hub_caches(hubs=None):
     """
-    Returns the shared, TTL-cached hub order-book snapshot, rebuilding it
-    from ESI if it's missing, expired, or force_refresh is set.
+    Returns the TTL-cached hub order-book snapshot, rebuilding it from ESI if
+    it's missing, expired, or has no orders for one of `hubs` (every hub, if
+    it isn't said). It can hold more hubs than were asked for, never fewer.
 
     Double-checked locking: the common case (cache already warm) reads
     _HUB_CACHE without ever touching _HUB_CACHE_LOCK, so a warm cache hit
@@ -191,8 +196,13 @@ def get_or_build_hub_caches(force_refresh=False, top_n=DEFAULT_TOP_N):
     again themselves.
     """
     global _HUB_CACHE_GENERATION
-    now = time.time()
-    if not force_refresh and _HUB_CACHE["data"] is not None and now < _HUB_CACHE["expires_at"]:
+    wanted = list(TRADE_HUBS) if hubs is None else list(hubs)
+
+    def good_enough():
+        data = _HUB_CACHE["data"]
+        return data is not None and time.time() < _HUB_CACHE["expires_at"] and all(hub in data for hub in wanted)
+
+    if good_enough():
         return _HUB_CACHE["data"]
 
     with _HUB_CACHE_LOCK:
@@ -200,8 +210,7 @@ def get_or_build_hub_caches(force_refresh=False, top_n=DEFAULT_TOP_N):
         # rebuilt (or be mid-rebuild, in which case this blocks on the
         # lock and then finds fresh data waiting) while this thread was
         # queued to acquire it.
-        now = time.time()
-        if not force_refresh and _HUB_CACHE["data"] is not None and now < _HUB_CACHE["expires_at"]:
+        if good_enough():
             return _HUB_CACHE["data"]
 
         allowed = market_universe.build_allowed_type_ids()
@@ -211,9 +220,25 @@ def get_or_build_hub_caches(force_refresh=False, top_n=DEFAULT_TOP_N):
         # mid-scan (see market_universe.ensure_item_volumes_cached for why
         # that fallback was the real source of "scans take forever").
         market_universe.ensure_item_volumes_cached(allowed)
-        hub_caches = market_universe.build_all_hub_caches(allowed_type_ids=allowed)
+        # The SAME scan Station Trading and Opportunities use, narrowed to
+        # the categories worth hauling, not one of our own. ESI has no way
+        # to ask for some categories, so the two were always the same
+        # thousand requests: opening both pages inside five minutes spent
+        # 4,160 of the 12,000 tokens there are, and held it all twice.
+        import station_trading      # lazy: it imports this module
+        loaded, expires_at = station_trading.get_or_build_hubs(wanted)
+        # And to the hub's own trade station. What EVE hands out is a region:
+        # "sell in Dodixie" could be one step under a lone seller six jumps
+        # away, in low-sec. At Dodixie the cheapest one is somewhere else for
+        # a third of all items (2026-12-26). Station Trading's Quick haul is
+        # for what the stations nearby have.
+        hub_caches = {hub: station_trading._station_orders(
+                          {type_id: entry for type_id, entry in cache.items() if type_id in allowed},
+                          market_universe.HUB_STATIONS[hub])
+                      for hub, cache in loaded.items()}
         _HUB_CACHE["data"] = hub_caches
-        _HUB_CACHE["expires_at"] = now + HUB_CACHE_TTL_SECONDS
+        # Expires with the data it is a view of, not five minutes from now.
+        _HUB_CACHE["expires_at"] = expires_at
         _HUB_CACHE_GENERATION += 1
         _ROUTE_RESULTS_CACHE.clear()
         return hub_caches
@@ -240,6 +265,9 @@ def get_hub_cache_status():
         "has_data": has_data,
         "expires_at": expires_at,
         "seconds_remaining": seconds_remaining,
+        # Since the oldest of the hubs in it arrived. The page has had a
+        # place for this and was never given it.
+        "age_seconds": max(0.0, time.time() - (expires_at - HUB_CACHE_TTL_SECONDS)) if has_data else None,
         "ttl_seconds": HUB_CACHE_TTL_SECONDS,
     }
 
@@ -447,47 +475,170 @@ def relist_fee(old_value, new_value, broker_rate, relist_discount):
     return max(fee, MIN_BROKER_FEE_ISK)
 
 
+# "0.3%", "0,3 %", ".5%" -- but not the "00%" of "100%".
+_PERCENT = re.compile(r"(?<![\d.,])(\d{0,2}[.,]\d{1,3}|\d{1,2})\s*%(?!\s*(?:off|discount|cheaper|below))", re.I)
+_ABOUT_JOBS = re.compile(r"repro|refin|react|research|invent|copy|manufactur", re.I)
+_ABOUT_MARKET = re.compile(r"market|trad(?:e|ing)|broker", re.I)
+
+
+def broker_rate_in_name(name):
+    """
+    The owner's broker rate, as a fraction, if the structure's name gives
+    one. None if it doesn't.
+
+    The maintainer, 2026-12-23: "If a structure says it's fee you should assume that
+    is correct, but leave me the option to change it if needed". EVE tells
+    apps no owner's rate, but owners advertise a low one, and he trades out
+    of "Botane - Cheapest Market BE SMART 0.3%".
+
+    Not every percentage is this one. Real names that say something else,
+    or could: "Perimeter - repro rig 1%TAX" is what refining costs there,
+    so a name about jobs that never mentions a market is left alone. So is
+    one with two different figures, and one above MAX_BROKER_FEE_RATE:
+    nobody advertises that.
+    """
+    name = name or ""
+    if _ABOUT_JOBS.search(name) and not _ABOUT_MARKET.search(name):
+        return None
+    said = {float(figure.replace(",", ".")) for figure in _PERCENT.findall(name)}
+    if len(said) != 1:
+        return None
+    rate = said.pop() / 100.0
+    return rate if rate <= MAX_BROKER_FEE_RATE else None
+
+
+# How many of the latest charges at a station to look at.
+CHARGES_LOOKED_AT = 10
+
+
+def note_charged_broker_rates():
+    """
+    Works out the broker rate EVE really charged at each station there is an
+    order at, and remembers it. Returns {location_id: (rate, when)}.
+
+    The maintainer, 2026-12-23, told that he pays 1.15% at Dodixie where the app said
+    1.5%: "Yes, please correct those". The skills only give 3% less 0.3 a
+    level. Standings take more off, differently at every corporation's
+    stations, and the app can't see them. What it can see is the fee: ESI
+    sets an order's "issued" to the second it was placed or repriced, and
+    the brokers_fee entry has that same second (report._attributed_broker_fees).
+
+        placed    fee = rate x price x units
+        repriced  fee = rate x (rise + (1 - relist discount) x price) x units
+
+    ONE CHARGE PROVES NOTHING. An order that had partly sold before the app
+    first saw it reads too high, and one repriced before then reads too low.
+    So a rate has to come out of at least two of the last few charges, and
+    the one most of them agree on wins, the newest if it is a tie. On his
+    own log that gives the exact figure (1.1497%, 0.4%) through all of it.
+
+    In a player structure the brokers_fee entry is the OWNER'S share alone.
+    Botane - Cheapest Market BE SMART 0.3% charged exactly 0.300% through
+    August 2026 and exactly 0.400% from September 1st. The SCC surcharge is
+    an entry of its own (see esi_client.RELEVANT_REF_TYPES).
+    """
+    discount, discount_source = get_relist_discount()
+    conn = get_connection()
+    charges = conn.execute(
+        """
+        SELECT o.location_id, l.new_issued, l.old_issued, l.old_price, l.new_price,
+               l.old_volume_remain, l.new_volume_remain, ABS(j.amount)
+        FROM order_change_log l
+        JOIN character_orders o ON o.order_id = l.order_id
+        JOIN journal_entries j ON j.ref_type = 'brokers_fee' AND j.date = l.new_issued
+        WHERE o.location_id IS NOT NULL AND l.new_price > 0 AND l.new_volume_remain > 0
+          AND (l.old_issued IS NULL OR l.old_issued != l.new_issued)
+        ORDER BY l.new_issued DESC
+        """).fetchall()
+    conn.close()
+
+    readings = {}
+    for place, when, placed_before, old_price, price, old_units, units, fee in charges:
+        if fee <= MIN_BROKER_FEE_ISK:
+            continue        # the least EVE charges, whatever the rate
+        if placed_before is None:
+            charged_on = price * units
+        elif old_price and old_units == units and discount_source == "skills":
+            charged_on = (max(0.0, price - old_price) + (1 - discount) * price) * units
+        else:
+            continue
+        rate = fee / charged_on
+        lowest, highest = ((0.0, MAX_BROKER_FEE_RATE) if place >= market_universe.STRUCTURE_ID_THRESHOLD
+                           else (_BROKER_FEE_FLOOR, get_default_broker_fee_rate()))
+        found = readings.setdefault(place, [])
+        if lowest <= rate <= highest and len(found) < CHARGES_LOOKED_AT:
+            found.append((rate, when))
+
+    rates = {}
+    for place, found in readings.items():
+        agree = [sum(abs(rate - other) <= rate * 0.002 for other, _when in found) for rate, _when in found]
+        if agree and max(agree) >= 2:
+            rate, when = found[agree.index(max(agree))]
+            rates[place] = (round(rate, 6), when)
+    db.set_charged_broker_rates(rates)
+    return rates
+
+
 def get_broker_fee_rate_for(location_id=None, skill_broker_rate=None):
     """
     ({"rate", "source", "owner_rate", "surcharge"}) -- the broker fee
     actually charged for placing an order AT THIS VENUE.
+
+    `source` says who says so: "typed" (Settings), "charged" (EVE did, last
+    time), "name" (the structure's own name) or "skills". That is also the
+    order they are believed in. What he was charged beats what a name says:
+    Botane went from 0.3% to 0.4% with 0.3% still in the name.
 
     WHY VENUE MATTERS, and why one global rate was wrong (the maintainer,
     2026-10-21, after the fee audit): EVE charges the fee two different
     ways.
 
       * NPC STATION -- 3% less 0.3 percentage points per level of Broker
-        Relations, less standings. That's what get_skill_based_fee_
-        components computes, and it needs no configuration.
+        Relations, less standings. get_skill_based_fee_components computes
+        it without the standings; a charge has them in it. Nothing to type.
 
       * UPWELL STRUCTURE -- the owner posts a rate and **Broker Relations
         does not apply at all**, with a fixed 0.5% SCC surcharge added.
-        None of it is in ESI, so the owner's rate has to be configured.
+        ESI doesn't give the owner's rate.
 
     The maintainer buys out of a structure advertising 0.3%: his real fee there is
     0.8%, where the skill-derived NPC rate would say roughly 1.5%. Using
     the NPC number everywhere overstated his cost -- the safe direction
     for profit, but it hides trades that are genuinely worth doing.
 
-    location_id None, or a venue with nothing configured, falls back to
-    the skill-derived rate, which is right for every NPC station and the
-    honest default for a structure nobody has told us about.
+    location_id None, or a venue nothing is known about, falls back to the
+    skill-derived rate: a little high for an NPC station, and the honest
+    default for a structure nobody has told us about.
     """
     if skill_broker_rate is None:
         _tax, skill_broker_rate, _source = get_effective_fee_components()
+    unknown = {"rate": skill_broker_rate, "source": "skills", "owner_rate": None, "surcharge": 0.0}
+    if location_id is None:
+        return unknown
 
-    if location_id is not None:
-        venue = db.get_market_venue(location_id)
-        if venue is not None:
-            owner_rate = max(0.0, venue["broker_fee_rate"])
-            return {
-                "rate": owner_rate + SCC_BROKER_SURCHARGE,
-                "source": "venue",
-                "owner_rate": owner_rate,
-                "surcharge": SCC_BROKER_SURCHARGE,
-            }
-    return {"rate": skill_broker_rate, "source": "skills", "owner_rate": None,
-            "surcharge": 0.0}
+    if location_id < market_universe.STRUCTURE_ID_THRESHOLD:
+        charged = db.get_charged_broker_rate(location_id)
+        return unknown if charged is None else dict(unknown, rate=charged, source="charged")
+
+    typed = db.get_market_venue(location_id)
+    if typed is not None:
+        owner_rate, source = max(0.0, typed["broker_fee_rate"]), "typed"
+    else:
+        owner_rate, source = owner_rate_without_typing(location_id)
+    if owner_rate is None:
+        return unknown
+    return {"rate": owner_rate + SCC_BROKER_SURCHARGE, "source": source,
+            "owner_rate": owner_rate, "surcharge": SCC_BROKER_SURCHARGE}
+
+
+def owner_rate_without_typing(location_id):
+    """(rate, source) for a player structure, going by what EVE charged there
+    or else its name. (None, None) if neither says."""
+    charged = db.get_charged_broker_rate(location_id)
+    if charged is not None:
+        return charged, "charged"
+    in_name = broker_rate_in_name(market_universe.known_structure_name(location_id))
+    return (None, None) if in_name is None else (in_name, "name")
 
 
 def get_skill_based_fee_components():
@@ -586,7 +737,20 @@ def get_skill_based_fee_components():
     return min(tax_rate, MAX_SALES_TAX_RATE), min(broker_rate, MAX_BROKER_FEE_RATE)
 
 
-def get_effective_fee_components():
+def get_effective_fee_components(location_id=None):
+    """
+    (sales_tax_rate, broker_fee_rate, source) for an order at this station.
+
+    Only the broker half depends on where: see get_broker_fee_rate_for,
+    whose `source` is passed on when it knows better than the skills. With
+    no location it is what the skills give.
+    """
+    sales_tax_rate, broker_rate, source = _fee_components_anywhere()
+    there = get_broker_fee_rate_for(location_id, skill_broker_rate=broker_rate)
+    return sales_tax_rate, there["rate"], source if there["source"] == "skills" else there["source"]
+
+
+def _fee_components_anywhere():
     """
     Sales tax and broker fee rates, split apart (station trading needs
     them separately -- broker fee is paid per ORDER placed, twice for
@@ -732,15 +896,22 @@ def _execute_with_retry(conn, sql, params, max_attempts=5):
             time.sleep(0.5 * (attempt + 1))  # 0.5s, 1s, 1.5s, 2s...
 
 
+# type_id -> m3, read from the items table in one go. A scan asks for one of
+# these per candidate per direction, tens of thousands in all, and each used
+# to be a query on a connection of its own. Volumes don't change.
+_VOLUMES = {}
+
+
 def get_item_volume(type_id):
+    volume = _VOLUMES.get(type_id)
+    if volume is not None:
+        return volume
     conn = get_connection()
-    conn.execute("PRAGMA busy_timeout = 5000")  # wait up to 5s for a brief lock instead of failing immediately
-    cur = conn.cursor()
-    cur.execute("SELECT volume FROM items WHERE type_id = ?", (type_id,))
-    row = cur.fetchone()
+    _VOLUMES.update(conn.execute("SELECT type_id, volume FROM items WHERE volume IS NOT NULL"))
     conn.close()
-    if row and row[0] is not None:
-        return row[0]
+    volume = _VOLUMES.get(type_id)
+    if volume is not None:
+        return volume
 
     # Cache miss -- fall back to a per-item ESI call and store it for next
     # time. With thousands of items now in play (vs. the old watchlist),
@@ -748,14 +919,20 @@ def get_item_volume(type_id):
     # item, then never again for that item. If a full pre-scan run feels
     # slow the first time, this is the place to consider batch-populating
     # volumes ahead of time instead of on-demand.
-    url = f"{BASE_URL}/universe/types/{type_id}/"
-    resp = requests.get(url)
-    resp.raise_for_status()
-    data = resp.json()
+    #
+    # None if that fails too: one item left out of a scan, where it used to
+    # be the end of the scan.
+    if not market_universe._due_for_lookup("volume", [type_id]):
+        return None
+    try:
+        data = market_universe._fetch_type_info(type_id)
+    except requests.exceptions.RequestException:
+        market_universe._lookup_failed("volume", type_id)
+        return None
     volume = data.get("packaged_volume", data.get("volume"))
+    _VOLUMES[type_id] = volume
 
     conn = get_connection()
-    conn.execute("PRAGMA busy_timeout = 5000")
     _execute_with_retry(
         conn, "UPDATE items SET volume = ? WHERE type_id = ?", (volume, type_id)
     )
@@ -822,6 +999,14 @@ def units_within_budget(orders, max_units, isk_budget):
     return units
 
 
+def _refuses(order, units):
+    """
+    True if a buy order won't take a sale this small. Selling is the only
+    side it applies to: ESI gives sell orders a minimum of 1.
+    """
+    return units < min(order.get("min_volume") or 1, order["volume_remain"])
+
+
 def accumulate_sell_revenue(orders, max_units):
     units_sold = 0
     total_revenue = 0.0
@@ -829,6 +1014,8 @@ def accumulate_sell_revenue(orders, max_units):
         if units_sold >= max_units:
             break
         take = min(o["volume_remain"], max_units - units_sold)
+        if _refuses(o, take):
+            continue
         total_revenue += take * o["price"]
         units_sold += take
     return units_sold, total_revenue
@@ -852,6 +1039,8 @@ def primary_fill_location(orders, max_units):
         if units_taken >= max_units:
             break
         take = min(o["volume_remain"], max_units - units_taken)
+        if _refuses(o, take):
+            continue
         location_units[o["location_id"]] = location_units.get(o["location_id"], 0) + take
         units_taken += take
     if not location_units:
@@ -859,7 +1048,7 @@ def primary_fill_location(orders, max_units):
     return max(location_units.items(), key=lambda kv: kv[1])[0]
 
 
-def calculate_arbitrage_from_cache(type_id, sell_orders, buy_orders, cargo_m3, fee_rate, min_profit_margin=MIN_PROFIT_MARGIN, min_fill_value_isk=MIN_FILL_VALUE_ISK, freight_mode=False, dest_sell_orders=None, exit_mode=EXIT_INSTANT, broker_fee_rate=0.0, isk_budget=None, max_units_override=None):
+def calculate_arbitrage_from_cache(type_id, sell_orders, buy_orders, cargo_m3, fee_rate, min_profit_margin=MIN_PROFIT_MARGIN, min_fill_value_isk=MIN_FILL_VALUE_ISK, freight_mode=False, dest_sell_orders=None, exit_mode=EXIT_INSTANT, broker_fee_rate=0.0, isk_budget=None, max_units_override=None, max_sell_price=None):
     """
     Same math as before, but sell_orders/buy_orders are passed in from the
     already-fetched market_universe hub cache instead of being pulled from
@@ -949,11 +1138,23 @@ def calculate_arbitrage_from_cache(type_id, sell_orders, buy_orders, cargo_m3, f
         best_ask = dest_sell_orders[0]["price"]
         if best_ask <= 0:
             return None
-        sell_unit_price = best_ask * (1 - SELL_ORDER_UNDERCUT_FRACTION)
+        sell_unit_price = price_tick.next_below(best_ask)
+        if max_sell_price is not None:
+            sell_unit_price = min(sell_unit_price, max_sell_price)
+        if sell_unit_price <= 0:
+            return None
+        if best_ask / max(sell_orders[0]["price"], 0.01) > MAX_SANE_PRICE_RATIO:
+            return None         # a joke or a typo, not a price
         actual_units = units_available_to_buy
     else:
-        units_sellable, _ = accumulate_sell_revenue(buy_orders, max_units_by_cargo)
-        actual_units = min(units_available_to_buy, units_sellable)
+        actual_units = min(units_available_to_buy, max_units_by_cargo)
+        while actual_units > 0:
+            # Again until it settles: bringing fewer can put an order's
+            # minimum out of reach, which means selling fewer still.
+            units_sellable, _ = accumulate_sell_revenue(buy_orders, actual_units)
+            if units_sellable >= actual_units:
+                break
+            actual_units = units_sellable
 
     if actual_units <= 0:
         return None
@@ -1051,7 +1252,8 @@ def calculate_arbitrage_from_cache(type_id, sell_orders, buy_orders, cargo_m3, f
 def cap_to_daily_volume(results, origin_cache, destination_cache, cargo_m3, fee_rate,
                         days_of_volume, sell_region_id, resize_limit,
                         min_profit_margin=MIN_PROFIT_MARGIN, min_fill_value_isk=MIN_FILL_VALUE_ISK,
-                        freight_mode=False, broker_fee_rate=0.0, isk_budget=None, allow_fetch=True):
+                        freight_mode=False, broker_fee_rate=0.0, isk_budget=None, allow_fetch=True,
+                        max_lookups=None):
     """
     Re-sizes each route to what the destination actually trades, and
     re-prices it at that size (the maintainer, 2026-10-05 -- see
@@ -1074,29 +1276,40 @@ def cap_to_daily_volume(results, origin_cache, destination_cache, cargo_m3, fee_
     with days_to_sell left unknown, because a network hiccup is not
     evidence about an item (see daily_volume_at).
 
-    Bounded to the first `resize_limit` rows, already ranked. Each unseen
-    (region, item) pair can cost one ESI history call, which is why this
-    doesn't run over the whole candidate pool -- market_history caches for
-    24h, so the first scan of the day pays and the rest are local reads.
-    The ranking can therefore only reorder what the first pass surfaced,
-    not reach past it.
+    THE PRICE IS CHECKED AS WELL AS THE QUANTITY. The best ask is what
+    somebody would like to be paid, and units per day is how fast it sells
+    at what people do pay. So the assumed price is held to a typical day's
+    highest sale over the same month (market_at's typical_high).
+
+    Bounded to the first `resize_limit` rows, already ranked, and to
+    max_lookups calls to ESI among them: it answers 100 history requests a
+    minute. Rows past that are read from what is stored, or left unknown.
+    What is looked up keeps for a week, so each scan knows more than the
+    one before.
     """
     if days_of_volume <= 0 or sell_region_id is None:
         return results
+    lookups_left = resize_limit if max_lookups is None else max_lookups
 
     capped = []
     for index, row in enumerate(results):
         if index >= resize_limit:
             break
         type_id = row["type_id"]
-        daily, known = daily_volume_at(sell_region_id, type_id, allow_fetch=allow_fetch)
+        market = market_at(sell_region_id, type_id, allow_fetch=False, max_age=True)
+        if market is None and allow_fetch and lookups_left > 0:
+            lookups_left -= 1
+            market = market_at(sell_region_id, type_id)
+        if market is None:
+            market = market_at(sell_region_id, type_id, allow_fetch=False)      # old beats nothing
 
-        if not known:
+        if market is None:
             row["sell_hub_daily_volume"] = None
             row["days_to_sell"] = None
             capped.append(row)
             continue
 
+        daily, typical_high = market["volume"], market["typical_high"]
         if daily <= 0:
             continue  # nothing trades here -- not a trade at any size
 
@@ -1104,7 +1317,8 @@ def cap_to_daily_volume(results, origin_cache, destination_cache, cargo_m3, fee_
         if target_units < 1:
             continue  # less than one unit a week moves; there's no trade to size
 
-        if target_units >= row["max_units"]:
+        overpriced = typical_high is not None and row["sell_unit_price"] > typical_high
+        if target_units >= row["max_units"] and not overpriced:
             row["sell_hub_daily_volume"] = daily
             row["days_to_sell"] = row["max_units"] / daily
             capped.append(row)
@@ -1120,7 +1334,8 @@ def cap_to_daily_volume(results, origin_cache, destination_cache, cargo_m3, fee_
             min_fill_value_isk=min_fill_value_isk, freight_mode=freight_mode,
             dest_sell_orders=sorted_sell_orders(dest_entry), exit_mode=EXIT_SELL_ORDER,
             broker_fee_rate=broker_fee_rate, isk_budget=isk_budget,
-            max_units_override=target_units)
+            max_units_override=min(target_units, row["max_units"]),
+            max_sell_price=typical_high)
         if resized is None:
             continue  # the trade this hub can absorb isn't worth making
         volume_used = resized["max_units"] * resized["volume_per_unit"]
@@ -1201,11 +1416,6 @@ def scan_direction(origin_cache, destination_cache, cargo_m3, fee_rate, type_ids
 DAILY_VOLUME_WINDOW_DAYS = 30
 
 
-def _avg_daily_volume(history):
-    volumes = [h["volume"] or 0 for h in history]
-    return sum(volumes) / len(volumes) if volumes else None
-
-
 def add_daily_volume(results, buy_region_id, sell_region_id):
     """
     Attaches recent average daily trade volume at both ends of the trade
@@ -1218,7 +1428,7 @@ def add_daily_volume(results, buy_region_id, sell_region_id):
     guarantee" spirit as market_volatility's Top Movers panel.
 
     Deliberately called only on the final top_n slice actually displayed
-    to the user (after truncation and any security filtering), the same
+    to the user (after truncation), the same
     "only enrich what's shown" pattern add_stations() already uses below
     for station names/security/jump counts. market_history.get_history
     has its own 24h sync cache per (region_id, type_id) -- repeat calls
@@ -1229,17 +1439,10 @@ def add_daily_volume(results, buy_region_id, sell_region_id):
     pool to keep that bounded to what you actually see.
     """
     for r in results:
-        try:
-            buy_history = market_history.get_history(buy_region_id, r["type_id"], days=DAILY_VOLUME_WINDOW_DAYS)
-        except Exception:
-            buy_history = []  # ESI hiccup for this item -- leave it blank rather than fail the whole scan
-        try:
-            sell_history = market_history.get_history(sell_region_id, r["type_id"], days=DAILY_VOLUME_WINDOW_DAYS)
-        except Exception:
-            sell_history = []
-
-        r["buy_hub_daily_volume"] = _avg_daily_volume(buy_history)
-        r["sell_hub_daily_volume"] = _avg_daily_volume(sell_history)
+        for key, region_id in (("buy_hub_daily_volume", buy_region_id),
+                               ("sell_hub_daily_volume", sell_region_id)):
+            # None, shown as "--", if it couldn't be looked up.
+            r[key] = daily_volume_at(region_id, r["type_id"])[0]
     return results
 
 
@@ -1256,6 +1459,49 @@ def add_daily_volume(results, buy_region_id, sell_region_id):
 # entry can never outlive the prices it was gathered alongside.
 _DAILY_VOLUME_MEMO = {}
 _DAILY_VOLUME_MEMO_GENERATION = None
+
+
+def market_at(region_id, type_id, allow_fetch=True, max_age=False):
+    """
+    What one item does in one region over the last DAILY_VOLUME_WINDOW_DAYS:
+    {"volume": units per day, "typical_high": what people have lately paid
+    (market_history.usual_price), or None if nothing sold}. None if it isn't
+    known.
+
+    allow_fetch=False is the version that never calls ESI. With max_age it
+    also turns down an answer old enough to be worth asking for again.
+    """
+    global _DAILY_VOLUME_MEMO, _DAILY_VOLUME_MEMO_GENERATION
+    if _DAILY_VOLUME_MEMO_GENERATION != _HUB_CACHE_GENERATION:
+        _DAILY_VOLUME_MEMO = {}
+        _DAILY_VOLUME_MEMO_GENERATION = _HUB_CACHE_GENERATION
+
+    # Keyed on how it was asked too: a cache-only miss is "we haven't
+    # fetched this yet", which a later fetching caller must be free to
+    # resolve rather than inherit as settled fact.
+    key = (region_id, type_id)
+    if key in _DAILY_VOLUME_MEMO:
+        return _DAILY_VOLUME_MEMO[key]
+
+    try:
+        if allow_fetch:
+            history = market_history.get_history(
+                region_id, type_id, days=DAILY_VOLUME_WINDOW_DAYS,
+                max_age=market_history.SCAN_MAX_AGE_SECONDS)
+        elif max_age and not market_history.is_fresh(
+                region_id, type_id, market_history.SCAN_MAX_AGE_SECONDS):
+            return None
+        else:
+            history = market_history.peek_history(region_id, type_id, days=DAILY_VOLUME_WINDOW_DAYS)
+    except Exception:
+        return None             # deliberately not memoized -- a hiccup isn't an answer
+    if history is None:
+        return None             # never fetched; peek_history only
+    answer = {"volume": market_history.per_day(history, DAILY_VOLUME_WINDOW_DAYS),
+              "typical_high": market_history.usual_price(history)}
+    if allow_fetch or max_age:
+        _DAILY_VOLUME_MEMO[key] = answer        # as good as asking ESI would get
+    return answer
 
 
 def daily_volume_at(region_id, type_id, allow_fetch=True):
@@ -1280,31 +1526,8 @@ def daily_volume_at(region_id, type_id, allow_fetch=True):
     get_or_build_full_hub_caches. A scan YOU ran still fetches: you're
     waiting on it, and there's a progress bar saying so.
     """
-    global _DAILY_VOLUME_MEMO, _DAILY_VOLUME_MEMO_GENERATION
-    if _DAILY_VOLUME_MEMO_GENERATION != _HUB_CACHE_GENERATION:
-        _DAILY_VOLUME_MEMO = {}
-        _DAILY_VOLUME_MEMO_GENERATION = _HUB_CACHE_GENERATION
-
-    # Keyed on allow_fetch too: a cache-only miss is "we haven't fetched
-    # this yet", which a later fetching caller must be free to resolve
-    # rather than inherit as settled fact.
-    key = (region_id, type_id, allow_fetch)
-    memoized = _DAILY_VOLUME_MEMO.get(key)
-    if memoized is not None:
-        return memoized
-
-    try:
-        if allow_fetch:
-            history = market_history.get_history(region_id, type_id, days=DAILY_VOLUME_WINDOW_DAYS)
-        else:
-            history = market_history.peek_history(region_id, type_id, days=DAILY_VOLUME_WINDOW_DAYS)
-    except Exception:
-        return None, False      # deliberately not memoized -- a hiccup isn't an answer
-    if history is None:
-        return None, False      # never fetched; peek_history only
-    answer = (0.0, True) if not history else (_avg_daily_volume(history), True)
-    _DAILY_VOLUME_MEMO[key] = answer
-    return answer
+    market = market_at(region_id, type_id, allow_fetch=allow_fetch)
+    return (None, False) if market is None else (market["volume"], True)
 
 
 def add_time_to_sell(results, sell_region_id, allow_fetch=True):
@@ -1394,42 +1617,31 @@ def add_stations(results):
     return results
 
 
-def filter_by_security(results, allowed_labels):
+def select_route_candidates(origin_cache, destination_cache, candidate_type_ids, limit=DEFAULT_ROUTE_CANDIDATE_LIMIT,
+                            exit_mode=EXIT_INSTANT):
     """
-    Keeps only results where BOTH the buy and sell station's security
-    label is in allowed_labels -- a route isn't safe/allowed unless every
-    stop on it is. A station whose security couldn't be resolved (label
-    "unknown", e.g. a player structure ESI won't reveal a system for
-    without docking access) is never filtered out on its own, since
-    hiding a possibly-real trade because of a lookup gap we can't fix is
-    worse than occasionally showing one whose security we can't label.
+    Score each candidate by the quick spread gap before doing the expensive fill calculation.
+
+    exit_mode decides what you'd be paid: the destination's best BUY order if
+    you dump, its cheapest SELL order if you list one of your own. This used
+    to look at the buy orders either way. Listing has been the default since
+    2026-10-05, so from then until 2026-12-22 an item only reached that
+    calculation if it could ALSO be dumped at a profit, which is a much
+    shorter list than the one the page says it is showing.
     """
-    allowed = set(allowed_labels)
-    kept = []
-    for r in results:
-        buy_label = r.get("buy_security_label", market_universe.SECURITY_UNKNOWN)
-        sell_label = r.get("sell_security_label", market_universe.SECURITY_UNKNOWN)
-        if buy_label != market_universe.SECURITY_UNKNOWN and buy_label not in allowed:
-            continue
-        if sell_label != market_universe.SECURITY_UNKNOWN and sell_label not in allowed:
-            continue
-        kept.append(r)
-    return kept
-
-
-def select_route_candidates(origin_cache, destination_cache, candidate_type_ids, limit=DEFAULT_ROUTE_CANDIDATE_LIMIT):
-    """Score each candidate by the quick spread gap before doing the expensive fill calculation."""
+    listing = exit_mode == EXIT_SELL_ORDER
+    paid_side = "sell" if listing else "buy"
     scored = []
     for type_id in candidate_type_ids:
         origin_entry = origin_cache.get(type_id)
         dest_entry = destination_cache.get(type_id)
         if not origin_entry or not dest_entry:
             continue
-        if not origin_entry.get("sell") or not dest_entry.get("buy"):
+        if not origin_entry.get("sell") or not dest_entry.get(paid_side):
             continue
 
         best_sell = min(order["price"] for order in origin_entry["sell"])
-        best_buy = max(order["price"] for order in dest_entry["buy"])
+        best_buy = (min if listing else max)(order["price"] for order in dest_entry[paid_side])
         if best_buy <= 0:
             continue
 
@@ -1460,7 +1672,8 @@ def select_route_candidates(origin_cache, destination_cache, candidate_type_ids,
         # measure the front of the book, matching what a real fill would
         # walk.
         sell_depth = sum(order["price"] * order["volume_remain"] for order in sorted_sell_orders(origin_entry)[:10])
-        buy_depth = sum(order["price"] * order["volume_remain"] for order in sorted_buy_orders(dest_entry)[:10])
+        paid_orders = sorted_sell_orders(dest_entry) if listing else sorted_buy_orders(dest_entry)
+        buy_depth = sum(order["price"] * order["volume_remain"] for order in paid_orders[:10])
         score = spread_pct * 1_000_000 + min(sell_depth, buy_depth) / 1_000
         scored.append((score, type_id))
 
@@ -1468,10 +1681,13 @@ def select_route_candidates(origin_cache, destination_cache, candidate_type_ids,
     return [type_id for _, type_id in scored[:limit]]
 
 
-def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAULT_TOP_N, progress_callback=None, target_hubs=None, min_profit_margin=MIN_PROFIT_MARGIN, security_levels=None, min_order_count=market_universe.MIN_ORDER_COUNT, min_isk_depth=market_universe.MIN_ISK_DEPTH, min_fill_value_isk=MIN_FILL_VALUE_ISK, type_id_filter=None, freight_mode=False, exit_mode=DEFAULT_EXIT_MODE, isk_budget=None, max_units_days_of_volume=DEFAULT_MAX_UNITS_DAYS_OF_VOLUME, allow_history_fetch=True):
+def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAULT_TOP_N, progress_callback=None, target_hubs=None, min_profit_margin=MIN_PROFIT_MARGIN, min_order_count=market_universe.MIN_ORDER_COUNT, min_isk_depth=market_universe.MIN_ISK_DEPTH, min_fill_value_isk=MIN_FILL_VALUE_ISK, type_id_filter=None, freight_mode=False, exit_mode=DEFAULT_EXIT_MODE, isk_budget=None, max_units_days_of_volume=DEFAULT_MAX_UNITS_DAYS_OF_VOLUME, allow_history_fetch=True, both_ways=True):
     """
-    Scan the origin hub against specified target hubs (or all other hubs if target_hubs is None).
-    Both directions are scanned (outbound and inbound).
+    Scan the origin hub against specified target hubs (or all other hubs if target_hubs is None or empty).
+    Only those: nothing is loaded, worked out or looked up for a hub that
+    wasn't asked for (the maintainer, 2026-12-26).
+    Both directions are scanned (outbound and inbound), or with both_ways=False
+    only from the origin: "inbound" is there then, and empty.
     Returns the top `top_n` opportunities per direction per hub pair
     (default 50), ranked by profit-per-m3 -- or by net_profit when
     freight_mode is on (see scan_direction's freight-mode ranking note).
@@ -1501,11 +1717,6 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
     fields on the scan form so a user can loosen or tighten them without a
     code change.
 
-    security_levels, if given, is an iterable of market_universe security
-    labels ("high"/"low"/"null") -- only routes where both the buy and
-    sell station's security fall in that set are kept. None (the default)
-    means no filtering at all, same as passing every label.
-
     type_id_filter, if given, is a set of type_ids to restrict candidates
     to -- intersected in alongside the liquidity pools, before scoring, so
     it's just as cheap as the existing liquidity filter rather than an
@@ -1519,38 +1730,27 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
     for a given origin hub, cargo size, and filter combination is
     memoized per underlying hub-cache "generation" (bumped only when
     get_or_build_hub_caches actually refetches from ESI, not on every
-    TTL-window hit -- see _HUB_CACHE_GENERATION). It's ALSO always
-    computed against every other hub as a target, regardless of what
-    target_hubs asked for, before being filtered down to the requested
-    subset -- so switching the origin hub or the target-hub checkboxes in
-    the UI, while the same order-book snapshot is still fresh, reuses
-    already-computed routes instead of recomputing them: switching to a
-    hub that's already been viewed this window is free, and switching to
-    a new one still costs one real computation (no new ESI calls either
-    way), which then becomes free for the rest of the window too.
+    TTL-window hit -- see _HUB_CACHE_GENERATION). A hub that has already
+    been compared that way is free to go back to, and only the ones that
+    haven't are worked out. It used to work out every hub whatever was
+    ticked, so that a change of the ticks was free: but a hub costs forty
+    questions to ESI, a hundred a minute, and he waited close to three
+    minutes for the one hub he had asked for.
     Explicit hub_caches callers (tests, or anything supplying its own
-    dataset) opt out of all of this and get exactly today's per-call
-    behavior, since a caller-supplied hub_caches isn't necessarily the
-    same complete 5-hub dataset the memoization assumes.
+    dataset) opt out of all of this.
     """
+    others = [hub for hub in TRADE_HUBS if hub != origin_hub_name]
+    # A hub isn't compared with itself, and nothing left to compare with is
+    # no choice at all.
+    target_hubs = [hub for hub in others if hub in (target_hubs or others)] or others
     using_managed_cache = hub_caches is None
     if using_managed_cache:
-        hub_caches = get_or_build_hub_caches()
-
-    all_other_hubs = [hub for hub in TRADE_HUBS if hub != origin_hub_name]
-    requested_target_hubs = target_hubs if target_hubs is not None else all_other_hubs
-
-    # Route caching (and the "always compute every other hub" broadening
-    # that makes it pay off) only kicks in when hub_caches actually has
-    # data for every hub -- true for the real get_or_build_hub_caches()
-    # singleton, but NOT guaranteed just because hub_caches was None
-    # going in: a caller can monkeypatch get_or_build_hub_caches itself
-    # (tests do exactly this) to return a partial dataset. Reaching into
-    # hub_caches[hub_name] for a hub that isn't actually there would
-    # KeyError instead of just scanning the subset that was asked for and
-    # is genuinely available, so this checks the real data, not just
-    # where hub_caches came from.
-    can_broaden = using_managed_cache and all(hub in hub_caches for hub in all_other_hubs)
+        hubs = [origin_hub_name] + target_hubs
+        if progress_callback:
+            where = ("every hub" if target_hubs == others else f"{len(hubs)} hubs" if len(hubs) > 3
+                     else " and ".join([", ".join(hubs[:-1]), hubs[-1]]))
+            progress_callback("running", 6, "building", f"Loading the prices at {where}...", total_steps=5, completed_steps=0)
+        hub_caches = get_or_build_hub_caches(hubs)
 
     # Computed here (before the cache key/lookup below) rather than down in
     # its original spot after the cache-hit return, specifically so it can
@@ -1560,17 +1760,23 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
     # calculate_arbitrage_from_cache), so it's resolved only then -- and it
     # joins the cache key for exactly the reason fee_rate does: it moves
     # with trained skills, independently of the hub-cache generation.
-    broker_fee_rate = get_effective_fee_components()[1] if exit_mode == EXIT_SELL_ORDER else 0.0
+    # {hub: rate}: the order goes up where you sell, and EVE takes more at
+    # some stations than at others.
+    broker_fee_rates = {
+        hub: get_effective_fee_components(market_universe.HUB_STATIONS[hub])[1]
+        if exit_mode == EXIT_SELL_ORDER else 0.0
+        for hub in TRADE_HUBS}
 
-    route_cache_key = None
-    if can_broaden:
+    # {hub: its routes} worked out so far with these same settings, and these
+    # same prices. This scan adds its own to them.
+    compared = {}
+    if using_managed_cache:
         route_cache_key = (
             _HUB_CACHE_GENERATION,
             origin_hub_name,
             cargo_m3,
             top_n,
             min_profit_margin,
-            tuple(sorted(security_levels)) if security_levels is not None else None,
             min_order_count,
             min_isk_depth,
             min_fill_value_isk,
@@ -1584,7 +1790,8 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
             # That is a different answer from the one a scan you ran would
             # get, so the two can't share an entry.
             allow_history_fetch,
-            broker_fee_rate,
+            both_ways,
+            tuple(sorted(broker_fee_rates.items())),
             # get_effective_fee_rate() depends on this character's trained
             # skills (see its docstring), which can change between scans
             # within the same hub-cache generation (skills sync on refresh,
@@ -1596,19 +1803,14 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
             # refresh happened to also change _HUB_CACHE_GENERATION.
             fee_rate,
         )
-        cached_full_results = _ROUTE_RESULTS_CACHE.get(route_cache_key)
-        if cached_full_results is not None:
-            if progress_callback:
-                progress_callback(
-                    "running", 100, "done", "Reusing already-scanned data...",
-                    total_steps=1, completed_steps=1,
-                    hub_total=len(requested_target_hubs), hub_done=len(requested_target_hubs),
-                    results_snapshot=cached_full_results,
-                )
-            return {hub: routes for hub, routes in cached_full_results.items() if hub in requested_target_hubs}
+        compared = _ROUTE_RESULTS_CACHE.setdefault(route_cache_key, {})
 
-    if progress_callback:
-        progress_callback("running", 12, "building", "Refreshing market cache...", total_steps=5, completed_steps=1)
+    def asked_for():
+        return {hub: compared[hub] for hub in target_hubs if hub in compared}
+
+    to_scan = [hub for hub in target_hubs if hub not in compared]
+    if not to_scan:
+        return asked_for()
 
     if progress_callback:
         progress_callback("running", 28, "filtering", "Filtering liquid items...", total_steps=5, completed_steps=2)
@@ -1624,18 +1826,10 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
     origin_sell_liquid = market_universe.sell_liquid_type_ids(origin_cache, min_order_count=min_order_count, min_isk_depth=min_isk_depth)
     origin_buy_liquid = market_universe.buy_liquid_type_ids(origin_cache, min_order_count=min_order_count, min_isk_depth=min_isk_depth)
 
-    results_by_hub = {}
-    # When broadening is safe, always compute every other hub (see the
-    # route-results caching note above) so the result is reusable for any
-    # future origin/target-hub selection this window; otherwise honor
-    # exactly what was requested, matching the historical per-call
-    # behavior (including the origin-exclusion safety filter below).
-    if can_broaden:
-        target_hubs = all_other_hubs
-    else:
-        target_hubs = [hub for hub in requested_target_hubs if hub != origin_hub_name]
-    total_hubs = len(target_hubs)
-    for index, hub_name in enumerate(target_hubs, start=1):
+    total_hubs = len(to_scan)
+    lookups_each = max(HISTORY_LOOKUPS_EACH_WAY,
+                       esi_client.HISTORY_REQUESTS_PER_MINUTE // ((2 if both_ways else 1) * total_hubs))
+    for index, hub_name in enumerate(to_scan, start=1):
         if progress_callback:
             percent = 28 + int((index / total_hubs) * 60)
             progress_callback(
@@ -1646,7 +1840,7 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
                 total_steps=max(1, total_hubs + 4),
                 completed_steps=2 + index,
                 hub_total=total_hubs,
-                hub_done=index,
+                hub_done=index - 1,
             )
 
         destination_cache = hub_caches[hub_name]
@@ -1684,60 +1878,52 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
             destination_cache,
             outbound_pool,
             limit=DEFAULT_ROUTE_CANDIDATE_LIMIT,
+            exit_mode=exit_mode,
         )
         inbound_candidates = select_route_candidates(
             destination_cache,
             origin_cache,
             inbound_pool,
             limit=DEFAULT_ROUTE_CANDIDATE_LIMIT,
-        )
+            exit_mode=exit_mode,
+        ) if both_ways else []
 
         scan_kwargs = dict(min_profit_margin=min_profit_margin, min_fill_value_isk=min_fill_value_isk,
-                           freight_mode=freight_mode, exit_mode=exit_mode,
-                           broker_fee_rate=broker_fee_rate, isk_budget=isk_budget)
-        outbound = scan_direction(origin_cache, destination_cache, cargo_m3, fee_rate, outbound_candidates, **scan_kwargs)
-        inbound = scan_direction(destination_cache, origin_cache, cargo_m3, fee_rate, inbound_candidates, **scan_kwargs)
+                           freight_mode=freight_mode, exit_mode=exit_mode, isk_budget=isk_budget)
+        outbound = scan_direction(origin_cache, destination_cache, cargo_m3, fee_rate, outbound_candidates,
+                                  broker_fee_rate=broker_fee_rates[hub_name], **scan_kwargs)
+        inbound = scan_direction(destination_cache, origin_cache, cargo_m3, fee_rate, inbound_candidates,
+                                 broker_fee_rate=broker_fee_rates[origin_hub_name], **scan_kwargs)
 
-        # A security filter is applied AFTER truncation+station resolution
-        # (like top_n always was), not against the full candidate list --
-        # resolving station/system security for every candidate would undo
-        # the whole "only enrich what's displayed" cost design. When the
-        # filter is actually narrowing things (not just "everything
-        # allowed"), resolve a wider slice first so filtered-out rows have
-        # a real chance of being backfilled up to top_n instead of just
-        # shrinking the display count.
         # ABSORPTION CAP, BEFORE ANYTHING ELSE LOOKS AT THESE ROWS.
         # Re-sizing changes net profit, margin and ISK/m3, so it has to
         # happen before the ranking those feed -- capping afterwards would
         # leave the list ordered by trades that no longer exist. Everything
-        # downstream (enrichment, security, truncation) then operates on
+        # downstream (enrichment, truncation) then operates on
         # trades the destination can really take. See cap_to_daily_volume.
         capping = exit_mode == EXIT_SELL_ORDER and max_units_days_of_volume and max_units_days_of_volume > 0
         if capping:
             cap_kwargs = dict(min_profit_margin=min_profit_margin, min_fill_value_isk=min_fill_value_isk,
-                              freight_mode=freight_mode, broker_fee_rate=broker_fee_rate,
-                              isk_budget=isk_budget, allow_fetch=allow_history_fetch)
+                              freight_mode=freight_mode,
+                              isk_budget=isk_budget, allow_fetch=allow_history_fetch,
+                              max_lookups=lookups_each)
             # Named from the TRADER's side, like buy_location_id/
             # sell_location_id already are: outbound sells at hub_name,
             # inbound sells back at the origin.
             outbound = cap_to_daily_volume(outbound, origin_cache, destination_cache, cargo_m3, fee_rate,
                                            max_units_days_of_volume, TRADE_HUBS[hub_name],
-                                           top_n * 3, **cap_kwargs)
+                                           top_n * 3, broker_fee_rate=broker_fee_rates[hub_name], **cap_kwargs)
             inbound = cap_to_daily_volume(inbound, destination_cache, origin_cache, cargo_m3, fee_rate,
                                           max_units_days_of_volume, TRADE_HUBS[origin_hub_name],
-                                          top_n * 3, **cap_kwargs)
+                                          top_n * 3, broker_fee_rate=broker_fee_rates[origin_hub_name], **cap_kwargs)
             sort_key = "net_profit" if freight_mode else "profit_per_m3"
-            outbound.sort(key=lambda r: r[sort_key], reverse=True)
-            inbound.sort(key=lambda r: r[sort_key], reverse=True)
+            # The ones whose sales aren't known go after the ones whose are:
+            # their figures assume that everything brought will sell.
+            for rows in (outbound, inbound):
+                rows.sort(key=lambda r: (r["days_to_sell"] is not None, r[sort_key]), reverse=True)
 
-        security_filtering = security_levels is not None and set(security_levels) != market_universe.ALL_SECURITY_LEVELS
-        resolve_limit = top_n * 5 if security_filtering else top_n
-
-        outbound_shown = add_stations(add_names(outbound[:resolve_limit]))
-        inbound_shown = add_stations(add_names(inbound[:resolve_limit]))
-        if security_filtering:
-            outbound_shown = filter_by_security(outbound_shown, security_levels)
-            inbound_shown = filter_by_security(inbound_shown, security_levels)
+        outbound_shown = add_stations(add_names(outbound[:top_n]))
+        inbound_shown = add_stations(add_names(inbound[:top_n]))
 
         if exit_mode == EXIT_SELL_ORDER and not capping:
             # Cap switched off: the estimate is still worth showing, it just
@@ -1748,8 +1934,6 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
             add_time_to_sell(inbound_shown, sell_region_id=TRADE_HUBS[origin_hub_name],
                              allow_fetch=allow_history_fetch)
 
-        outbound_final = outbound_shown[:top_n]
-        inbound_final = inbound_shown[:top_n]
         if freight_mode:
             # Only the slice actually displayed gets enriched -- see
             # add_daily_volume's docstring for why. buy/sell region_id
@@ -1757,21 +1941,19 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
             # buy_location_id/sell_location_id already on each result),
             # not from "outbound"/"inbound" scan direction: outbound buys
             # at the origin and sells at hub_name, inbound is the reverse.
-            add_daily_volume(outbound_final, buy_region_id=TRADE_HUBS[origin_hub_name], sell_region_id=TRADE_HUBS[hub_name])
-            add_daily_volume(inbound_final, buy_region_id=TRADE_HUBS[hub_name], sell_region_id=TRADE_HUBS[origin_hub_name])
+            add_daily_volume(outbound_shown, buy_region_id=TRADE_HUBS[origin_hub_name], sell_region_id=TRADE_HUBS[hub_name])
+            add_daily_volume(inbound_shown, buy_region_id=TRADE_HUBS[hub_name], sell_region_id=TRADE_HUBS[origin_hub_name])
 
-        results_by_hub[hub_name] = {
-            "outbound": outbound_final,
-            "inbound": inbound_final,
+        compared[hub_name] = {
+            "outbound": outbound_shown,
+            "inbound": inbound_shown,
             # outbound/inbound above are truncated to top_n for display;
             # these are the true counts of everything that passed every
-            # filter EXCEPT security (security is resolved only for the
-            # slice actually being shown, so the true post-security count
-            # isn't known without resolving the whole candidate list) --
-            # the UI shows "top 50 of 214" using these, which stays
-            # accurate for everything upstream of the security step.
+            # filter, for the page's "top 50 of 214".
             "outbound_total": len(outbound),
             "inbound_total": len(inbound),
+            "not_checked": (sum(1 for r in outbound + inbound if r["days_to_sell"] is None)
+                            if capping else 0),
         }
         if progress_callback:
             progress_callback(
@@ -1783,7 +1965,7 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
                 completed_steps=2 + index,
                 hub_total=total_hubs,
                 hub_done=index,
-                results_snapshot=dict(results_by_hub),
+                results_snapshot=asked_for(),
             )
 
     if progress_callback:
@@ -1798,14 +1980,7 @@ def scan_hub_against_all(origin_hub_name, cargo_m3, hub_caches=None, top_n=DEFAU
             hub_done=total_hubs,
         )
 
-    if can_broaden:
-        # results_by_hub covers every other hub at this point (see above),
-        # so this one computation serves every future origin/target-hub
-        # selection this window -- store the full thing, then hand back
-        # just what was actually asked for.
-        _ROUTE_RESULTS_CACHE[route_cache_key] = results_by_hub
-        return {hub: routes for hub, routes in results_by_hub.items() if hub in requested_target_hubs}
-    return results_by_hub
+    return asked_for()
 
 
 if __name__ == "__main__":

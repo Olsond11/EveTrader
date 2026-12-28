@@ -139,6 +139,22 @@ CREATE TABLE IF NOT EXISTS unmatched_sales (
 -- same reasoning as idx_flips_type_id above.
 CREATE INDEX IF NOT EXISTS idx_unmatched_sales_type_id ON unmatched_sales(type_id);
 
+-- used_up_stock: units that were bought or built and then left without
+-- being sold -- fitted, used in a job, lost, given away. See
+-- used_up_stock.py. UNLIKE lots, flips and unmatched_sales this is NOT
+-- rebuilt from scratch: it is the only record of when a shortfall was
+-- noticed, and clearing it re-estimates every past date.
+CREATE TABLE IF NOT EXISTS used_up_stock (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    type_id     INTEGER NOT NULL,
+    quantity    INTEGER NOT NULL,
+    used_by     TEXT NOT NULL,   -- treated as gone from this moment on
+    noticed_at  TEXT NOT NULL,   -- when the app saw the shortfall
+    FOREIGN KEY (type_id) REFERENCES items(type_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_used_up_stock_type_id ON used_up_stock(type_id);
+
 -- stations: local cache of location_id -> station/structure name, so the
 -- scanner and orders page can show "Jita IV - Moon 4 - ..." instead of a
 -- bare numeric location_id, without re-resolving it from ESI every time.
@@ -246,6 +262,11 @@ CREATE TABLE IF NOT EXISTS order_change_log (
     -- a sell order" for the same item, instead of just lumping both into
     -- one number.
     is_buy_order        INTEGER,
+    -- Where the order was, and when a sync first found it gone. Both are
+    -- written on all of its rows at that moment (2026-12-25), and are NULL
+    -- while it is up and for an order that went before then.
+    region_id           INTEGER,
+    gone_at             TEXT,
     FOREIGN KEY (type_id) REFERENCES items(type_id)
 );
 
@@ -428,7 +449,12 @@ CREATE TABLE IF NOT EXISTS blueprint_acquisition_costs (
 CREATE TABLE IF NOT EXISTS lp_corporations (
     corporation_id INTEGER PRIMARY KEY,
     name           TEXT NOT NULL,
-    fetched_at     REAL NOT NULL
+    fetched_at     REAL NOT NULL,
+    -- 'fuzzwork' (replaced wholesale on every refresh) or 'manual' (added
+    -- by corporation id and left alone by refreshes). Event stores like
+    -- Nexus FreeNet are not in Fuzzwork's list -- see
+    -- db.store_lp_corporations.
+    source         TEXT NOT NULL DEFAULT 'fuzzwork'
 );
 
 -- Runs (and ME) granted by ONE loyalty-store offer.
@@ -626,7 +652,9 @@ CREATE TABLE IF NOT EXISTS character_industry_jobs (
     runs             INTEGER NOT NULL,
     status           TEXT NOT NULL,     -- active/paused/ready/delivered/...
     start_date       TEXT NOT NULL,
-    end_date         TEXT NOT NULL,
+    end_date         TEXT NOT NULL,     -- when it finishes, not when it is
+                                        -- delivered; that's this one:
+    completed_date   TEXT,
     facility_id      INTEGER,
     cost             REAL,
     FOREIGN KEY (character_id) REFERENCES characters(character_id)
@@ -697,7 +725,16 @@ CREATE TABLE IF NOT EXISTS build_plan_items (
     -- "wherever", which is how every line created before this existed
     -- behaves and stays the honest default for a line he hasn't
     -- pinned: material is then counted wherever he owns it.
-    build_location_id   INTEGER
+    build_location_id   INTEGER,
+    -- The decryptor to invent it with, a key of industry_calculator's
+    -- DECRYPTORS, or NULL for none (2026-12-24).
+    decryptor           TEXT,
+    -- The hub it is made for, by name (2026-12-25), when that is another than
+    -- the one the Build Plan prices at. NULL is that one.
+    sell_hub            TEXT,
+    -- 1 when it isn't made to be sold but for his own builds (2026-12-27):
+    -- a component, or a Tech 1 item that goes into a Tech 2 one.
+    own_use             INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_build_plan_items_product
@@ -761,6 +798,20 @@ CREATE TABLE IF NOT EXISTS market_venues (
     note             TEXT
 );
 
+-- charged_broker_rates: the broker rate EVE last really charged at each
+-- station, worked out from the wallet and the order log by
+-- arbitrage_calculator.note_charged_broker_rates. Kept, not worked out when
+-- asked, because only an open order says which station it is at.
+--
+-- Unlike market_venues this is measured, for NPC stations too, and nobody
+-- types it. For a player structure it is the owner's rate, before the SCC
+-- surcharge, which EVE charges separately.
+CREATE TABLE IF NOT EXISTS charged_broker_rates (
+    location_id      INTEGER PRIMARY KEY,
+    broker_fee_rate  REAL NOT NULL,
+    charged_at       TEXT NOT NULL
+);
+
 -- sde_blueprints: the per-blueprint facts that aren't per-activity.
 --
 -- Just one column so far, and it earns the table twice over
@@ -776,6 +827,32 @@ CREATE TABLE IF NOT EXISTS market_venues (
 -- until this table existed. NULL or a missing row means "not imported
 -- yet" -- the job-count code treats that as an unknown ceiling and says
 -- so, rather than assuming there isn't one.
+-- batch_forecasts: what was expected of one manufacturing job, per unit,
+-- to hold against what it earned (2026-12-25). See turned_out.py.
+--
+-- Written once, when the job is first seen, and never again: prices move,
+-- and what they said THEN can't be asked for later. from_history is 1 when it
+-- was worked out afterwards from the daily prices of the days before. A job
+-- without a row is one there are no prices for.
+--
+-- The job's own dates and cost are here because EVE forgets a job after 90
+-- days, and the two job tables with it. start_date and job_cost are NULL for
+-- one it had forgotten already.
+CREATE TABLE IF NOT EXISTS batch_forecasts (
+    job_id        INTEGER PRIMARY KEY,
+    noted_at      REAL NOT NULL,
+    from_history  INTEGER NOT NULL,
+    hub_name      TEXT NOT NULL,
+    start_date    TEXT,
+    end_date      TEXT NOT NULL,
+    job_cost      REAL,            -- of the whole job, as EVE charged it
+    price         REAL NOT NULL,   -- what one was expected to sell for
+    fee_rate      REAL NOT NULL,
+    materials     REAL NOT NULL,
+    install       REAL NOT NULL,
+    invention     REAL NOT NULL    -- of the copy; 0 when it wasn't invented
+);
+
 -- build_economics_cache: "is this still worth building" per product,
 -- per hub, with the time it was worked out.
 --
@@ -803,6 +880,17 @@ CREATE TABLE IF NOT EXISTS build_economics_cache (
 CREATE TABLE IF NOT EXISTS sde_blueprints (
     blueprint_type_id     INTEGER PRIMARY KEY,
     max_production_limit  INTEGER
+);
+
+-- sde_activity_times: how long ONE RUN of each activity takes, in seconds,
+-- before skills and TE: industry_calculator/job_time.py. EVE Ref has served
+-- this all along too, and it was thrown away until 0.6.0. A blueprint with
+-- no row at all hasn't been asked about: sde_import.import_times does that.
+CREATE TABLE IF NOT EXISTS sde_activity_times (
+    blueprint_type_id  INTEGER NOT NULL,
+    activity_id        INTEGER NOT NULL,
+    seconds            REAL NOT NULL,
+    PRIMARY KEY (blueprint_type_id, activity_id)
 );
 
 CREATE TABLE IF NOT EXISTS sde_blueprint_products (
@@ -1208,6 +1296,7 @@ CREATE TABLE IF NOT EXISTS corporation_industry_jobs (
     status            TEXT NOT NULL,
     start_date        TEXT NOT NULL,
     end_date          TEXT NOT NULL,
+    completed_date    TEXT,
     facility_id       INTEGER,
     cost              REAL,
     FOREIGN KEY (corporation_id) REFERENCES corporations(corporation_id)

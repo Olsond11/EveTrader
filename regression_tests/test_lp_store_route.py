@@ -19,6 +19,7 @@ import time
 
 import test_support
 test_support.install_stubs()
+test_support.block_item_names()
 # /markets/prices/ feeds the install-cost estimate, caches to disk, and is
 # therefore unusually good at hiding: on a machine that has run the app
 # for real the cache is warm and no request goes out, so the network scan
@@ -106,7 +107,7 @@ print("=" * 72)
 print("1. Landing on the tab prices NOTHING")
 print("=" * 72)
 page = client.get("/production?activity=lp_store&hub=Jita").get_data(as_text=True)
-assert "LP Store" in page, "the tab didn't render"
+assert "LP store" in page, "the tab didn't render"
 assert "Rank this store" in page, "no button to run the scan"
 assert not priced_calls, (
     f"the store was priced on page load ({len(priced_calls)} fetches) -- "
@@ -243,6 +244,31 @@ assert "beats your LP rate" in page, (
     "assertions above pass because the badge never renders at all")
 print("   with recorded sales the badge returns")
 db.set_lp_isk_rate(1000.0)
+
+print("=" * 72)
+print("6b. Prices up to an hour old still rank the store, and say how old")
+print("=" * 72)
+# 2026-12-23. After five minutes every offer was priced by itself instead,
+# one call each, until the budget for that ran out -- so saving a run count
+# a little later came back with most of the store unranked.
+import market_browser
+
+
+def _no_live_prices(*a, **k):
+    raise AssertionError("asked the market for one item while the app still had it")
+
+
+fresh, st.peek_full_hub_caches = st.peek_full_hub_caches, lambda: None
+live, market_browser.get_item_order_book = market_browser.get_item_order_book, _no_live_prices
+st._STATION_HUB_CACHE.update(data=fresh(), expires_at=time.time() - 25 * 60 + st._STATION_CACHE_TTL_SECONDS)
+page = client.get(
+    f"/production?activity=lp_store&hub=Jita&lp_corporation_id={CORP}&rank=1"
+).get_data(as_text=True)
+assert "beats your LP rate" in page or "Nothing here clears" in page, page[-900:]
+age = int(page.split('id="prices-age" data-seconds="')[1].split('"')[0])
+assert 1500 <= age < 1560, age
+st.peek_full_hub_caches, market_browser.get_item_order_book = fresh, live
+print("   ranked from what the app had, 25 minutes old and saying so")
 
 print("=" * 72)
 print("7. A store that fails to rank costs its table, not the page")

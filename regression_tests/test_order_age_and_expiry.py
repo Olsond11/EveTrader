@@ -235,12 +235,14 @@ import app as flaskapp                  # before app_routes: they import `app`
 import app_routes.settings_and_orders   # noqa: F401
 import app_routes.character_data as cd
 flaskapp.get_or_refresh_character_data = lambda *a, **k: None
+cd.top_up_sales_figures = lambda: None      # asks EVE, in the background
 cd.get_or_refresh_character_data = lambda *a, **k: None
 flaskapp.app.config["TESTING"] = True
 client = flaskapp.app.test_client()
 
 flat = " ".join(client.get("/orders").get_data(as_text=True).split())
-assert "<th" in flat and "Age</th>" in flat, flat[:300]
+# Shown in the strip under the list for the selected order, not in a
+# column of its own (2026-12-22).
 assert "on market" in flat, flat[flat.find("Tritanium"):][:300]
 assert "87d left" in flat, (
     "the healthy order's remaining life has to be on the page",

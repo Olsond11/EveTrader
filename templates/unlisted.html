@@ -1,0 +1,164 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info with context %}
+{% from "_production_macros.html" import overpriced_tag with context %}
+{% block title %}EVE Trader - Not listed{% endblock %}
+{% block page_class %}fill{% endblock %}
+{#
+   What he could put up for sale and hasn't (2026-12-24): unlisted.py. One
+   line per item per station, because that is one trip and one order.
+#}
+{% block extra_style %}
+        .list form { display: inline; margin: 0; }
+        .list th.name { min-width: 220px; }
+        #place { max-width: 160px; }
+        .page-head .find { width: 150px; }
+        a.btn { text-decoration: none; }
+        .kept { flex: none; max-height: 30%; overflow-y: auto; padding: 7px 12px; border-top: 1px solid var(--line); background: var(--panel-alt);
+                color: var(--muted); font-size: 13px; }
+        .kept summary { cursor: pointer; }
+        .kept form { display: inline-block; margin: 6px 8px 0 0; }
+        /* Always in reach. */
+        .list td:last-child, .list th:last-child { position: sticky; right: 0; background: var(--panel); }
+        @media (max-width: 1190px) { .list .roomy { display: none; } }
+        @media (max-width: 1240px) { .list .spare { display: none; } .list th.name { min-width: 150px; } .list th, .list td { padding-left: 7px; padding-right: 7px; } }
+{% endblock %}
+{% block content %}
+{% set below = unlisted.rows | selectattr("below") | list %}
+        <div class="page-head">
+            <h1>Not listed {% call info("what isn't listed") %}
+Things you built, or sold in the last {{ sold_days }} days, that are loose in a hangar with no sell order up for them. Yours, your other characters'
+            and the corp's.
+            <br><br>
+            <strong>Not here:</strong> minerals and parts you build with, anything inside a ship or a container, anything in asset safety, and
+            piles worth under a million. Only the orders of the character you trade with are known, so something another character has
+            listed can still show up.
+            <br><br>
+            <strong>Sells for</strong> is the lowest sell order at {{ hub }}, or what people have really been paying when that is a good deal less. It is {{ hub }}'s
+            price wherever the item is, so think of the trip.
+            <br><br>
+            <strong>Worth</strong> is what you would keep after sales tax and broker fee. <strong>Sells in</strong> counts all you have of the item, at the part of the
+            day's sales that is usually yours. Half of what you list goes faster than that and half slower.
+            <br><br>
+            <strong>Keep</strong> marks an item "Not for sale", the same as on the Overview, and takes it off this list.
+            {% endcall %}</h1>
+            <a class="btn" href="/orders">&larr; My Orders</a>
+            <a class="btn" href="/orders/where" title="What you have listed, and what you built and haven't sold: which hub it would do best at.">Where to sell</a>
+            <div class="seg" id="gain">
+                <button type="button" data-show="all" class="active">All {{ unlisted.rows | length }}</button>
+                <button type="button" data-show="above" title="It sells for more than it cost you, or the app doesn't know what it cost.">At a gain {{ unlisted.rows | length - below | length }}</button>
+                <button type="button" data-show="below" title="It sells for less than you need to get back what it cost you.">At a loss {{ below | length }}</button>
+            </div>
+            <select id="place" aria-label="Where it is">
+                <option value="">Everywhere</option>
+                {% for place, name, worth in unlisted.places %}
+                <option value="{{ place }}">{{ name | short_station }} ({{ (worth / 1e6) | round(1) }}M)</option>
+                {% endfor %}
+            </select>
+            <input type="search" class="find" id="find-item" placeholder="Find an item" aria-label="Find an item in this list">
+            <form method="get" action="/orders/unlisted" class="push">
+                <label class="muted">Price at
+                    <select name="hub" onchange="this.form.submit()">
+                        {% for h in hub_names %}<option value="{{ h }}" {{ "selected" if h == hub else "" }}>{{ h }}</option>{% endfor %}
+                    </select>
+                </label>
+            </form>
+        </div>
+
+        {% if not unlisted.has_prices %}
+        <div class="note-box">Market prices haven't been loaded in the last hour, so these are what people have lately paid. <a href="/production?activity=start">Get new prices</a> on Production for today's.</div>
+        {% endif %}
+
+        <div class="box" style="flex: 1;">
+            {% if unlisted.rows %}
+            <div class="stats">
+                <div class="stat"><small>Worth, after fees</small><strong id="sum-worth">{{ unlisted.worth | price }}</strong></div>
+                <div class="stat" title="At the rate you usually sell. A pile that would last a year only counts for the first month of it."><small>Of that, would sell in {{ soon_days }} days</small><strong id="sum-soon" class="good">{{ unlisted.soon | price }}</strong></div>
+                <div class="stat"><small>At {{ hub }} already</small><strong>{{ unlisted.at_hub | price }}</strong></div>
+            </div>
+            <div class="scroller" id="unlisted">
+            <table class="list" data-sortable>
+                <thead><tr><th class="name">Item</th><th class="txt">Where</th><th class="txt spare" title="Whose hangar it is in.">Whose</th><th>Have</th>
+                    <th title="For one, at {{ hub }}.">Sells for</th><th class="roomy" title="What one has to sell for to get back what it cost you, fees and all. A dash when the app doesn't know what it cost.">Breakeven</th>
+                    <th title="What you would keep for all of them, after fees.">Worth</th><th title="How long all you have of it would take to sell.">Sells in</th><th></th></tr></thead>
+                <tbody>
+                {% for r in unlisted.rows %}
+                <tr data-place="{{ r.place }}" data-worth="{{ r.worth }}" data-soon="{{ r.soon }}"{% if r.below %} data-below{% endif %}>
+                    <td class="name" title="{{ r.name }}"><div class="item-cell"><span class="item-name">{{ r.name }}</span>
+                        {%- if r.used_for %} <span class="tag" title="You also build with it: {{ r.used_for[:4] | join(", ") }}{% if r.used_for | length > 4 %} and {{ r.used_for | length - 4 }} more{% endif %}.">also a part</span>{% endif %}
+                        {{- overpriced_tag(r.asking, r.price, hub) }}</div></td>
+                    <td class="txt muted" title="{{ r.place_name }}">{{ r.place_name | short_station }}</td>
+                    <td class="txt muted spare">{{ r.owners | join(", ") }}</td>
+                    <td{% if r.units_everywhere != r.units %} title="{{ "{:,}".format(r.units_everywhere) }} in all, in other places too"{% endif %}>{{ "{:,}".format(r.units) }}</td>
+                    <td{% if r.below %} class="bad"{% endif %}{% if r.from_sales and unlisted.has_prices %} title="Nobody is selling any at {{ hub }}. This is what people have lately paid in its region."{% endif %}>{% if r.price is none %}<span class="muted" title="Nobody is selling any at {{ hub }}, and none were sold in a month.">no price</span>{% else %}{% if r.from_sales %}~{% endif %}{{ r.price | price }}{% endif %}</td>
+                    <td class="roomy {{ 'bad' if r.below else 'muted' }}">{{ r.breakeven | price if r.breakeven is not none else "&mdash;"|safe }}</td>
+                    <td>{% if r.price is none %}<span class="muted">&mdash;</span>{% else %}{{ r.worth | price }}{% endif %}</td>
+                    <td data-sort="{{ "%.2f"|format(r.sells_in) if r.sells_in else "" }}">{% if r.sells_in %}{{ r.sells_in | days("about") }}{% else %}<span class="muted" title="No sales on record to work this out from.">&mdash;</span>{% endif %}</td>
+                    <td><button type="button" class="action-btn" onclick="openInGame({{ r.type_id }}, this)">Open in EVE</button>
+                        <form method="post" action="/holdings/tag" class="keep"><input type="hidden" name="type_id" value="{{ r.type_id }}"><input type="hidden" name="back" value="unlisted"><input type="hidden" name="hub" value="{{ hub }}">
+                            <button type="submit" class="action-btn" title="Not for sale: take it off this list.">Keep</button></form></td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            </div>
+            {% else %}
+            <div class="empty"><p><strong>Everything you have to sell is listed.</strong></p>
+                <p>Whatever you build next, or stop selling, shows up here.</p></div>
+            {% endif %}
+            {% if unlisted.own_use %}<p class="kept muted" title="{{ unlisted.own_use | join(", ") }}. Your Build Plan has them down as for your own builds.">{{ unlisted.own_use | length }} left out that {{ "is" if unlisted.own_use | length == 1 else "are" }} for your own builds.</p>{% endif %}
+            {% if unlisted.keeping or unlisted.small %}
+            <details class="kept">
+                <summary>{% if unlisted.keeping %}Keeping {{ unlisted.keeping | length }}{% endif %}{% if unlisted.small %}{{ ". " if unlisted.keeping }}{{ unlisted.small }} pile{{ "s" if unlisted.small != 1 }} worth under a million left out{% endif %}.</summary>
+                {% for type_id, name, units in unlisted.keeping %}
+                <form method="post" action="/holdings/untag" class="keep"><input type="hidden" name="type_id" value="{{ type_id }}"><input type="hidden" name="back" value="unlisted"><input type="hidden" name="hub" value="{{ hub }}">
+                    <button type="submit" class="action-btn" title="Put it back on this list.">{{ name }}{% if units != 1 %} &times;{{ "{:,}".format(units) }}{% endif %} &#10005;</button></form>
+                {% endfor %}
+            </details>
+            {% endif %}
+        </div>
+{% endblock %}
+{% block extra_scripts %}
+<script>
+    // Which lines are showing, and what those come to.
+    (function () {
+        const buttons = Array.from(document.querySelectorAll('#gain button'));
+        const place = document.getElementById('place');
+        const find = document.getElementById('find-item');
+        const rows = Array.from(document.querySelectorAll('#unlisted tbody tr'));
+        const list = document.getElementById('unlisted');
+        let show = 'all';
+        function isk(n) { return Math.round(n).toLocaleString('en-US'); }
+        function render() {
+            const wanted = find.value.trim().toLowerCase();
+            const sum = { worth: 0, soon: 0 };
+            buttons.forEach(function (b) { b.classList.toggle('active', b.dataset.show === show); });
+            rows.forEach(function (row) {
+                row.hidden = (show !== 'all' && ('below' in row.dataset) !== (show === 'below'))
+                    || (place.value !== '' && row.dataset.place !== place.value)
+                    || (wanted !== '' && !row.querySelector('.item-name').textContent.toLowerCase().includes(wanted));
+                if (!row.hidden) { sum.worth += +row.dataset.worth; sum.soon += +row.dataset.soon; }
+            });
+            if (rows.length) {
+                document.getElementById('sum-worth').textContent = isk(sum.worth);
+                document.getElementById('sum-soon').textContent = isk(sum.soon);
+            }
+        }
+        // Keeping one opens the page again. It opens where he was.
+        const KEY = 'unlistedView';
+        document.querySelectorAll('form.keep').forEach(function (form) {
+            form.addEventListener('submit', function () {
+                try { sessionStorage.setItem(KEY, JSON.stringify([show, place.value, find.value, list ? list.scrollTop : 0])); } catch (e) { /* from the top, then */ }
+            });
+        });
+        let was = null;
+        try { was = JSON.parse(sessionStorage.getItem(KEY)); sessionStorage.removeItem(KEY); } catch (e) { /* nothing kept */ }
+        if (was) { show = was[0]; place.value = was[1]; if (place.selectedIndex < 0) { place.value = ''; } find.value = was[2]; }
+        buttons.forEach(function (b) { b.addEventListener('click', function () { show = b.dataset.show; render(); }); });
+        place.addEventListener('change', render);
+        find.addEventListener('input', render);
+        render();
+        if (was && list) { list.scrollTop = was[3]; }
+    })();
+</script>
+{% include "_sortable.html" %}
+{% endblock %}

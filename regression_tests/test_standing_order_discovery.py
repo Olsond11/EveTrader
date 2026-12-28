@@ -112,13 +112,12 @@ STATION_CACHE = {
 
 station_trading._verify_hub_station = lambda hub_name: None
 station_trading.HUB_STATIONS = dict(station_trading.HUB_STATIONS, Jita=JITA)
-station_trading.get_or_build_full_hub_caches = lambda force_refresh=False: {"Jita": None}
-station_trading._station_orders = lambda hub_cache, location_id: STATION_CACHE
+station_trading.orders_at = lambda hub_name: STATION_CACHE
 station_trading._add_item_names = lambda rows: [
     r.update({"name": NAMES[r["type_id"]]}) for r in rows]
 
 import arbitrage_calculator
-arbitrage_calculator.get_effective_fee_components = lambda: (0.075, 0.025, "test")
+arbitrage_calculator.get_effective_fee_components = lambda location_id=None: (0.075, 0.025, "test")
 
 print("=" * 72)
 print("1. Price stability knows the difference between calm and unmeasured")
@@ -186,7 +185,7 @@ kept = set(by_name)
 for name in ("Dead Widget", "Bot Battleground", "Jumpy Widget",
              "Unknown Widget", "Abandoned Widget"):
     assert name not in kept, (name, "should not have survived", kept)
-for key in ("implausible", "too_thin", "too_busy", "too_jumpy", "no_history"):
+for key in ("implausible", "too_thin", "too_busy", "too_jumpy", "not_checked"):
     assert out["rejected"].get(key), (
         f"{key} has to be COUNTED, not just dropped -- a screener that only "
         f"shows survivors can't tell 'nothing qualifies' from 'filters too "
@@ -302,14 +301,15 @@ with flaskapp.STATION_SCAN_JOB._lock:
 client = flaskapp.app.test_client()
 flat = " ".join(client.get("/station-trading").get_data(as_text=True).split())
 
-assert "Standing Orders -- Jita" in flat, flat[:400]
+assert 'data-pane="standing"' in flat and 'id="pane-standing"' in flat, flat[:400]
 assert "Return/day" in flat
 assert "Brisk Widget" in flat
-assert "%/day" in flat, flat[flat.find("Standing Orders"):][:600]
-assert "Also screen for standing-order candidates" in flat, "the off switch has to be reachable"
+row = flat[flat.index("Brisk Widget"):][:900]
+assert f'{brisk["return_per_day"] * 100:.2f}%' in row, row
+assert "Look for these too" in flat and 'name="include_standing"' in flat, "the off switch has to be reachable"
 # The rejection tally: the half of a screener that tells you whether to
 # loosen the filters.
-assert "Set aside:" in flat and "implausible" in flat, flat[flat.find("Set aside"):][:300]
+assert "Left out:" in flat and "with a gap too wide to be real" in flat, flat[flat.find("Left out"):][:300]
 print("   table, ranking column, off switch and rejection tally all render")
 
 print()

@@ -31,6 +31,7 @@ the requesting IP, as any web request does. It can be turned off
 entirely (see CHECK_SETTING_KEY), and it never runs during tests.
 """
 import json
+import os
 import threading
 import time
 
@@ -45,10 +46,17 @@ import db
 # Pointed at the repo publish.py already targets. Change both together if
 # the project ever moves -- a stale URL here means every install silently
 # believes it is up to date, which is a worse failure than an error.
-RELEASES_API_URL = "https://api.github.com/repos/olsond11/evetrader/releases/latest"
+# CASE MATCHES THE REMOTE EXACTLY (Olsond11/EveTrader), rather than
+# relying on GitHub normalising it. If the path were ever wrong the API
+# answers 404, and a 404 is deliberately treated below as "no releases
+# published yet" -- a normal, silent state. So a casing mistake would not
+# show up as an error; it would show up as every install quietly believing
+# it was up to date forever, which is the one failure this feature cannot
+# afford.
+RELEASES_API_URL = "https://api.github.com/repos/Olsond11/EveTrader/releases/latest"
 # Where a human is sent to get it. The API URL is for the app; this one
 # is for the person, and they are deliberately different.
-RELEASES_PAGE_URL = "https://github.com/olsond11/evetrader/releases/latest"
+RELEASES_PAGE_URL = "https://github.com/Olsond11/EveTrader/releases/latest"
 
 # Unauthenticated GitHub API calls are rate limited per IP, and a new
 # release appears a few times a year at most, so checking once a day is
@@ -238,6 +246,11 @@ def start_background_check():
     build.
     """
     _load_cached()
+    # Set by the test suite. Importing app starts this, a hundred tests
+    # import app, and GitHub answers 60 requests an hour from one address:
+    # running the tests used to stop the real check for an hour.
+    if os.environ.get("EVE_TRADER_NO_UPDATE_CHECK"):
+        return None
     if not is_enabled() or not _due():
         return None
     thread = threading.Thread(target=check_now, daemon=True, name="update-check")

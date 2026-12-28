@@ -41,7 +41,7 @@ client = app_module.app.test_client()
 resp = client.get("/")
 assert resp.status_code == 200, resp.status_code
 html = resp.get_data(as_text=True)
-assert "<th>Location</th>" in html, "Location column header missing from rendered Overview page"
+assert ">Location</th>" in html, "Location column header missing from rendered Overview page"
 assert "Jita IV - Moon 4 - Caldari Navy Assembly Plant" in html, "resolved location name missing from rendered holdings row"
 print("OK: / (Overview) renders the new Location column header and a resolved station name with no Jinja/template errors")
 

@@ -30,8 +30,11 @@ resolves to that one real, shared module object.
 """
 import auth
 import db
+from flask import redirect
 from flask import render_template
 from flask import request
+from flask import url_for
+import traceback
 import app as _app
 
 
@@ -54,6 +57,23 @@ def _render_characters_page(error=None):
         error=error,
         active_page="characters",
     )
+
+
+def _done(error):
+    """
+    Show what went wrong, or go back to /characters.
+
+    Back to, rather than drawing the page here: this address only answers
+    a button press, so reloading it would press the button again -- for
+    /characters/add, open another EVE login.
+    """
+    if error:
+        return _render_characters_page(error=error)
+    # Which characters to sync, or which one trades, has just changed. The
+    # next page that shows any of it starts a refresh instead of waiting
+    # out the five minutes with the last character's orders on it.
+    _app._CHARACTER_DATA_CACHE["expires_at"] = 0.0
+    return redirect(url_for("characters"))
 
 
 @_app.app.route("/characters")
@@ -86,8 +106,14 @@ def characters_add():
         is_first_character = db.get_primary_character_id() is None
         db.register_character(character_id, name, is_primary=is_first_character)
     except Exception as exc:
+        print("Character login failed --")
+        traceback.print_exc()
         error = f"Login failed: {exc}"
-    return _render_characters_page(error=error)
+    answer = _done(error)
+    if not error:
+        # Start on it now, while he is still looking at this page.
+        _app.refresh_in_background()
+    return answer
 
 
 @_app.app.route("/characters/<int:character_id>/set_primary", methods=["POST"])
@@ -110,7 +136,7 @@ def characters_set_primary(character_id):
     else:
         db.set_primary_character(character_id)
         error = None
-    return _render_characters_page(error=error)
+    return _done(error)
 
 
 @_app.app.route("/characters/<int:character_id>/set_active", methods=["POST"])
@@ -134,7 +160,7 @@ def characters_set_active(character_id):
     else:
         db.set_character_active(character_id, active)
         error = None
-    return _render_characters_page(error=error)
+    return _done(error)
 
 
 @_app.app.route("/characters/<int:character_id>/remove", methods=["POST"])
@@ -172,4 +198,4 @@ def characters_remove(character_id):
             # removal as having failed.
             pass
         error = None
-    return _render_characters_page(error=error)
+    return _done(error)

@@ -1,0 +1,207 @@
+{#
+   What to start, the parts: what his own builds use that he could make himself
+   (2026-12-27). parts_to_make.choose does the picking, this shows it. It works
+   the way the other two sides do (_production_start.html): what there are slots
+   for is ticked, the rest is under it, a row follows its number.
+
+   What they save is against buying them. None of it is sold, so there are no
+   fees in it.
+#}
+{% from "_macros.html" import info with context %}
+{% from "_production_macros.html" import hub_select, jobs_to_start, left_out, more_band, parts_rule, parts_tag, plan_slots, prices_from, prices_needed, shopping_list_pane, short_tag, start_sides, start_url, takes with context %}
+
+{% set rows = start.rows + start.more if start else [] %}
+{% set saving = "%.0f"|format((substitute_min_saving | default(0.10)) * 100) %}
+{% macro ahead(n) %}{{ n }} week{{ "s" if n != 1 }}{% endmacro %}
+{% macro in_words(names) %}{{ names[:-1] | join(", ") }}{{ " and " if names | length > 1 }}{{ names[-1] }}{% endmacro %}
+{% macro why_left_out() %}
+{{ left_out([
+    (start.planned, "on your Build Plan"),
+    (start.stocked, "you have enough of"),
+    (start.dearer, "you can buy for about as little"),
+    (start.busy, "whose blueprint is in a job"),
+    (start.no_parts, "whose materials nobody is selling")], start.cannot) }}
+{% endmacro %}
+{# So much a month: green when it is what he asks of building a part. #}
+{% macro a_month_saved(isk, worth) %}
+{%- if isk is none %}<span class="muted">&mdash;</span>
+{%- else %}<span class="{{ "good" if worth else "bad" if isk < 0 else "muted" }}">{{ isk | price }}</span>{% endif -%}
+{% endmacro %}
+
+{% if shopping_list %}{{ shopping_list_pane(shopping_list, "build") }}{% endif %}
+
+<div class="pane" id="view-table"{% if shopping_list %} hidden{% endif %}>
+    <div class="bar">
+        {{ start_sides("parts") }}
+        <form method="get" action="/production" id="production-form">
+            <input type="hidden" name="activity" value="start">
+            <input type="hidden" name="side" value="parts">
+            {% if every_slot %}<input type="hidden" name="every_slot" value="1">{% endif %}
+            {{ hub_select(hub_names, selected_hub) }}
+            <label title="Goes by what your jobs really used in the last three months.">Make enough for
+                <select name="weeks" onchange="this.form.submit()">
+                    {% for n in weeks_to_pick %}<option value="{{ n }}"{{ " selected" if n == parts_weeks }}>{{ ahead(n) }}</option>{% endfor %}
+                </select>
+            </label>
+        </form>
+        <input type="search" class="find" id="find-item" placeholder="Find a part" aria-label="Find a part in this list">
+        {% if shopping_list %}<button type="button" class="btn" data-view="view-list">Shopping list &rarr;</button>{% endif %}
+        {% if start %}<span class="push">{{ prices_from(selected_hub, hub_cache_status) }}</span>{% endif %}
+        {% call info("parts") %}
+What your own builds use that you could make instead of buying: components, R.A.M.s and Tech 1 items. Most of it takes no Tech 2 skills, so it is
+        good work for the slots of your other characters.
+        <br><br>
+        <strong>How many.</strong> Enough for {{ ahead(parts_weeks) }}, at the rate your jobs used them over the last three months, less what you have. What your Build Plan is
+        going to use doesn't count as yours here.
+        <br><br>
+        <strong>Saves</strong> is what they would cost to buy at {{ selected_hub }}, less what it costs to build them, install cost included. It has to be {{ saving }}% or more, as on a
+        shopping list. When a price is far above normal, a third of the difference is taken off, because that much of a rise is usually gone after a week or two.
+        <br><br>
+        <strong>Also sells</strong> is on what would pay to sell as well, after fees. Raise the number of runs if you want some for that. Build has those too, for selling only.
+        <br><br>
+        <strong>Who.</strong> A character who can't do Tech 2 comes first. If one skill is all that keeps them from it, it says so under the list.
+        <br><br>
+        {{ parts_rule("the row") }}
+        <br><br>
+        <strong>Blueprints to buy</strong> is for the parts you use and have no blueprint for: what you would save in a month if you had it, researched to ME 10.
+        You would have it for years, so it goes by the normal prices of the last three months, for the part and for what it is made of. This week's prices are beside it.
+        In green is what saves {{ saving }}% or more. With less than that you would go on buying the part. "Worth it" is on the ones that do at both prices
+        and pay for themselves within three months.
+        <br><br>
+        <strong>Add to my build plan</strong> puts them there as parts for your own builds, and the Jobs page then says who starts what.
+        {% endcall %}
+    </div>
+
+    {% if not start %}
+    {{ prices_needed("Whether building a part saves anything depends on what it costs to buy.", hub_cache_status) }}
+    {% else %}
+    <div class="stats">
+        <div class="stat"><small>Manufacturing slots free</small><strong>{{ start.slots_free }} <small>of {{ start.slots_total }}</small></strong></div>
+        {{ plan_slots(start, "parts", "manufacturing job") }}
+        {{ jobs_to_start(start) }}
+        <div class="stat" title="Materials you have count at what you paid."><small>Ticked, to build</small><strong id="start-cost">{{ start.cost | price }}</strong></div>
+        <div class="stat" title="Against buying them at {{ selected_hub }}."><small>Ticked, saves</small><strong id="start-earns" class="good">{{ start.earns | price }}</strong></div>
+    </div>
+    {% if start.no_blueprint %}
+    <div class="bar">
+        <div class="seg">
+            <button type="button" class="active" data-part="parts-make">Parts to make {{ rows | length }}</button>
+            <button type="button" data-part="parts-blueprints">Blueprints to buy {{ start.no_blueprint | selectattr("buy_it") | list | length }} <span class="muted">of {{ start.no_blueprint | length }}</span></button>
+        </div>
+    </div>
+    <div class="pane" id="parts-blueprints" hidden>
+        <div class="scroller">
+            <table class="list" data-sortable>
+                <thead>
+                    <tr>
+                        <th class="txt name">Part you have no blueprint for</th>
+                        <th title="How many your jobs use in a month, going by the last three.">A month</th>
+                        <th class="spare" title="The normal price of one over the last three months, at {{ selected_hub }}.">Buy one</th>
+                        <th class="spare" title="At the normal prices of what it is made of, install cost included, off a blueprint at ME 10.">Build one</th>
+                        <th title="At normal prices, for as many as you use. In green when it is {{ saving }}% or more of what they cost.">Saves a month</th>
+                        <th title="The same at this week's prices.">This week</th>
+                        <th title="The cheapest original for sale. Most are sold by EVE's own stations, at a fixed price.">Blueprint</th>
+                        <th title="How long until it has saved you what it costs, at normal prices. Researching it isn't counted.">Paid back in</th>
+                        <th class="txt spare" title="Who has the skills to build it.">Who</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for b in start.no_blueprint %}
+                <tr>
+                    <td class="txt name" title="{{ b.blueprint_name }}"><div><span>{{ b.name }}</span>
+                        {%- if b.buy_it %} <span class="tag good" title="At normal prices and at this week's, and it pays for itself within three months.">worth it</span>{% endif %}</div></td>
+                    <td>{{ "{:,.0f}".format([b.a_month, 1] | max) }}</td>
+                    <td class="spare">{% if b.buy %}{{ b.buy | price }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                    <td class="spare"{% if b.build_fresh %} title="{{ b.build_fresh | price }} off a new one that isn't researched yet."{% endif %}>{% if b.build is not none %}{{ b.build | price }}{% else %}<span class="muted" title="{{ b.reason }}.">can't say</span>{% endif %}</td>
+                    <td data-sort="{{ b.saves if b.saves is not none else "" }}"{% if b.saves is not none %} title="{{ "%.0f"|format(b.saves / (b.buy * b.a_month) * 100) }}% of what buying them costs."{% endif %}>{{ a_month_saved(b.saves, b.worth) }}</td>
+                    <td data-sort="{{ b.now if b.now is not none else "" }}">{{ a_month_saved(b.now, b.worth_now) }}</td>
+                    <td data-sort="{{ b.price.price if b.price else "" }}">{% if b.price %}<span title="{% if b.price.at_hub %}At {{ b.price.hub }} itself.{% else %}Somewhere in {{ b.price.hub }}'s region. Open in EVE shows the stations.{% endif %}">{{ b.price.price | price }}{% if b.price.hub != selected_hub %} <span class="muted">{{ b.price.hub }}</span>{% endif %}</span>{% else %}<span class="muted" title="Nobody is selling one in the regions of the trade hubs.">none for sale</span>{% endif %}</td>
+                    <td data-sort="{{ b.days if b.days else "" }}">{% if b.days %}{{ b.days | days("about") }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                    <td class="txt spare">{% if b.who %}{{ b.who[:2] | join(", ") }}{% if b.who | length > 2 %} <span class="muted" title="{{ b.who | join(", ") }}">+{{ b.who | length - 2 }}</span>{% endif %}{% else %}<span class="muted">needs {{ b.needs }}</span>{% endif %}</td>
+                    <td><button type="button" class="action-btn" title="Open the blueprint in the EVE client's market window" onclick="openInGame({{ b.blueprint_type_id }}, this)">Open in EVE</button></td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% endif %}
+    <div class="pane" id="parts-make">
+    {% if rows %}
+    <form method="post" action="/production/shopping_list" id="shopping-list-form" class="pane">
+        <input type="hidden" name="tab" value="start">
+        <input type="hidden" name="side" value="parts">
+        <input type="hidden" name="hub" value="{{ selected_hub }}">
+        <input type="hidden" name="every_slot" value="{{ "1" if every_slot else "" }}">
+        {% if substitute_buildable %}<input type="hidden" name="substitute_buildable" value="1">{% endif %}
+        {% if subtract_committed %}<input type="hidden" name="subtract_committed" value="1">{% endif %}
+        <div class="scroller">
+            <table class="list" data-sortable data-sell-fee-rate="0">
+                <thead>
+                    <tr>
+                        <th><input type="checkbox" id="tick-all" checked aria-label="Tick or untick all of them"></th>
+                        <th class="txt name">Part</th>
+                        <th class="txt" title="Who could start it: they have the skills and a free slot. Point at a name for how many runs each.">Who</th>
+                        <th title="Runs, over all its jobs. The figures on the row follow it.">Runs</th>
+                        <th title="How long the job takes, or the longest of them if there are several.">Takes</th>
+                        <th title="In a hangar and in jobs, less what your Build Plan is going to use.">You have</th>
+                        <th title="How many your jobs use in a month, going by the last three.">A month</th>
+                        <th title="Materials and install cost for those runs.">Build cost</th>
+                        <th class="spare" title="The same number, bought at {{ selected_hub }}.">To buy</th>
+                        <th title="What you don't spend by building them.">Saves</th>
+                        <th class="spare" title="For one, after fees, if you made more than you need. Point at it for how many sell.">Also sells</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for r in rows %}
+                {% if loop.index0 == start.rows | length %}{{ more_band(start, start.more | length, 11, "parts", "manufacturing") }}{% endif %}
+                {% set has_a_slot = loop.index0 < start.rows | length %}
+                {% set picked = (shopping_list.blueprints | selectattr("item_id", "equalto", r.item_id) | first) if shopping_list else none %}
+                {% set runs = picked.runs if picked else r.runs %}
+                {% set mine = [r.have.on_hand + r.have.in_flight - r.have.claimed, 0] | max %}
+                <tr data-build-cost-per-run="{{ r.build_cost }}" data-sell-price="{{ r.buy_each if r.buy_each is not none else r.build_cost / r.units_per_run }}" data-units-per-run="{{ r.units_per_run }}"
+                    data-repricing-per-run="0" data-jobs="{{ r.jobs | length }}">
+                    <td><input type="checkbox" name="item_id" value="{{ r.item_id }}" aria-label="Make {{ r.product_name }}"{{ " checked" if picked or (not shopping_list and has_a_slot) else "" }}>
+                        <input type="hidden" name="part_{{ r.item_id }}" value="{{ r.product_type_id }}:{{ r.units_per_run }}:{{ r.product_name }}"></td>
+                    <td class="txt name" title="{{ r.blueprint_name }}, {{ "original" if r.is_bpo else "copy" }}, ME {{ r.material_efficiency }}"><div><span>{{ r.product_name }}
+                        {%- if r.units_per_run != 1 %} <span class="muted" title="One run makes this many.">&times;{{ "{:,}".format(r.units_per_run) }}</span>{% endif %}</span>
+                        {%- if r.buy_each is none %} <span class="tag warn" title="Nobody is selling any at {{ selected_hub }}, so what it would save isn't known. Your builds need it.">none for sale</span>{% endif %}
+                        {%- if r.today %} <span class="tag warn" title="It costs about {{ r.today.price | price }} now, and {{ r.today.normal | price }} is normal over the last three months. This row counts {{ r.buy_each | price }}. At the normal price building them would {{ "save" if r.today.normal * r.units >= r.batch_cost else "cost you" }} {{ (r.today.normal * r.units - r.batch_cost) | abs | price }}{{ "" if r.today.normal * r.units >= r.batch_cost else " more" }}.">price is high</span>{% endif %}
+                        {{- parts_tag(r, selected_hub) }}{{ short_tag(r, selected_hub) }}</div></td>
+                    {% set people = r.jobs | map(attribute="who") | unique | list %}
+                    <td class="txt who{% if not has_a_slot %} muted{% endif %}" title="{% if not has_a_slot %}No slot free. The best for it would be {% endif %}{% for job in r.jobs %}{{ job.who }}: {{ "{:,}".format(job.runs) }} run{{ "s" if job.runs != 1 else "" }}{% if not loop.last %}, {% endif %}{% endfor %}">{{ people | join(", ") }}</td>
+                    <td data-sort="{{ r.runs }}"><input type="number" name="runs_{{ r.item_id }}" value="{{ runs }}" data-suggested="{{ r.runs }}" min="1" step="1" aria-label="Runs of {{ r.product_name }}" oninput="recalcOpportunityRow(this)"></td>
+                    <td data-sort="{{ r.takes | int if r.takes is not none else "" }}">{{ takes(r.takes, r.runs) }}</td>
+                    <td title="{{ "{:,}".format(r.have.on_hand) }} in a hangar and {{ "{:,}".format(r.have.in_flight) }} in jobs. Your Build Plan is going to use {{ "{:,}".format(r.have.claimed) if r.have.claimed else "none" }} of them.">{{ "{:,}".format(mine) if mine else "&mdash;" | safe }}</td>
+                    <td>{{ "{:,.0f}".format([r.used_a_month, 1] | max) }}</td>
+                    <td><span data-isk-each="{{ r.build_cost }}">{{ r.batch_cost | price }}</span></td>
+                    {% if r.buy_each is none %}<td class="spare muted">&mdash;</td><td class="muted">&mdash;</td>
+                    {% else %}<td class="spare"><span data-isk-each="{{ r.buy_each * r.units_per_run }}">{{ (r.buy_each * r.units) | price }}</span></td>
+                    <td title="{{ "%.0f"|format(r.saves / (r.buy_each * r.units) * 100) }}% of what buying them costs."><span class="good" data-isk-each="{{ r.saves / r.runs }}">{{ r.saves | price }}</span></td>{% endif %}
+                    <td class="spare">{% if r.sells %}<span title="You could expect to sell about {{ "{:,.0f}".format(r.sells.a_day) if r.sells.a_day >= 10 else "{:,.1f}".format(r.sells.a_day) }} a day at {{ selected_hub }}.">{{ r.sells.each | price }} each</span>{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% if start.skills %}
+        <p class="left-out" title="EVE may want other skills first before one of these can be trained.">{% for s in start.skills[:3] %}<strong>{{ s.skill }} {{ s.level }}</strong> is the one skill {{ in_words(s.who) }} {{ "is" if s.who | length == 1 else "are" }} missing to make {{ in_words(s.parts) }}.{% if not loop.last %} {% endif %}{% endfor %}</p>
+        {% endif %}
+        {{ why_left_out() }}
+        <div class="bar actions">
+            <span id="picked-count" class="muted">Tick the ones to make</span>
+            <button type="submit" class="btn push" title="What to buy for the ticked ones.">Make shopping list</button>
+            <button type="submit" class="btn primary" formaction="/production/start/parts" title="As parts for your own builds. The Jobs page then says who starts what. They leave this list until they are done.">Add to my build plan</button>
+        </div>
+    </form>
+    {% else %}
+    <div class="empty">
+        <p><strong>No part is worth making right now.</strong></p>
+        <p>You have enough for {{ ahead(parts_weeks) }} of what your builds use, or buying it costs about as little. Pick more weeks above to make them further ahead.</p>
+    </div>
+    {{ why_left_out() }}
+    {% endif %}
+    </div>
+    {% endif %}
+</div>

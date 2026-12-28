@@ -167,6 +167,7 @@ auth.get_token = fake_get_token
 mu.get_token = fake_get_token
 
 LEGACY_STRUCTURE_ID = 1_055_290_199_999
+mu._LEGACY_TEXT_CHECKED.clear()     # looked for once per run of the app
 conn = db.get_connection()
 conn.execute(
     "INSERT INTO stations (location_id, name, system_id, is_structure, last_attempted_at) VALUES (?, ?, NULL, 1, ?)",

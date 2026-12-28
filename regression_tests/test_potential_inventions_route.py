@@ -61,7 +61,7 @@ assert resp.status_code == 200, resp.status_code
 html = resp.get_data(as_text=True)
 assert "Widget I Blueprint" in html
 assert "Widget II Blueprint" in html
-assert "Potential Inventions" in html
+assert "Potential inventions" in html
 print("OK: populated potential_inventions route renders 200 with expected content")
 
 # Cold-cache state
@@ -69,7 +69,7 @@ st.peek_full_hub_caches = lambda: None
 resp2 = client.get("/production?activity=potential_inventions&hub=Jita")
 assert resp2.status_code == 200
 html2 = resp2.get_data(as_text=True)
-assert "isn't warm yet" in html2
+assert "Market prices haven't been loaded yet" in html2
 print("OK: cold-cache potential_inventions route renders 200 with warm-cache prompt")
 
 # Empty (no candidates) state
@@ -77,7 +77,7 @@ st.peek_full_hub_caches = lambda: {"Jita": {}}
 resp3 = client.get("/production?activity=potential_inventions&hub=Jita")
 assert resp3.status_code == 200
 html3 = resp3.get_data(as_text=True)
-assert "No potential inventions found" in html3
+assert "Nothing you own can be invented from and priced at Jita" in html3
 print("OK: empty-candidates potential_inventions route renders 200 with empty message")
 
 print()

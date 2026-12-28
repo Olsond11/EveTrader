@@ -67,7 +67,7 @@ for cid, nm, prim in ((DIRECTOR, "Pilot Alpha", 1), (FACTORY_MANAGER, "Alt", 0))
     conn.execute("INSERT INTO characters (character_id, name, is_primary, is_active, added_at, corporation_id) "
                  "VALUES (?, ?, ?, 1, ?, ?)", (cid, nm, prim, now, CORP))
 conn.execute("INSERT INTO corporations (corporation_id, name, ticker, fetched_at) "
-             "VALUES (?, 'CidCo', 'CID', ?)", (CORP, now))
+             "VALUES (?, 'Test Corp', 'CID', ?)", (CORP, now))
 conn.execute("INSERT INTO sde_blueprint_products (blueprint_type_id, activity_id, product_type_id, quantity, probability) "
              "VALUES (100, 1, 300, 10, NULL)")
 conn.execute("INSERT INTO sde_blueprint_materials (blueprint_type_id, activity_id, material_type_id, quantity) "
@@ -86,6 +86,7 @@ st.get_hub_cache_status = lambda: {"has_data": True, "seconds_remaining": 200}
 import esi_client as ec
 import manufactured_lots
 import industry_calculator as ic
+test_support.block_market_prices()
 import app as flaskapp
 
 CORP_JOB = {
@@ -182,7 +183,7 @@ print("=" * 72)
 
 flaskapp.fetch_item_names = lambda ids: []
 flaskapp.store_items = lambda names: None
-flaskapp.fetch_corporation_info = lambda cid: {"name": "CidCo", "ticker": "CID"}
+flaskapp.fetch_corporation_info = lambda cid: {"name": "Test Corp", "ticker": "CID"}
 
 
 def forbidden(*a, **k):

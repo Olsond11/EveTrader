@@ -22,6 +22,7 @@ Each of those is asserted below, because each one, admitted, produces a
 confident wrong number rather than a visible failure.
 """
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 import test_support
 test_support.install_stubs()
@@ -52,9 +53,14 @@ EARLY_BP = 1001
 JITA = 60003760
 
 
+# Relative to the clock: this was a fixed 2026-12-20, so the whole file
+# started failing on that date with nothing wrong in the app.
+NOT_EXPIRED = (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def contract(cid, price, volume=0.01, type_="item_exchange", issued="2026-11-20T00:00:00Z"):
     return {"contract_id": cid, "type": type_, "price": price, "volume": volume,
-            "date_issued": issued, "date_expired": "2026-12-20T00:00:00Z",
+            "date_issued": issued, "date_expired": NOT_EXPIRED,
             "start_location_id": JITA}
 
 

@@ -31,7 +31,7 @@ html = resp.get_data(as_text=True)
 # The scan-progress-wrap div's class attribute must NOT include "visible"
 # once status has been reset to idle before rendering.
 import re
-m = re.search(r'<div id="scan-progress" class="([^"]*)"', html)
+m = re.search(r'<span id="scan-progress" class="([^"]*)"', html)
 assert m, "could not find scan-progress div in rendered HTML"
 classes = m.group(1)
 assert "visible" not in classes, f"BUG STILL PRESENT: scan-progress-wrap still has 'visible' class after a 'done' scan: class=\"{classes}\""
@@ -49,7 +49,7 @@ print("OK: global SCAN_PROGRESS was reset to idle in place, not just masked for 
 # post-scan redirect).
 resp2 = client.get("/arbitrage")
 html2 = resp2.get_data(as_text=True)
-m2 = re.search(r'<div id="scan-progress" class="([^"]*)"', html2)
+m2 = re.search(r'<span id="scan-progress" class="([^"]*)"', html2)
 assert "visible" not in m2.group(1), f"BUG STILL PRESENT on a later, unrelated page load: class=\"{m2.group(1)}\""
 print("OK: a later, unrelated page load also stays idle (not just the immediate post-scan one)")
 
@@ -59,7 +59,7 @@ app_module.SCAN_PROGRESS["percent"] = 100
 app_module.SCAN_PROGRESS["message"] = "Scan failed: boom"
 resp3 = client.get("/arbitrage")
 html3 = resp3.get_data(as_text=True)
-m3 = re.search(r'<div id="scan-progress" class="([^"]*)"', html3)
+m3 = re.search(r'<span id="scan-progress" class="([^"]*)"', html3)
 assert "visible" not in m3.group(1), f"BUG STILL PRESENT for 'error' status: class=\"{m3.group(1)}\""
 assert app_module.SCAN_PROGRESS["status"] == "idle"
 print("OK: an 'error'-status scan also resets to idle, same as 'done'")
@@ -73,7 +73,7 @@ app_module.SCAN_PROGRESS["hub_total"] = 8
 app_module.SCAN_PROGRESS["hub_done"] = 3
 resp4 = client.get("/arbitrage")
 html4 = resp4.get_data(as_text=True)
-m4 = re.search(r'<div id="scan-progress" class="([^"]*)"', html4)
+m4 = re.search(r'<span id="scan-progress" class="([^"]*)"', html4)
 assert "visible" in m4.group(1), f"a genuinely running scan's progress bar should stay visible: class=\"{m4.group(1)}\""
 assert app_module.SCAN_PROGRESS["status"] == "running", f"a running scan must not be reset, got {app_module.SCAN_PROGRESS['status']}"
 assert app_module.SCAN_PROGRESS["percent"] == 42

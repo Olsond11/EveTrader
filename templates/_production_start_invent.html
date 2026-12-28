@@ -1,0 +1,186 @@
+{#
+   What to start, the science slots: the Tech 2 blueprints worth inventing
+   (2026-12-24). what_to_invent.choose does the picking, this shows it. The
+   other side is _production_start.html, and works the same way: what there are
+   slots for is ticked, the rest is under it, a row follows its number, one button makes the shopping list.
+#}
+{% from "_macros.html" import info, rates_from with context %}
+{% from "_production_macros.html" import a_day, decryptor_tag, hub_select, jobs_to_start, left_out, more_band, plan_slots, price_tags, prices_from, prices_needed, sell_at, sell_at_rule, shopping_list_pane, short_tag, start_sides, start_url, takes, parts_tag, parts_rule, you_have with context %}
+{% set rows = start.rows + start.more if start else [] %}
+{% set many_hubs = rows | selectattr("instead") | list | length > 0 %}
+{% if pi_shopping_list %}{{ shopping_list_pane(pi_shopping_list, "invent") }}{% endif %}
+
+{% macro many(n, one) %}{{ "{:,}".format(n) }} {{ one }}{{ "s" if n != 1 }}{% endmacro %}
+
+{% macro why_left_out() %}
+{{ left_out([
+    (start.too_dear, "over your limit"),
+    (start.planned, "on your Build Plan"),
+    (start.running, "being invented"),
+    (start.ready, "you have copies to build"),
+    (start.stocked, "you have enough of"),
+    (start.busy, "whose blueprint is in a job"),
+    (start.slow, "that sell too slowly"),
+    (start.thin, "that earn under 5%"),
+    (start.unchecked, "whose sales aren't looked up yet")], start.cannot) }}
+{% endmacro %}
+
+<div class="pane" id="view-table"{% if pi_shopping_list %} hidden{% endif %}>
+    <div class="bar">
+        {{ start_sides("invent") }}
+        <form method="get" action="/production" id="production-form">
+            <input type="hidden" name="activity" value="start">
+            <input type="hidden" name="side" value="invent">
+            {% if every_slot %}<input type="hidden" name="every_slot" value="1">{% endif %}
+            {{ hub_select(hub_names, selected_hub) }}
+            <label title="On inventing, not on building what comes out. Leave empty for no limit. The best ones that fit are kept.">Spend up to
+                <input type="number" class="wide" name="spend" id="spend" min="0" step="any" value="{{ "%g"|format(spend) if spend else "" }}" placeholder="no limit" onchange="this.form.submit()"> million ISK
+            </label>
+        </form>
+        <input type="search" class="find" id="find-item" placeholder="Find an item" aria-label="Find an item in this list">
+        {% if pi_shopping_list %}<button type="button" class="btn" data-view="view-list">Shopping list &rarr;</button>{% endif %}
+        {% if start %}<span class="push">{{ prices_from(selected_hub, hub_cache_status) }}</span>{% endif %}
+        {% call info("what to invent") %}
+The science slots your characters have free, filled with the Tech 2 blueprints that would earn the most.
+        <br><br>
+        <strong>Start with</strong> is the job for now. Inventing uses up runs of a Tech 1 copy: if you hold enough, you can invent straight
+        away. If not, the original is copied first, for just the runs it takes, and you invent after that.
+        <br><br>
+        <strong>How many.</strong> Enough attempts to have {{ cover_days | int }} days of sales on top of what you have, the "days of stock" on the
+        Build Plan. The blueprint copies you hold already come off it, and so do attempts that are running.
+        <br><br>
+        {{ sell_at_rule("The row") }}
+        <br><br>
+        <strong>Chance</strong> is for the character named. What comes out is what to expect on average. A handful of attempts can do a lot
+        better or worse.
+        <br><br>
+        <strong>A green tag like "Parity"</strong> is a decryptor worth its price: one on every attempt, and each unit you sell earns at least a
+        tenth more than without. It is in every figure on the row, on the shopping list, and goes to your Build Plan with it. You can
+        turn them off under Options.
+        <br><br>
+        <strong>Which first.</strong> The ones that earn the most in those days for each job you have to start, copying included. A long job counts for
+        more than one: up to {{ away_hours }} hours is one job, and {{ collect_hours }} hours are added for the time until you collect it. They get the free slots and are
+        ticked. The rest is under them, for you to pick from. Click a heading to sort by it.
+        <br><br>
+        <strong>A day</strong> is how many you could expect to sell.
+        <br><br>
+        <strong>Earns</strong> is after inventing, building, {{ "%.2f"|format(sell_fees.tax * 100) }}% sales tax, the broker fee ({{ "%.2f"|format(sell_fees.broker * 100) }}% at {{ selected_hub }}) and what
+        repricing your orders usually costs you. {{ rates_from(sell_fees.source) }}
+        <br><br>
+        {{ parts_rule("the row") }}
+        <br><br>
+        <strong>Takes</strong> is for an NPC station. A player structure can be quicker.
+        <br><br>
+        <strong>Left out</strong>, along the bottom, names what else would pay and why it isn't here. "Too slowly" means one invented copy
+        would make more than a month of sales, and "under 5%" that a small drop in price would eat it up.
+        {% endcall %}
+    </div>
+
+    {% if not start %}
+    {{ prices_needed("Picking what to invent needs to know what everything sells for.", hub_cache_status) }}
+    {% else %}
+    <div class="stats">
+        <div class="stat"><small>Science slots free</small><strong>{{ start.slots_free }} <small>of {{ start.slots_total }}</small></strong></div>
+        {{ plan_slots(start, "invent", "copying or inventing job") }}
+        {{ jobs_to_start(start) }}
+        <div class="stat" title="Datacores, job fees and any decryptors. Materials you have count at what you paid."><small>Ticked, to invent</small><strong id="start-cost">{{ start.cost | price }}</strong></div>
+        <div class="stat" title="Building everything the ticked ones can be expected to bring, once the copies are there."><small>Then to build</small><strong id="start-later">{{ start.rows | sum(attribute="build_cost") | price }}</strong></div>
+        <div class="stat" title="On average, when all of it has been built and sold."><small>Ticked, earns</small><strong id="start-earns" class="good">{{ start.earns | price }}</strong></div>
+    </div>
+    {% if rows %}
+    <form method="post" action="/production/potential_inventions/shopping_list" id="shopping-list-form" class="pane">
+        <input type="hidden" name="tab" value="start">
+        <input type="hidden" name="hub" value="{{ selected_hub }}">
+        <input type="hidden" name="spend" value="{{ "%g"|format(spend) if spend else "" }}">
+        <input type="hidden" name="every_slot" value="{{ "1" if every_slot else "" }}">
+        <div class="scroller">
+            <table class="list invents" data-sortable data-sell-fee-rate="{{ sell_fees.rate }}">
+                <thead>
+                    <tr>
+                        <th><input type="checkbox" id="tick-all" checked aria-label="Tick or untick all of them"></th>
+                        <th class="txt name">Item</th>
+                        <th class="txt" title="The job to start now. After copying, you invent.">Start with</th>
+                        <th class="txt" title="Who could start it: they have the skills and a free slot.">Who</th>
+                        {% if many_hubs %}<th class="txt" title="The hub it earns the most at. In green when that isn't {{ selected_hub }}: point at it for how much more.">Sell at</th>{% endif %}
+                        <th title="How long that job takes, or the longest of them.">Takes</th>
+                        <th title="Attempts at inventing it. The figures on the row follow it.">Attempts</th>
+                        <th class="spare" title="Of one attempt, for that character.">Chance</th>
+                        <th class="extra" title="In a hangar, on the market and in jobs.">You have</th>
+                        <th title="How many you can expect to be able to build from what comes out.">Makes</th>
+                        <th class="spare" title="How many of a day's sales you could expect to be yours. Point at one for how many sell there in all.">A day</th>
+                        <th title="Datacores, job fees and any decryptors, for all of the attempts.">To invent</th>
+                        <th class="spare" title="Building all of it, once the copies are there.">Then to build</th>
+                        <th title="What you can expect to keep, after inventing, building, fees and repricing.">Earns</th>
+                        <th class="extra" title="On everything it costs.">%</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for r in rows %}
+                {% if loop.index0 == start.rows | length %}{{ more_band(start, start.more | length, 14 + many_hubs, "invent", "science") }}{% endif %}
+                {% set has_a_slot = loop.index0 < start.rows | length %}
+                {% set picked = (pi_shopping_list.blueprints | selectattr("item_id", "equalto", r.source_item_id) | first) if pi_shopping_list else none %}
+                {% set attempts = picked.attempts if picked else r.attempts %}
+                {% set copying = r.activity == 5 %}
+                {% set people = r.jobs | map(attribute="who") | unique | list %}
+                {% set spent = r.invent_cost + r.build_cost %}
+                {# What the T1 copies he has are good for already: a copying job is for the rest. #}
+                {% set held = r.attempts - r.jobs[0].runs if copying else 0 %}
+                <tr data-build-cost-per-run="{{ spent / r.attempts }}" data-now-per-run="{{ r.invent_cost / r.attempts }}"
+                    data-sell-price="{{ r.sell_price }}" data-units-per-run="{{ r.units / r.attempts }}"
+                    data-repricing-per-run="{{ r.repricing / r.attempts }}" data-sell-fee-rate="{{ r.sell_fee_rate }}" data-jobs="{{ r.jobs | length }}">
+                    <td><input type="checkbox" name="source_item_id" value="{{ r.source_item_id }}" aria-label="Put {{ r.product_name }} on the shopping list"{{ " checked" if picked or (not pi_shopping_list and has_a_slot) else "" }}>
+                        <input type="hidden" name="plan_{{ r.source_item_id }}" value="{{ r.product_type_id }}:{{ r.plan_units }}:{{ r.attempts }}:{{ r.decryptor.key if r.decryptor }}:{{ r.product_name }}">
+                        {% if r.instead %}<input type="hidden" name="sell_hub_{{ r.source_item_id }}" value="{{ r.sell_hub }}">{% endif %}
+                        {% if r.decryptor %}<input type="hidden" name="decryptor_{{ r.source_item_id }}" value="{{ r.decryptor.key }}">{% endif %}</td>
+                    <td class="txt name" title="From {{ r.source_blueprint_name }}. A success gives a copy with {{ many(r.final_runs, "run") }}."><div><span>{{ r.product_name }}</span>
+                        {%- if r.attempts_wanted %} <span class="tag" title="{{ many(r.attempts_wanted, "attempt") }} would last you {{ cover_days | int }} days. There aren't enough free slots, or runs on your T1 copies, for all of them.">{{ "{:,}".format(r.attempts_wanted - r.attempts) }} short</span>{% endif %}
+                        {%- if r.thin_order_book %} <span class="tag" title="Fewer than 2 orders, or under 500k ISK of them, on the better side of the market here. The price could be anybody's guess.">thin book</span>{% endif %}
+                        {{- decryptor_tag(r) }}{{ price_tags(r, "one success") }}{{ parts_tag(r, selected_hub) }}{{ short_tag(r, selected_hub) }}</div></td>
+                    <td class="txt"{% if copying %} title="Copy {{ r.source_blueprint_name }}, {{ many(r.jobs[0].runs, "run") }} in all. Then invent{% if r.invent_takes %}, which takes {{ r.invent_takes | how_long }}{% endif %}.{% if r.copying_fee is none %} What EVE charges for the copying isn't known and isn't counted.{% endif %}"{% endif %}>
+                        {%- if copying %}Copy <span class="muted"><span data-units-each="1" data-less="{{ held }}">{{ "{:,}".format(r.jobs[0].runs) }}</span> run{{ "s" if r.jobs[0].runs != 1 }}</span>{% else %}Invent{% if r.jobs | length > 1 %} <span class="muted">{{ r.jobs | length }} jobs</span>{% endif %}{% endif %}</td>
+                    <td class="txt who{% if not has_a_slot %} muted{% endif %}" title="{% if not has_a_slot %}No slot free. The best for it would be {% endif %}{% for job in r.jobs %}{{ job.who }}: {{ many(job.runs, "run" if copying else "attempt") }}{% if not loop.last %}, {% endif %}{% endfor %}">{{ people | join(", ") }}</td>
+                    {% if many_hubs %}<td class="txt">{{ sell_at(r) }}</td>{% endif %}
+                    <td data-sort="{{ r.takes | int if r.takes is not none else "" }}">{{ takes(r.takes, r.attempts - held, held) }}</td>
+                    <td data-sort="{{ r.attempts }}"><input type="number" name="runs_{{ r.source_item_id }}" value="{{ attempts }}" data-suggested="{{ r.attempts }}" min="1" step="1" aria-label="Attempts at {{ r.product_name }}" oninput="recalcOpportunityRow(this)"></td>
+                    <td class="spare" title="{{ "%.1f"|format(r.successes) }} successes to expect of {{ many(r.attempts, "attempt") }}.">{{ "%.0f"|format(r.chance * 100) }}%</td>
+                    <td class="extra">{{ you_have(r.have) }}</td>
+                    <td data-sort="{{ r.units }}" title="With what you have, {{ r.lasts_days | days("words") }} of sales.">~<span data-units-each="{{ r.units / r.attempts }}">{{ "{:,.0f}".format([r.units, 1] | max) }}</span></td>
+                    <td class="spare">{{ a_day(r) }}</td>
+                    <td><span data-isk-each="{{ r.invent_cost / r.attempts }}">{{ r.invent_cost | price }}</span></td>
+                    <td class="spare"><span data-isk-each="{{ r.build_cost / r.attempts }}">{{ r.build_cost | price }}</span></td>
+                    <td class="cell-margin"><span class="value good">{{ r.batch_earns | price }}</span></td>
+                    <td class="cell-margin-pct extra" data-sort="{{ r.batch_earns / spent * 100 }}"><span class="value good">{{ "{:+.1f}".format(r.batch_earns / spent * 100) }}%</span></td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {{ why_left_out() }}
+        <div class="bar actions">
+            <span id="picked-count" class="muted">Tick the ones to invent</span>
+            <label title="Prices the list at both hubs, so you can see which is cheaper.">Compare with
+                <select name="compare_hub" id="compare_hub">
+                    <option value="">no other hub</option>
+                    {% for h in hub_names %}{% if h != selected_hub %}
+                    <option value="{{ h }}" {{ "selected" if h == compare_hub else "" }}>{{ h }}</option>
+                    {% endif %}{% endfor %}
+                </select>
+            </label>
+            <button type="submit" class="btn push" formaction="/production/start/plan" title="The Build Plan then keeps track of each one from copying to building: what to do next, who, and what to buy for it. They leave this list, and their slots are kept for them.">Add to my build plan</button>
+            <button type="submit" class="btn primary" title="The datacores and decryptors for the ticked ones.">Make shopping list</button>
+        </div>
+    </form>
+    {% else %}
+    <div class="empty">
+        {% if not start.slots_free %}
+        <p><strong>No science slot is free right now.</strong></p>
+        <p>Nothing else would be worth inventing either.</p>
+        {% else %}
+        <p><strong>Nothing you have a blueprint for is worth inventing at {{ selected_hub }}'s prices.</strong></p>
+        <p>What would pay, you have {{ cover_days | int }} days of already, have copies for, or have planned. Try another hub above.</p>
+        {% endif %}
+    </div>
+    {{ why_left_out() }}
+    {% endif %}
+    {% endif %}
+</div>

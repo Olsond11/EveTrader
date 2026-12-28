@@ -6,12 +6,10 @@ test_support.install_stubs()
 
 import arbitrage_calculator as ac
 
-# All 5 hubs present but empty -- enough to satisfy can_broaden's
-# "hub_caches has every other hub" check without needing any real order
-# data, since we're only testing the cache KEY/reuse behavior, not route
-# content.
+# Every hub present but empty: we're only testing the cache KEY/reuse
+# behavior, not route content.
 EMPTY_HUB_CACHES = {hub: {} for hub in ac.TRADE_HUBS}
-ac.get_or_build_hub_caches = lambda: EMPTY_HUB_CACHES
+ac.get_or_build_hub_caches = lambda hubs: EMPTY_HUB_CACHES
 
 # Controllable fee rates. BOTH are stubbed, because the scan resolves two
 # of them now: sales tax always, and the broker rate whenever the exit is a
@@ -22,7 +20,7 @@ ac.get_or_build_hub_caches = lambda: EMPTY_HUB_CACHES
 _fee_rate_holder = {"value": 0.05}
 _broker_rate_holder = {"value": 0.02}
 ac.get_effective_fee_rate = lambda: _fee_rate_holder["value"]
-ac.get_effective_fee_components = lambda: (_fee_rate_holder["value"], _broker_rate_holder["value"], "stub")
+ac.get_effective_fee_components = lambda location_id=None: (_fee_rate_holder["value"], _broker_rate_holder["value"], "stub")
 
 # Count real scan work (scan_direction) -- a cache HIT returns before ever
 # calling this; a cache MISS calls it (twice: outbound + inbound).
@@ -99,6 +97,21 @@ assert len(scan_direction_calls) == 0, (
     f"depend on that rate -- throwing the entry away is pure wasted work."
 )
 print("OK: an instant-exit scan ignores the broker rate entirely")
+
+# --- The broker fee is the one of the hub you SELL at (2026-12-23): EVE
+# takes 1.15% from the maintainer at Dodixie and 1.5% where he has no standings.
+import market_universe as mu
+rates = {station: 0.01 + n / 1000 for n, station in enumerate(mu.HUB_STATIONS.values())}
+ac.get_effective_fee_components = lambda location_id=None: (0.05, rates[location_id], "stub")
+used, capped = [], []
+ac.scan_direction = lambda origin, destination, *a, broker_fee_rate=None, **k: used.append(broker_fee_rate) or []
+ac.cap_to_daily_volume = lambda results, *a, broker_fee_rate=None, **k: capped.append(broker_fee_rate) or []
+ac.scan_hub_against_all("Dodixie", cargo_m3=5000)
+home = rates[mu.HUB_STATIONS["Dodixie"]]
+others = [rates[station] for hub, station in mu.HUB_STATIONS.items() if hub != "Dodixie"]
+assert sorted(used[0::2]) == sorted(others) and set(used[1::2]) == {home}, (used, "out sells there, back sells here")
+assert capped == used, "and again when a route is cut down to what sells"
+print("OK: each way of each route pays the broker fee of the hub it sells at")
 
 ac.scan_direction = _real_scan_direction
 print("ALL CASES PASSED")

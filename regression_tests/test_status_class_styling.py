@@ -51,7 +51,9 @@ for name in sorted(os.listdir(TEMPLATES)):
     if not name.endswith(".html"):
         continue
     html = open(os.path.join(TEMPLATES, name), encoding="utf-8").read()
-    extends_base = "extends" in html and "base.html" in html
+    # A partial (_macros.html, _production_*.html) is only ever part of a page
+    # that extends base.html.
+    extends_base = name.startswith("_") or ("extends" in html and "base.html" in html)
     available = (html + base) if extends_base else html
     for cls in STATUS_CLASSES:
         # class="bad", class="x bad", class="{{ 'bad' if ... }}"

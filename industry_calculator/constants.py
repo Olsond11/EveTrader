@@ -19,6 +19,7 @@ from db import get_setting, set_setting, DATA_DIR
 MANUFACTURING_ACTIVITY_ID = 1  # matches sde_import.ACTIVITY_NAME_TO_ID["manufacturing"]
 TIME_EFFICIENCY_ACTIVITY_ID = 3
 MATERIAL_EFFICIENCY_ACTIVITY_ID = 4
+COPYING_ACTIVITY_ID = 5
 INVENTION_ACTIVITY_ID = 8
 
 # activity_id -> the string ESI's /industry/systems/ (and this app's own
@@ -32,6 +33,7 @@ ACTIVITY_COST_INDEX_NAMES = {
     MANUFACTURING_ACTIVITY_ID: "manufacturing",
     TIME_EFFICIENCY_ACTIVITY_ID: "researching_time_efficiency",
     MATERIAL_EFFICIENCY_ACTIVITY_ID: "researching_material_efficiency",
+    COPYING_ACTIVITY_ID: "copying",
     INVENTION_ACTIVITY_ID: "invention",
 }
 

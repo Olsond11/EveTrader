@@ -43,7 +43,7 @@ resp = client.get("/production")
 assert resp.status_code == 200
 body = resp.get_data(as_text=True)
 assert "Setting up blueprint data" in body, "expected the importing page, got something else"
-assert "activity-tabs" not in body, "must NOT have fallen through to the real production page"
+assert "production-tabs" not in body, "must NOT have fallen through to the real production page"
 print("OK: /production shows the importing page when SDE data is missing")
 
 # The GET above should have started an import (via start_sde_import_if_needed
@@ -67,7 +67,7 @@ print(f"OK: unpatched network path fails safely into 'error' status ({status_sna
 # that still exercises on_progress, then retry via the real endpoint. ---
 FAKE_BLUEPRINT_COUNT = 7
 
-async def fake_fetch_all_blueprints(max_workers=15, on_progress=None):
+async def fake_fetch_all_blueprints(max_workers=15, on_progress=None, only=None):
     results = []
     for i in range(FAKE_BLUEPRINT_COUNT):
         bp_id = 10000 + i
@@ -86,6 +86,15 @@ async def fake_fetch_all_blueprints(max_workers=15, on_progress=None):
     return results
 
 sde_import._fetch_all_blueprints = fake_fetch_all_blueprints
+ore_fetches = []
+
+
+async def fake_fetch_all_ores(max_workers=15, on_progress=None):
+    ore_fetches.append(1)
+    return [(1230, {"name": {"en": "Veldspar"}, "portion_size": 100, "volume": 0.1, "dogma_attributes": {},
+                    "type_materials": {"34": {"material_type_id": 34, "quantity": 400}}})]
+
+sde_import._fetch_all_ores = fake_fetch_all_ores
 # Name backfill makes a real ESI call too (fetch_item_names) -- stub it out
 # so this test stays fully offline; best-effort per _backfill_item_names's
 # own try/except, so a stub raising is a fine, realistic stand-in for "ESI
@@ -125,10 +134,10 @@ assert product_count == FAKE_BLUEPRINT_COUNT, f"expected {FAKE_BLUEPRINT_COUNT} 
 print(f"OK: all {FAKE_BLUEPRINT_COUNT} fake blueprints' materials/products actually landed in the DB")
 
 # --- Case 3: GET /production now falls through to the real page. ---
-resp = client.get("/production")
+resp = client.get("/production", follow_redirects=True)
 body = resp.get_data(as_text=True)
 assert "Setting up blueprint data" not in body, "should no longer show the importing page"
-assert "activity-tabs" in body, "expected the real production page now"
+assert "production-tabs" in body, "expected the real production page now"
 print("OK: /production renders the real page once SDE data is present")
 
 # --- Case 4: start_sde_import_if_needed() is a safe no-op once data is
@@ -153,5 +162,53 @@ data = resp.get_json()
 assert data["status"] == "done"
 assert data["percent"] == 100
 print("OK: GET /sde_import/status returns the current status as JSON")
+
+# --- Case 6 (2026-12-22): the ores come too, and both can be fetched again
+# from the Settings page. Each needed a Python command before. ---
+
+
+def ores():
+    conn = db.get_connection()
+    try:
+        return conn.execute("SELECT COUNT(*) FROM sde_ores").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def wait_for(what, said):
+    deadline = time.time() + 10
+    while not what():
+        assert time.time() < deadline, said
+        time.sleep(0.02)
+
+wait_for(lambda: ores() == 1, "the ore table never arrived")
+app_module.start_ore_import_if_needed()
+time.sleep(0.1)
+assert len(ore_fetches) == 1, "it is there already"
+conn = db.get_connection()
+conn.execute("DELETE FROM sde_ores")
+conn.commit()
+conn.close()
+app_module.start_ore_import_if_needed()
+wait_for(lambda: ores() == 1, "a database with blueprints and no ores has to get them at startup")
+print("OK: the ore table is fetched without being asked for")
+
+FAKE_BLUEPRINT_COUNT += 1
+assert client.post("/sde_import/update").get_json()["status"] == "running"
+wait_for(lambda: len(ore_fetches) == 3, "the update has to bring the ores")
+assert client.get("/sde_import/status").get_json()["status"] == "done"
+conn = db.get_connection()
+assert conn.execute("SELECT COUNT(*) FROM sde_blueprint_materials").fetchone()[0] == FAKE_BLUEPRINT_COUNT, (
+    "Update has to fetch again although there is data already")
+conn.close()
+page = client.get("/settings").get_data(as_text=True)
+assert "Update game data" in page and time.strftime("%B %Y") in page, "and Settings says when that was"
+print("OK: Update game data fetches both again")
+
+sde_import._fetch_all_blueprints = _raise
+client.post("/sde_import/update")
+wait_for(lambda: client.get("/sde_import/status").get_json()["status"] == "error", "a failure has to show")
+assert app_module._sde_data_present(), "and must leave what was there"
+print("OK: one that fails leaves the old data alone")
 
 print("ALL CASES PASSED")

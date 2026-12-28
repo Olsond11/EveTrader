@@ -71,7 +71,7 @@ conn.execute("INSERT INTO stations (location_id, name, system_id, is_structure) 
 conn.execute("INSERT INTO characters (character_id, name, is_primary, is_active, added_at, corporation_id) "
              "VALUES (?, 'Pilot Alpha', 1, 1, ?, ?)", (CHAR, time.time(), CORP))
 conn.execute("INSERT INTO corporations (corporation_id, name, ticker, fetched_at) "
-             "VALUES (?, 'CidCo', 'CID', ?)", (CORP, time.time()))
+             "VALUES (?, 'Test Corp', 'CID', ?)", (CORP, time.time()))
 
 # Three recipes, one material each, so "enough / not enough" is unambiguous.
 for bp_type, product_type, material_type, per_run in [
@@ -193,7 +193,7 @@ assert "Gadget Blueprint" not in html, (
     "material for, so a row he'd have to go shopping for shouldn't be on this table at all."
 )
 assert "Sealed Blueprint" not in html
-assert "1 other blueprint" in html and "short at least one material" in html, (
+assert "1 short of a material" in html, (
     "the page didn't say how many blueprints it filtered out. A blueprint you own silently vanishing "
     "from a list is indistinguishable from a sync failure, which is why the count is shown."
 )
@@ -202,7 +202,7 @@ assert "Still needed for 1 more run" not in html, (
     "now, so a column of materials to go and buy contradicts the one promise this tab makes -- the maintainer read "
     "it as the filter not having worked."
 )
-assert "Structure #" not in html.split("Buildable Now")[-1][:4000], (
+assert "Structure #" not in html.split('id="production-tabs"')[-1][:6000], (
     "a raw Office/structure id is still being rendered as a station in the Buildable Now tab"
 )
 print("   page lists Widget Blueprint, hides 1, and says so")
@@ -222,7 +222,7 @@ assert "Nothing at this station can be built without buying something first" in 
     "with every blueprint short of materials the page fell back to 'owns no blueprints ... at this "
     "station', which is false -- it owns two and can't build either."
 )
-assert "owns no blueprints with an imported manufacturing recipe" not in html
+assert "This character owns no blueprints here" not in html
 print("   says nothing is buildable, not that nothing is owned")
 
 print("=" * 72)

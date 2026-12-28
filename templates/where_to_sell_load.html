@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info, ship_options with context %}
+{% block title %}EVE Trader - Take to {{ hub }}{% endblock %}
+{% block page_class %}fill{% endblock %}
+{#
+   One trip to one hub (2026-12-25): where_to_sell.load. What to pick up,
+   station by station, as much as the ship holds. Every tick is worked out
+   again on the server, so there is one way of filling a ship.
+#}
+{% block extra_style %}
+        a.btn { text-decoration: none; }
+        .list th.name { min-width: 200px; }
+        .list td.tick, .list th.tick { width: 26px; padding-right: 0; }
+        /* Nearly all of it is ticked, so a tick is no reason to stand out. */
+        .list tbody tr:has(input[type="checkbox"]:checked) > td { background: var(--panel); }
+        .list tbody tr.stop > td, .list tbody tr.stop:has(input[type="checkbox"]:checked) > td { position: sticky; top: 32px; z-index: 1; background: var(--panel-alt); }
+        .list tr.stop .station-link { font-weight: 600; font-size: inherit; }
+        .list tr.out td { color: var(--muted); }
+        .list tr.out .item-name { text-decoration: line-through; }
+        .cancel { color: var(--warn); }
+        #trip-form input[type=number] { width: 96px; }
+        #trip-form select { max-width: 210px; }
+        .later { flex: none; max-height: 34%; overflow-y: auto; padding: 7px 12px; border-top: 1px solid var(--line); background: var(--panel-alt); font-size: 13px; color: var(--muted); }
+        .later summary { cursor: pointer; }
+        .later ul { margin: 6px 0 2px; padding-left: 18px; columns: 2; }
+{% endblock %}
+{% macro size(m3) %}{{ "{:,.0f}".format(m3) if m3 >= 10 else "{:,.1f}".format(m3) if m3 >= 0.1 else "under 0.1" }}{% endmacro %}
+{% macro hops(jumps) %}{% if jumps is not none %}{{ jumps }} jump{{ "s" if jumps != 1 }}{% endif %}{% endmacro %}
+{% block content %}
+{% set trips = (trip.all_m3 / m3) | round(0, "ceil") | int %}
+        <div class="page-head">
+            <h1>Take to {{ hub }} {% call info("this list") %}
+One trip to {{ hub }}: what to pick up and where, as much as fits, with the most ISK for each cubic metre first.
+            <br><br>
+            {% if hub == home %}
+            {{ hub }} is your default hub, so this has what you built that is in hangars somewhere else and would sell best there, and what you have listed at another
+            station that would do better at {{ hub }}.
+            {% else %}
+            It has everything Where to sell says is better at {{ hub }}. Since you're going anyway, things marked <strong>by the way</strong> come along too: they are 10% better
+            there, but not by enough to make the trip for.
+            {% endif %}
+            Anything not worth 100,000 ISK where it lies is left there.
+            <br><br>
+            <strong>Untick a station</strong> you're not going by, and it stays off until you tick it again. Untick an item to leave it behind this once. The room goes to the next thing.
+            <br><br>
+            <strong>Worth there</strong> is what they'd bring you after fees, with 1% off for each day they take to sell. <strong>More</strong> is how much more that is than where they are now.
+            <br><br>
+            What your Build Plan is going to use isn't on the list.
+            {% endcall %}</h1>
+            <a class="btn" href="/orders/where">&larr; Where to sell</a>
+            <form method="get" action="/orders/where/load" id="trip-form" class="push">
+                <input type="hidden" name="hub" value="{{ hub }}">
+                <label title="Fills in the cargo space. The haulers use your trained skills when the app knows them, and don't count cargo expanders or rigs.">Ship
+                    <select id="ship">{{ ship_options(cargo_profiles, ship_cargo_presets, m3) }}</select></label>
+                <label>Cargo m&sup3; <input type="number" id="m3" name="m3" value="{{ "%g"|format(m3) if m3 < 1e6 else "%.0f"|format(m3) }}" min="1" step="any"></label>
+                <button type="submit" class="btn">Fill it</button>
+            </form>
+            <button type="button" class="btn" onclick="setWaypoint({{ hub_station }}, this)">Set destination</button>
+        </div>
+
+        <div class="box" style="flex: 1;">
+            {% if trip.stops %}
+            <div class="stats">
+                <div class="stat"><small>On board</small><strong>{{ size(trip.m3) if trip.m3 else 0 }} <small>of {{ size(m3) }} m&sup3;</small></strong></div>
+                <div class="stat" title="What it would bring you at {{ hub }}, after fees. It is also about what you'd lose with the ship."><small>Worth there</small><strong>{{ trip.worth | price }}</strong></div>
+                <div class="stat" title="Over leaving everything where it is."><small>More than where it is now</small><strong{% if trip.gain > 0 %} class="good"{% endif %}>{{ ("+" if trip.gain > 0) ~ (trip.gain | price) if trip.gain else "&mdash;"|safe }}</strong></div>
+                <div class="stat"><small>Everything worth taking</small><strong>{{ size(trip.all_m3) if trip.all_m3 else 0 }} <small>m&sup3;{% if trips > 1 %}, {{ trips }} trips{% endif %}</small></strong></div>
+                {% if hub != home and trip.jumps is not none %}<div class="stat"><small>From {{ home }}</small><strong>{{ hops(trip.jumps) }}</strong></div>{% endif %}
+            </div>
+            <div class="scroller" id="trip">
+            <table class="list">
+                <thead><tr><th class="tick"></th><th class="name txt">Item</th><th class="txt">Get it from</th><th>Take</th><th>m&sup3;</th><th title="What they'd bring you at {{ hub }}, after fees and with the wait counted.">Worth there</th><th title="How much more that is than where they are now.">More</th></tr></thead>
+                <tbody>
+                {% for stop in trip.stops %}
+                <tr class="stop"><td class="tick"><input type="checkbox" data-stop="{{ stop.station }}" aria-label="Go by {{ stop.name }}"{% if not stop.leave %} checked{% endif %}></td>
+                    <td class="txt" colspan="3" title="{{ stop.name }}"><button type="button" class="station-link" title="{{ stop.name }}. Click to set it as your destination." onclick="setWaypoint({{ stop.station }}, this)">{{ stop.name.split(" - ")[0] }}</button>
+                        <span class="muted">{% if stop.jumps is not none %}&middot; {{ hops(stop.jumps) }} to {{ hub }} {% endif %}{% if stop.leave %}&middot; not going by{% endif %}</span></td>
+                    <td>{{ size(stop.m3) if stop.m3 else "&mdash;"|safe }}</td><td colspan="2"></td></tr>
+                {% for line in stop.lines %}
+                {% set out = stop.leave or line.skip %}
+                <tr{% if out %} class="out"{% endif %}><td class="tick">{% if not stop.leave %}<input type="checkbox" data-line="{{ line.key }}" aria-label="Take {{ line.name }}"{% if not line.skip %} checked{% endif %}>{% endif %}</td>
+                    <td class="name" title="{{ line.name }}"><div class="item-cell"><span class="item-name">{{ line.name }}</span>
+                        {%- if line.by_the_way and hub != home %} <span class="tag" title="Better at {{ hub }}, but not by enough to go there for.">by the way</span>{% endif %}
+                        {%- if line.used_for %} <span class="tag" title="You also build with it: {{ line.used_for[:4] | join(", ") }}{% if line.used_for | length > 4 %} and {{ line.used_for | length - 4 }} more{% endif %}.{% if line.kept %} {{ "{:,}".format(line.kept) }} more stay behind for your Build Plan.{% endif %}">also a part</span>{% endif %}</div></td>
+                    <td class="txt">{% if line.listed %}<span class="cancel" title="It is up for sale here. Cancel the order and the units come back to your hangar. The broker fee you paid is gone.">Cancel your order</span>{% else %}<span title="{{ line.whose | join(", ") }}">{{ line.whose[:2] | join(", ") }}{% if line.whose | length > 2 %} +{{ line.whose | length - 2 }}{% endif %}</span>{% endif %}</td>
+                    <td>{% if out %}{{ "{:,}".format(line.have) }}{% else %}{{ "{:,}".format(line.take) }}{% if line.take < line.have %} <span class="muted">of {{ "{:,}".format(line.have) }}</span>{% endif %}{% endif %}</td>
+                    <td>{{ size(line.m3) }}</td>
+                    <td>{% if out %}<span class="muted">&mdash;</span>{% else %}{{ line.worth | price }}{% endif %}</td>
+                    <td{% if not out and line.gain and line.gain > 0 %} class="good"{% endif %}>{% if out or line.gain is none %}<span class="muted">&mdash;</span>{% else %}{{ "+" if line.gain > 0 }}{{ line.gain | price }}{% endif %}</td></tr>
+                {% endfor %}
+                {% endfor %}
+                </tbody>
+            </table>
+            </div>
+            {% else %}
+            <div class="empty"><p><strong>{% if trip.later %}Nothing fits in {{ size(m3) }} m&sup3;.{% else %}Nothing to take to {{ hub }}.{% endif %}</strong></p>
+                <p>{% if trip.later %}Fill in a bigger ship at the top.{% else %}What you have is as well off where it is, going by the prices the app has now.{% endif %}</p></div>
+            {% endif %}
+            {% if trip.unmeasured or trip.later %}
+            <details class="later"><summary>{% if trip.later %}{{ trip.later | length }} thing{{ "s" if trip.later | length != 1 }} for another trip ({{ size(trip.later | sum(attribute="m3")) }} m&sup3;).{% endif %}
+                {%- if trip.unmeasured %} {{ trip.unmeasured | length }} left out because the app doesn't know their size yet. It looks that up after the next data refresh.{% endif %}</summary>
+                <ul>{% for line in trip.later %}<li>{{ "{:,}".format(line.take) }} {{ line.name }}, {{ line.place | short_station }}, {{ size(line.m3) }} m&sup3;</li>{% endfor %}
+                    {% for name in trip.unmeasured %}<li>{{ name }}: size not known yet</li>{% endfor %}</ul></details>
+            {% endif %}
+        </div>
+{% endblock %}
+{% block extra_scripts %}
+<script>
+    (function () {
+        const form = document.getElementById('trip-form');
+        const ship = document.getElementById('ship');
+        const m3 = document.getElementById('m3');
+        const list = document.getElementById('trip');
+        const KEY = 'tripScroll';
+        // Everything that is unticked, and nothing else, goes along.
+        function go() {
+            const said = new URLSearchParams({ hub: form.elements.hub.value, m3: m3.value });
+            const off = (what) => Array.from(document.querySelectorAll('input[data-' + what + ']:not(:checked)')).map((box) => box.dataset[what]);
+            said.set('leave', off('stop').join(','));
+            said.set('skip', off('line').join(','));
+            try { sessionStorage.setItem(KEY, list ? list.scrollTop : 0); } catch (e) { /* from the top, then */ }
+            window.location.replace('/orders/where/load?' + said);
+        }
+        ship.addEventListener('change', function () {
+            const size = ship.selectedOptions[0].dataset.m3;
+            if (size) { m3.value = size; go(); }
+        });
+        m3.addEventListener('input', function () { ship.value = 'custom'; });
+        form.addEventListener('submit', function (event) { event.preventDefault(); go(); });
+        document.querySelectorAll('input[data-stop], input[data-line]').forEach((box) => box.addEventListener('change', go));
+        try { if (list) { list.scrollTop = +sessionStorage.getItem(KEY) || 0; } sessionStorage.removeItem(KEY); } catch (e) { /* no matter */ }
+    })();
+</script>
+{% endblock %}

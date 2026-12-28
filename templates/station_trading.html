@@ -1,695 +1,323 @@
 {% extends "base.html" %}
-{% from "_macros.html" import info with context %}
+{% from "_macros.html" import info, rates_from with context %}
 {% block title %}Station Trading{% endblock %}
+{% block page_class %}fill{% endblock %}
+{#
+   ONE SCREEN (2026-12-23), like the Overview, My Orders and Production. The
+   seven settings wrapped over three lines, and the four tables were stacked
+   under a paragraph each, so Quick Haul began several screens down. The two
+   settings that change every time stay in view, the rest are behind Limits,
+   and each table is a tab with its count on it.
+
+   The tables are drawn here and nowhere else. There was a second copy of all
+   four in the script, to show results for the half second before the page
+   loaded itself again; it just loads itself now.
+#}
 {% block extra_style %}
-        html, body { max-width: 100%; overflow-x: hidden; }
-        .action-btn {
-            display: inline-block;
-            padding: 10px 14px;
-            border-radius: 8px;
-            border: 1px solid var(--line);
-            background: var(--panel-alt);
-            color: var(--text);
-            text-decoration: none;
-            font-weight: 600;
-        }
-        .row-action-btn {
-            padding: 5px 9px;
-            border-radius: 6px;
-            border: 1px solid var(--line);
-            background: var(--panel-alt);
-            color: var(--text);
-            font-weight: 600;
-            font-size: 12px;
-            cursor: pointer;
-        }
-        .row-action-btn:disabled { opacity: 0.6; cursor: default; }
-        .panel {
-            background: rgba(var(--panel-rgb), 0.95);
-            border: 1px solid var(--line);
-            border-radius: 12px;
-            padding: 18px;
-            margin-bottom: 28px;
-        }
-        .note { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
-        .muted { color: var(--muted); font-size: 13px; }
-        .good { color: var(--good); font-weight: bold; }
-        .bad { color: var(--bad); font-weight: bold; }
-        .cache-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 7px 14px;
-            margin: -4px 0 18px;
-            border-radius: 999px;
-            font-size: 13px;
-            border: 1px solid var(--line);
-            background: var(--panel-alt);
-            color: var(--muted);
-        }
-        .cache-badge .cache-dot {
-            width: 8px;
-            height: 8px;
-            border-radius: 50%;
-            background: var(--muted);
-            flex-shrink: 0;
-        }
-        .cache-badge strong { color: var(--text); }
-        .cache-badge.fresh {
-            border-color: var(--accent);
-            background: rgba(84, 208, 255, 0.12);
-            color: var(--text);
-        }
-        .cache-badge.fresh .cache-dot { background: var(--good); box-shadow: 0 0 6px var(--good); }
-        .cache-badge.expired {
-            border-color: var(--bad);
-            background: rgba(255, 107, 107, 0.1);
-            color: var(--text);
-        }
-        .cache-badge.expired .cache-dot { background: var(--bad); }
-        form {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 12px;
-        }
-        select, input {
-            background: var(--panel-alt);
-            color: var(--text);
-            border: 1px solid var(--line);
-            border-radius: 8px;
-            padding: 9px 10px;
-        }
-        .columns { display: flex; flex-direction: column; gap: 24px; }
-        .column { width: 100%; overflow-x: auto; }
-        table { border-collapse: collapse; width: 100%; min-width: 760px; }
-        th, td { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; vertical-align: top; }
-        th:first-child, td:first-child { text-align: left; white-space: normal; }
-        /* Click-to-sort column headers -- see makeSortable() in the
-           page's script below. */
-        th.sort-asc::after { content: " \25B2"; font-size: 10px; }
-        th.sort-desc::after { content: " \25BC"; font-size: 10px; }
-        .hub-section {
-            margin-top: 28px;
-            border-top: 2px solid var(--line);
-            padding-top: 18px;
-        }
-        .strategy-note {
-            background: rgba(84, 208, 255, 0.08);
-            border: 1px solid var(--line);
-            border-radius: 8px;
-            padding: 12px 14px;
-            margin-bottom: 16px;
-            font-size: 13px;
-            color: var(--muted);
-        }
-        .progress-wrap { margin: 18px 0 12px; display: none; }
-        .progress-wrap.visible { display: block; }
-        .progress-pill {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 8px 14px;
-            border-radius: 999px;
-            background: rgba(84, 208, 255, 0.12);
-            border: 1px solid var(--accent);
-            color: var(--accent);
-            font-size: 13px;
-            font-weight: 600;
-        }
-        .progress-pill.error { background: rgba(255, 107, 107, 0.12); border-color: var(--bad); color: var(--bad); }
-        .progress-pill.done { background: rgba(87, 217, 139, 0.12); border-color: var(--good); color: var(--good); }
+        #isk_budget { width: 130px; text-align: right; }
+        #budget-words { min-width: 74px; color: var(--muted); }
+        #scan-progress.error { color: var(--bad); }
+        #scan-progress:empty { display: none; }
+        .menu > div.limits { left: 0; right: auto; width: 400px; padding: 4px 16px 14px; font-size: 13.5px; }
+        .limits h3 { margin: 14px 0 4px; font-size: 13px; font-weight: 600; }
+        .limits label { justify-content: space-between; white-space: normal; }
+        .limits label.tick { justify-content: flex-start; align-items: flex-start; }
+        .limits input[type="number"] { flex: none; width: 76px; text-align: right; }
+        .limits p { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
+        .foot { flex: none; padding: 7px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+        /* On a smaller window, drop what matters least before a price is cut off. */
+        @media (max-width: 1560px) { .list .spare.first { display: none; } }
+        @media (max-width: 1360px) { .list .spare { display: none; } }
+        @media (max-width: 1190px) { .list .roomy { display: none; } }
 {% endblock %}
 {% block content %}
-        <div class="panel">
-            <h1>Station Trading {% call info("Station Trading") %}
-Three different plays, all scoped to ONE hub, none of it hauling between the 5
-                major hubs the way the Arbitrage tab does: <strong>Margin Trades</strong> are the
-                classic passive style -- place a buy order a tick above the current best buy,
-                wait for it to fill, then place a sell order a tick below the current best sell,
-                and pocket the spread once both go through. Only items that clear a minimum
-                real trading-history liquidity bar are shown here -- a wide resting spread means
-                nothing if nobody's actually trading it. <strong>Instant Flips</strong> are cases
-                where the station's own order book is already crossed enough that buying an
-                existing sell order and immediately selling straight into an existing buy order
-                is profitable right now, with no waiting and no broker fee either way.
-                <strong>Quick Haul</strong> is the same crossed-book idea as Instant Flips, but
-                allowing the buy and sell order to sit at two DIFFERENT nearby stations (within
-                the jump radius below) instead of requiring both at the same station -- a real
-                but short haul, still no broker fee since you're filling existing orders on both
-                ends. This scan intentionally covers the full item catalog, not just haulable
-                categories, and doesn't reuse the arbitrage scanner's region-wide liquidity
-                filter -- so it will turn up different items than the Arbitrage tab.
-{% endcall %}</h1>
-            
-
-            <form id="station-scan-form" method="POST" action="/station-trading/scan">
-                <label for="hub_name">Station:</label>
-                <select id="hub_name" name="hub_name">
-                    {% for hub in all_hubs %}
-                    <option value="{{ hub }}" {% if hub == hub_name %}selected{% endif %}>{{ hub }}</option>
-                    {% endfor %}
-                </select>
-
-                <label for="isk_budget">ISK budget per item:</label>
-                <!-- min was "1" -- combined with step="1000" that makes the
-                     only VALID values 1, 1001, 2001, ... (HTML5 step
-                     validation requires value = min + k*step), so every
-                     round number including this field's own pre-filled
-                     default failed native validation. Since the browser
-                     blocks the whole form's submit event when any field is
-                     invalid (this JS never even gets a chance to
-                     preventDefault it), clicking "Run Scan" silently did
-                     nothing until you nudged the spinner to snap the value
-                     onto a valid step first. min="0" makes every multiple
-                     of 1000 valid, so the pre-filled default (and any
-                     round number you type) submits immediately. -->
-                <input type="number" id="isk_budget" name="isk_budget" value="{{ "%.0f"|format(isk_budget) }}" min="0" step="1000">
-
-                <label for="min_margin_pct">Min margin trade % (margin trades only):</label>
-                <input type="number" id="min_margin_pct" name="min_margin_pct" value="{{ min_margin_pct }}" min="0" step="0.1">
-
-                <label for="min_daily_orders">Min daily orders (margin trades only):</label>
-                <input type="number" id="min_daily_orders" name="min_daily_orders" value="{{ min_daily_orders }}" min="0" step="0.5">
-
-                <label for="max_units_days_of_volume" title="Caps 'Max Units' (and Total Profit) at this many days' worth of the item's own real average daily trade volume, instead of just what your ISK budget could afford. 0 disables the cap.">Max order size, days of volume (margin trades only):</label>
-                <input type="number" id="max_units_days_of_volume" name="max_units_days_of_volume" value="{{ max_units_days_of_volume }}" min="0" step="0.5">
-
-                <label for="max_jumps">Quick Haul jump radius:</label>
-                <input type="number" id="max_jumps" name="max_jumps" value="{{ max_jumps }}" min="0" max="10" step="1">
-
-                <input type="hidden" name="standing_submitted" value="1">
-                <label for="include_standing" style="display:flex;align-items:center;gap:6px;"
-                       title="Looks for items worth parking a two-sided order in: a workable spread after fees, a mid-band trade volume, few competing orders and a price that holds still. Costs up to 150 market-history lookups the first time a hub is scanned (cached for a day afterwards), which is why it can be turned off.">
-                    <input type="checkbox" id="include_standing" name="include_standing" value="1"
-                           {{ 'checked' if include_standing else '' }}>
-                    Also screen for standing-order candidates
+{% macro open_button(r) %}<td><button type="button" class="action-btn" onclick="openInGame({{ r.type_id }}, this)">Open in EVE</button></td>{% endmacro %}
+{% macro on_the_book(r) %}<td class="muted spare first" data-sort="{{ r.buy_order_count + r.sell_order_count }}">{{ "{:,}".format(r.buy_order_count) }} buy, {{ "{:,}".format(r.sell_order_count) }} sell</td>{% endmacro %}
+{% macro how_many(found) %}{{ found.results | length }}{% if found.total_found > found.results | length %} of {{ found.total_found }}{% endif %}{% endmacro %}
+{% macro nothing(title, why) %}<div class="empty"><p><strong>{{ title }}</strong></p><p>{{ why }}</p></div>{% endmacro %}
+        <div class="page-head">
+            <h1>Station Trading</h1>
+            {% if results %}
+            <span class="muted push" title="A scan uses the prices the app already has if they are under five minutes old, and loads new ones if they aren't.">
+                {{- hub_name }}{% if prices_age is not none %}<span id="prices-age" data-seconds="{{ prices_age | int }}" data-new=", prices just loaded" data-old=", prices {} old"></span>{% endif %}</span>
+            {% endif %}
+        </div>
+        <div class="box" style="flex: 1">
+            <form id="station-scan-form" method="POST" action="/station-trading/scan" class="bar">
+                <label>Station
+                    <select id="hub_name" name="hub_name">
+                        {% for hub in all_hubs %}
+                        <option value="{{ hub }}"{% if hub == hub_name %} selected{% endif %}>{{ hub }}</option>
+                        {% endfor %}
+                    </select>
                 </label>
-
-                <button type="submit" class="action-btn">Run Scan</button>
+                {# min="0" and step="any" on every box here: with min="1" and a
+                   step of 1000 the browser called the box's own starting
+                   figure invalid and refused to send the form, so the button
+                   did nothing at all. #}
+                <label title="The most you would put into one item.">ISK for each item
+                    <input type="number" id="isk_budget" name="isk_budget" value="{{ "%.0f"|format(isk_budget) }}" min="0" step="any">
+                </label>
+                <span id="budget-words" aria-hidden="true"></span>
+                <details class="menu">
+                    <summary class="btn">Limits &#9662;</summary>
+                    <div class="limits">
+                        <h3>Margin trades</h3>
+                        <label>Smallest margin, %
+                            <input type="number" id="min_margin_pct" name="min_margin_pct" value="{{ "%g"|format(min_margin_pct) }}" min="0" step="any"></label>
+                        <label title="Orders filled in a day across the region, over the last seven days. A wide gap means nothing if nobody trades the item.">Orders a day, at least
+                            <input type="number" id="min_daily_orders" name="min_daily_orders" value="{{ "%g"|format(min_daily_orders) }}" min="0" step="any"></label>
+                        <label title="Keeps the number of units to what really sells, not just what you could afford. 0 takes the limit off.">Units, at most this many days of sales
+                            <input type="number" id="max_units_days_of_volume" name="max_units_days_of_volume" value="{{ "%g"|format(max_units_days_of_volume) }}" min="0" step="any"></label>
+                        <h3>Quick haul</h3>
+                        <label>Jumps from the station, at most
+                            <input type="number" id="max_jumps" name="max_jumps" value="{{ max_jumps }}" min="0" max="10" step="1"></label>
+                        <h3>Standing orders</h3>
+                        <input type="hidden" name="standing_submitted" value="1">
+                        <label class="tick"><input type="checkbox" id="include_standing" name="include_standing" value="1"{{ " checked" if include_standing else "" }}>
+                            <span>Look for these too</span></label>
+                        <p>Asks EVE for the sales of up to 150 items, so the first scan of a station takes a few minutes.</p>
+                    </div>
+                </details>
+                <button type="submit" class="btn primary" id="scan-btn">Scan</button>
+                <span id="scan-progress" class="muted{{ " error" if scan_status.status == "error" else "" }}" role="status" data-status="{{ scan_status.status }}">
+                    {%- if scan_status.status in ("running", "error") %}{{ scan_status.message }}{% endif -%}
+                </span>
+                <span class="push">{% call info("Station Trading") %}
+Four ways to make ISK at one trade hub without hauling between hubs, which is what Arbitrage is for.
+                <br><br>
+                <strong>Margin trades.</strong> Put up a buy order just above the best one, wait, put what you get up just below
+                the best sell order, and keep the gap once both fill. Only items that really trade are shown.
+                <br><br>
+                <strong>Standing orders.</strong> The same two orders, for ISK you want to put somewhere and leave alone: ranked
+                by what each ISK earns in a day, not by the margin.
+                <br><br>
+                <strong>Instant flips.</strong> Someone at the station is paying more than someone else is asking. Buy it, sell it
+                on the spot, and pay no broker fee, because both orders are already there.
+                <br><br>
+                <strong>Quick haul.</strong> The same as a flip, but the two orders are at stations a few jumps apart.
+                <br><br>
+                It looks at everything on the market, not just what is worth hauling, so it finds different items than Arbitrage.
+                {% if results %}<br><br>
+                <strong>Fees</strong> are already taken off everywhere.
+                {{ rates_from(results.margin.fee_rate_source) }}
+                {% endif %}
+                {% endcall %}</span>
             </form>
 
-            <div id="cache-countdown" class="cache-badge"
-                data-has-data="{{ 'true' if hub_cache_status.has_data else 'false' }}"
-                data-seconds-remaining="{{ hub_cache_status.seconds_remaining }}"
-                data-ttl-seconds="{{ hub_cache_status.ttl_seconds }}"><span class="cache-dot"></span><span class="cache-badge-text"></span></div>
-
-            <div id="scan-progress" class="progress-wrap {% if scan_status.status in ('running', 'done', 'error') %}visible{% endif %}">
-                <span id="scan-progress-pill" class="progress-pill {{ 'error' if scan_status.status == 'error' else ('done' if scan_status.status == 'done' else '') }}">
-                    <span id="scan-progress-message">{{ scan_status.message }}</span>
-                </span>
-            </div>
-
-            <div id="live-results"></div>
-
-            {% if results is none %}
-                <p class="note">Pick a station and run the scan to look for margin trades and instant flips there.</p>
+            {% if not results %}
+            {% if scan_status.status == "running" %}
+            {{ nothing("Scanning.", "The lists open here when it is done. You can go to another page meanwhile.") }}
             {% else %}
-
-            <p class="note" style="margin-bottom: 8px;">
-                Fee rates used below:
-                {% if results.margin.fee_rate_source == 'skills' %}
-                    <strong class="good">your trained skill levels</strong> (Accounting / Broker Relations) -- the most accurate source, synced via ESI.
-                {% elif results.margin.fee_rate_source == 'history' %}
-                    <strong>estimated from your trading history</strong> -- refresh from Overview to sync character skills for an exact rate instead.
-                {% else %}
-                    <strong>EVE's base rates</strong> (no trading history or synced skills yet) -- refresh from Overview once you've traded a bit, or after logging in with the skills scope granted, for a more accurate number.
-                {% endif %}
-            </p>
-
-            <div class="hub-section" style="margin-top: 12px;">
-                <h2>Margin Trades -- {{ hub_name }} ({{ results.margin.results|length }} of {{ results.margin.total_found }} shown)</h2>
-                <div class="strategy-note">Place a buy order at "My Buy" and a sell order at "My Sell" -- profit is realized once both fill. Only items averaging at least {{ min_daily_orders }} ESI-recorded order changes/day over the last week are shown -- raise or lower "Min daily orders" above to adjust. "Max Units" is capped at {{ max_units_days_of_volume }} day{{ 's' if max_units_days_of_volume != 1 else '' }}' worth of the item's own real average trade volume (not just what your ISK budget could afford), so it reflects an order size actually worth placing -- raise, lower, or set "Max order size" to 0 above to adjust.</div>
-                <div class="columns">
-                    <div class="column">
-                        <table>
-                            <tr><th>Item</th><th>My Buy</th><th>My Sell</th><th>Margin</th><th>Profit/Unit</th><th>Max Units</th><th>Capital Req.</th><th>Total Profit</th><th>Competing Orders</th><th>Avg Daily Orders</th><th>Actions</th></tr>
-                            {% for r in results.margin.results %}
-                            <tr>
-                                <td>{{ r.name }}</td>
-                                <td>{{ "{:,.2f}".format(r.my_buy_price) }}</td>
-                                <td>{{ "{:,.2f}".format(r.my_sell_price) }}</td>
-                                <td class="good">{{ "{:.1f}%".format(r.margin_pct * 100) }}</td>
-                                <td>{{ "{:,.2f}".format(r.net_profit_per_unit) }}</td>
-                                <td>{{ "{:,}".format(r.max_units) }}</td>
-                                <td>{{ "{:,.0f}".format(r.total_capital_required) }}</td>
-                                <td class="good">{{ "{:,.0f}".format(r.total_net_profit) }}</td>
-                                <td class="muted">{{ r.buy_order_count }} buy / {{ r.sell_order_count }} sell</td>
-                                <td class="muted">{{ "{:.1f}".format(r.avg_daily_orders) }}</td>
-                                <td><button type="button" class="row-action-btn" onclick="openInGame({{ r.type_id }}, this)">Open in EVE</button></td>
-                            </tr>
-                            {% else %}
-                            <tr><td colspan="11" class="muted">No profitable, sufficiently-liquid margin trades found at this budget.</td></tr>
-                            {% endfor %}
-                        </table>
-                    </div>
-                </div>
+            {{ nothing("Pick a station and run the scan.", "It looks through every order there for items worth buying and selling again. It takes under a minute, or a few the first time it looks for standing orders.") }}
+            {% endif %}
+            {% else %}
+            {% set margin, standing, flips, haul = results.margin, results.standing, results.flips, results.haul %}
+            <div class="view-tabs" role="tablist">
+                <button type="button" role="tab" data-pane="margin" aria-selected="true">Margin trades <small>{{ how_many(margin) }}</small></button>
+                {% if standing %}<button type="button" role="tab" data-pane="standing" aria-selected="false">Standing orders <small>{{ how_many(standing) }}</small></button>{% endif %}
+                <button type="button" role="tab" data-pane="flips" aria-selected="false">Instant flips <small>{{ how_many(flips) }}</small></button>
+                <button type="button" role="tab" data-pane="haul" aria-selected="false">Quick haul <small>{{ how_many(haul) }}</small></button>
+                <input type="search" class="find push" id="find-item" placeholder="Find an item" aria-label="Find an item in this list">
             </div>
 
-            {% if results.standing %}
-            <div class="hub-section">
-                <h2>Standing Orders -- {{ hub_name }} ({{ results.standing.results|length }} of {{ results.standing.total_found }} shown)</h2>
-                <div class="strategy-note">The same two-sided spread as Margin Trades, judged by a different question: not "how fat is the margin" but "what does each ISK earn per day while it sits here". A 20% spread on something that turns over monthly loses to a 4% spread that turns over weekly, so that is the sort order. Cycle days counts BOTH fills -- your buy has to fill before your sell can. Filtered to items with a mid-band daily volume and a price steady enough to still be there when the order fills. Competing orders are shown but not filtered on &mdash; at a hub a deep book is what an actively traded item looks like, and an item where the 0.01-ISK undercut loop is really running has had its spread competed below fees already, so it never gets this far. Every candidate is sized at the full "ISK budget per item" above, which is what makes the cycle times comparable &mdash; so a long list of "too slow" below means that figure is larger than this hub's items can absorb, not that there is nothing here.</div>
-                {% if results.standing.error %}
-                <p class="note"><strong class="bad">The standing-order screen failed:</strong> {{ results.standing.error }}. The other tables are unaffected.</p>
+            <div class="pane" id="pane-margin" role="tabpanel">
+                {% if margin.results %}
+                <div class="pane-head"><p>Buy with an order at <strong>My buy</strong>, sell with one at <strong>My sell</strong>. You have the profit once both have filled.</p></div>
+                <div class="scroller"><table class="list" data-sortable>
+                    <thead><tr><th class="name">Item</th><th title="One step above the best buy order there.">My buy</th><th title="One step below the best sell order there.">My sell</th>
+                        <th title="What you keep of the buy price, after fees.">Margin</th><th class="roomy">Profit each</th>
+                        <th title="{% if max_units_days_of_volume %}As many as your ISK buys, up to {{ "%g"|format(max_units_days_of_volume) }} day{{ "s" if max_units_days_of_volume != 1 else "" }} of what trades. Change it under Limits.{% else %}As many as your ISK buys.{% endif %}">Units</th>
+                        <th class="roomy" title="The buy price for all of them.">Ties up</th><th>Profit</th>
+                        <th title="Orders filled in a day across the region, over the last seven days.">Orders/day</th>
+                        <th class="spare first" title="Orders already up at this station. These are who you compete with.">On the market</th><th></th></tr></thead>
+                    <tbody>
+                    {% for r in margin.results %}
+                    <tr>
+                        <td class="name" title="{{ r.name }}">{{ r.name }}</td>
+                        <td>{{ r.my_buy_price | price }}</td>
+                        <td>{{ r.my_sell_price | price }}</td>
+                        <td class="good">{{ "{:,.1f}%".format(r.margin_pct * 100) }}</td>
+                        <td class="roomy">{{ r.net_profit_per_unit | price }}</td>
+                        <td>{{ "{:,}".format(r.max_units) }}</td>
+                        <td class="roomy">{{ r.total_capital_required | price }}</td>
+                        <td class="good">{{ r.total_net_profit | price }}</td>
+                        <td class="muted">{{ "{:,.1f}".format(r.avg_daily_orders) }}</td>
+                        {{ on_the_book(r) }}
+                        {{ open_button(r) }}
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table></div>
+                {% else %}
+                {{ nothing("No margin trades worth it at " ~ hub_name ~ " right now.", "Nothing that trades often enough leaves a profit after fees. Try fewer orders a day or a smaller margin under Limits.") }}
                 {% endif %}
-                <div class="columns">
-                    <div class="column">
-                        <table>
-                            <tr><th>Item</th><th title="What each ISK of committed capital earns per day, across the whole round trip. The number this table is sorted on.">Return/day</th><th>My Buy</th><th>My Sell</th><th>Profit/Unit</th><th>Units</th><th title="Buy price times units -- the ISK this order would tie up.">Capital Req.</th><th title="Days for BOTH orders to fill, at a conservative share of the item's real daily volume.">Cycle</th><th title="Relist fees expected over the cycle, at the rate this app has recorded you actually repricing. Already deducted from Return/day. A dash means there isn't enough recorded change history to estimate it, so the return above excludes repricing cost.">Reprices</th><th title="Average units traded per day in this region over the last 30 days.">Daily Vol.</th><th title="Standard deviation of day-over-day price moves. Lower is a price that holds still.">Price Move</th><th>Competing Orders</th><th>Actions</th></tr>
-                            {% for r in results.standing.results %}
-                            <tr>
-                                <td>{{ r.name }}</td>
-                                <td class="good">{{ "{:.2f}%/day".format(r.return_per_day * 100) }}</td>
-                                <td>{{ "{:,.2f}".format(r.my_buy_price) }}</td>
-                                <td>{{ "{:,.2f}".format(r.my_sell_price) }}</td>
-                                <td>{{ "{:,.2f}".format(r.net_profit_per_unit) }}</td>
-                                <td>{{ "{:,}".format(r.max_units) }}</td>
-                                <td>{{ "{:,.0f}".format(r.total_capital_required) }}</td>
-                                <td class="muted">{{ "{:.0f}d".format(r.cycle_days) }}</td>
-                                <td class="muted">{% if r.reprice_drag %}<span title="{{ "{:,.0f}".format(r.reprice_drag.fee_each) }} ISK a move, about {{ "%.2f"|format(r.reprice_drag.rate_per_day) }} a day, {{ "{:,.0f}".format(r.reprice_drag.total) }} ISK over the cycle.">~{{ "%.0f"|format(r.reprice_drag.expected) }} &middot; {{ "{:,.0f}".format(r.reprice_drag.total) }}</span>{% else %}&mdash;{% endif %}</td>
-                                <td class="muted">{{ "{:,.0f}".format(r.avg_daily_volume) }}</td>
-                                <td class="muted">&plusmn;{{ "{:.1f}%".format(r.volatility_pct) }}</td>
-                                <td class="muted">{{ r.buy_order_count }} buy / {{ r.sell_order_count }} sell</td>
-                                <td><button type="button" class="row-action-btn" onclick="openInGame({{ r.type_id }}, this)">Open in EVE</button></td>
-                            </tr>
-                            {% else %}
-                            <tr><td colspan="13" class="muted">No standing-order candidates cleared the filters at this budget.</td></tr>
-                            {% endfor %}
-                        </table>
-                        {# A screener that only ever shows survivors can't tell
-                           "nothing qualifies" from "the filters are too tight".
-                           This line is how you tell which. #}
-                        {% if results.standing.rejected %}
-                        <p class="note">Checked {{ results.standing.pool_checked }} of the spreads on this book. Set aside:
-                            {% for label, count in results.standing.rejected.items() if count %}{{ count }} {{ label|replace('_', ' ') }}{{ ", " if not loop.last }}{% endfor %}{% if not results.standing.rejected.values()|select|list %}nothing{% endif %}.</p>
-                        {% endif %}
-                    </div>
-                </div>
+                {% if margin.not_checked %}<div class="foot">{{ margin.not_checked }} more couldn't be checked for how often they trade, so they are left out rather than guessed at. Scan again to try them.</div>{% endif %}
+            </div>
+
+            {% if standing %}
+            <div class="pane" id="pane-standing" role="tabpanel" hidden>
+                {% if standing.error %}<div class="warn-box"><strong>The search for standing orders failed:</strong> {{ standing.error }}. The other lists are fine.</div>{% endif %}
+                {% if standing.results %}
+                <div class="pane-head"><p>The same two orders, ranked by what each ISK earns in a day. A 4% gap that comes round every week beats a 20% one that takes a month.</p>
+                    {% call info("Standing orders") %}
+<strong>Return/day</strong> is the profit after fees and repricing, divided by the ISK it ties up and the days both orders take to fill.
+                    <br><br>
+                    <strong>Both fill in</strong> counts the buy order and then the sell order, going by how much of what trades your own orders
+                    usually get. Point at one to see the figures used. It is right in the middle: half of your orders go faster and half slower,
+                    and three times as long is nothing unusual.
+                    <br><br>
+                    Every item is worked out for the full ISK for each item, which is what makes the days comparable. If a lot of them are
+                    too slow, that is more than this station's items can take, and a smaller figure will show more.
+                    <br><br>
+                    Items with a price that jumps about are left out, because it has to still be there when your order fills. The number of
+                    competing orders is shown and not judged: at a hub, plenty of orders is what an item that sells looks like.
+                    {% endcall %}</div>
+                <div class="scroller"><table class="list" data-sortable>
+                    <thead><tr><th class="name">Item</th><th title="What each ISK you put in earns in a day.">Return/day</th><th title="One step above the best buy order there.">My buy</th><th title="One step below the best sell order there.">My sell</th>
+                        <th class="roomy">Profit each</th><th title="As many as your ISK buys.">Units</th><th class="roomy" title="The buy price for all of them.">Ties up</th>
+                        <th title="How long until the buy order and then the sell order have filled.">Both fill in</th>
+                        <th class="spare" title="What moving your price is likely to cost over that time, going by how often you do it. It is already taken off the return. A dash means there isn't enough history to say, so the return doesn't include it.">Repricing</th>
+                        <th title="How many trade in a day across the region, over the last 30 days.">Sold/day</th>
+                        <th class="spare" title="How much the price moves from one day to the next. Lower is steadier.">Price moves</th>
+                        <th class="spare first" title="Orders already up at this station. These are who you compete with.">On the market</th><th></th></tr></thead>
+                    <tbody>
+                    {% for r in standing.results %}
+                    <tr>
+                        <td class="name" title="{{ r.name }}">{{ r.name }}</td>
+                        <td class="good">{{ "{:.2f}%".format(r.return_per_day * 100) }}</td>
+                        <td>{{ r.my_buy_price | price }}</td>
+                        <td>{{ r.my_sell_price | price }}</td>
+                        <td class="roomy">{{ r.net_profit_per_unit | price }}</td>
+                        <td>{{ "{:,}".format(r.max_units) }}</td>
+                        <td class="roomy">{{ r.total_capital_required | price }}</td>
+                        <td data-sort="{{ "%.2f"|format(r.cycle_days) }}"{% if r.share_note %} title="Going by this: {{ r.share_note }}."{% endif %}>{{ r.cycle_days | days("words") }}</td>
+                        <td class="muted spare" data-sort="{{ "%.0f"|format(r.reprice_drag.total) if r.reprice_drag else "" }}">{% if r.reprice_drag %}<span title="About {{ "%.0f"|format(r.reprice_drag.expected) }} times, at {{ r.reprice_drag.fee_each | price }} ISK each.">{{ r.reprice_drag.total | price }}</span>{% else %}&mdash;{% endif %}</td>
+                        <td class="muted">{{ "{:,.0f}".format(r.avg_daily_volume) }}</td>
+                        <td class="muted spare" data-sort="{{ "%.2f"|format(r.volatility_pct) }}">&plusmn;{{ "{:.1f}%".format(r.volatility_pct) }}</td>
+                        {{ on_the_book(r) }}
+                        {{ open_button(r) }}
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table></div>
+                {% elif not standing.error %}
+                {{ nothing("Nothing at " ~ hub_name ~ " is worth leaving an order on at this size.", "Try less ISK for each item: a smaller order fills sooner.") }}
+                {% endif %}
+                {# A list that only ever shows what passed can't tell "nothing is
+                   any good" from "the limits are too tight". This line is how
+                   you tell which. #}
+                {% if standing.rejected %}
+                {% set reasons = {"implausible": "with a gap too wide to be real", "too_thin": "that hardly trade", "too_busy": "that trade too fast to leave alone",
+                                  "too_jumpy": "with a price that jumps about", "stability_unknown": "with too little price history", "too_slow": "that would take too long",
+                                  "no_history": "that nobody has bought lately", "not_checked": "EVE didn't answer for"} %}
+                <div class="foot">Looked closely at {{ standing.pool_checked }}. Left out:
+                    {% for label, count in standing.rejected.items() if count %}{{ "{:,}".format(count) }} {{ reasons.get(label, label | replace("_", " ")) }}{{ ", " if not loop.last }}{% else %}none{% endfor %}.</div>
+                {% endif %}
             </div>
             {% endif %}
 
-            <div class="hub-section">
-                <h2>Instant Flips -- {{ hub_name }} ({{ results.flips.results|length }} of {{ results.flips.total_found }} shown)</h2>
-                <div class="strategy-note">The station's own order book is already crossed for these -- buy the sell order(s), immediately sell into the buy order(s), done. No waiting, no broker fee. These are rare and can disappear within seconds of someone else spotting them, so verify the price in-game before acting.</div>
-                <div class="columns">
-                    <div class="column">
-                        <table>
-                            <tr><th>Item</th><th>Buy Price (pay)</th><th>Sell Price (receive)</th><th>Units</th><th>Capital Req.</th><th>Net Profit</th><th>Profit %</th><th>Actions</th></tr>
-                            {% for r in results.flips.results %}
-                            <tr>
-                                <td>{{ r.name }}</td>
-                                <td>{{ "{:,.2f}".format(r.avg_buy_price) }}</td>
-                                <td>{{ "{:,.2f}".format(r.avg_sell_price) }}</td>
-                                <td>{{ "{:,}".format(r.units) }}</td>
-                                <td>{{ "{:,.0f}".format(r.total_capital_required) }}</td>
-                                <td class="good">{{ "{:,.0f}".format(r.net_profit) }}</td>
-                                <td class="good">{{ "{:.1f}%".format(r.profit_pct * 100) }}</td>
-                                <td><button type="button" class="row-action-btn" onclick="openInGame({{ r.type_id }}, this)">Open in EVE</button></td>
-                            </tr>
-                            {% else %}
-                            <tr><td colspan="8" class="muted">No crossed-book instant flips found right now -- these are rare by nature.</td></tr>
-                            {% endfor %}
-                        </table>
-                    </div>
-                </div>
+            <div class="pane" id="pane-flips" role="tabpanel" hidden>
+                {% if flips.results %}
+                <div class="pane-head"><p>Someone here is paying more than someone else is asking. Buy it and sell it on the spot. These go in seconds, so <strong>check the price in EVE first</strong>.</p></div>
+                <div class="scroller"><table class="list" data-sortable>
+                    <thead><tr><th class="name">Item</th><th title="The average, when it takes more than one order.">Buy at</th><th title="The average, when it takes more than one order.">Sell at</th><th>Units</th><th class="roomy">Costs</th><th>Profit</th><th>%</th><th></th></tr></thead>
+                    <tbody>
+                    {% for r in flips.results %}
+                    <tr>
+                        <td class="name" title="{{ r.name }}">{{ r.name }}</td>
+                        <td>{{ r.avg_buy_price | price }}</td>
+                        <td>{{ r.avg_sell_price | price }}</td>
+                        <td>{{ "{:,}".format(r.units) }}</td>
+                        <td class="roomy">{{ r.total_capital_required | price }}</td>
+                        <td class="good">{{ r.net_profit | price }}</td>
+                        <td class="good">{{ "{:,.1f}%".format(r.profit_pct * 100) }}</td>
+                        {{ open_button(r) }}
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table></div>
+                {% else %}
+                {{ nothing("No instant flips at " ~ hub_name ~ " right now.", "They are rare, and somebody else is looking for them too.") }}
+                {% endif %}
             </div>
 
-            <div class="hub-section">
-                <h2>Quick Haul -- {{ hub_name }} within {{ max_jumps }} jump{{ 's' if max_jumps != 1 else '' }} ({{ results.haul.results|length }} of {{ results.haul.total_found }} shown)</h2>
-                <div class="strategy-note">Same crossed-book idea as Instant Flips, but between {{ hub_name }} and a nearby station instead of requiring both orders at the same place -- still no broker fee (filling existing orders on both ends), but this one's a real haul, so double-check the jump count and route before committing. "Buy at Nearby, Sell at Hub" means buy the sell order at the nearby station and sell straight into {{ hub_name }}'s buy order; "Buy at Hub, Sell at Nearby" is the reverse leg.</div>
-                <div class="columns">
-                    <div class="column">
-                        <table>
-                            <tr><th>Item</th><th>Direction</th><th>Nearby Station</th><th>Jumps</th><th>Buy Price (pay)</th><th>Sell Price (receive)</th><th>Units</th><th>Capital Req.</th><th>Net Profit</th><th>Profit %</th><th>Actions</th></tr>
-                            {% for r in results.haul.results %}
-                            <tr>
-                                <td>{{ r.name }}</td>
-                                <td class="muted">{{ "Buy at Nearby, Sell at Hub" if r.direction == "buy_nearby_sell_hub" else "Buy at Hub, Sell at Nearby" }}</td>
-                                <td class="muted">
-                                    <button type="button" class="station-link" style="background:none;border:none;color:var(--accent);cursor:pointer;text-decoration:underline;font:inherit;padding:0;" onclick="setWaypoint({{ r.nearby_location_id }}, this)">{{ r.nearby_station_name }}</button>
-                                </td>
-                                <td>{{ r.jumps if r.jumps is not none else "--" }}</td>
-                                <td>{{ "{:,.2f}".format(r.avg_buy_price) }}</td>
-                                <td>{{ "{:,.2f}".format(r.avg_sell_price) }}</td>
-                                <td>{{ "{:,}".format(r.units) }}</td>
-                                <td>{{ "{:,.0f}".format(r.total_capital_required) }}</td>
-                                <td class="good">{{ "{:,.0f}".format(r.net_profit) }}</td>
-                                <td class="good">{{ "{:.1f}%".format(r.profit_pct * 100) }}</td>
-                                <td><button type="button" class="row-action-btn" onclick="openInGame({{ r.type_id }}, this)">Open in EVE</button></td>
-                            </tr>
-                            {% else %}
-                            <tr><td colspan="11" class="muted">No profitable quick hauls found within {{ max_jumps }} jump{{ 's' if max_jumps != 1 else '' }} right now.</td></tr>
-                            {% endfor %}
-                        </table>
-                    </div>
-                </div>
+            <div class="pane" id="pane-haul" role="tabpanel" hidden>
+                {% if haul.results %}
+                <div class="pane-head"><p>The same as a flip, but with a trip of up to {{ max_jumps }} jump{{ "s" if max_jumps != 1 else "" }} between the two orders. Click a station to set it as your destination, and check the route before you buy.</p></div>
+                <div class="scroller"><table class="list" data-sortable>
+                    <thead><tr><th class="name">Item</th><th class="txt">Buy in</th><th class="txt">Sell in</th><th>Jumps</th><th title="The average, when it takes more than one order.">Buy at</th><th title="The average, when it takes more than one order.">Sell at</th>
+                        <th>Units</th><th class="roomy">Costs</th><th>Profit</th><th>%</th><th></th></tr></thead>
+                    <tbody>
+                    {% for r in haul.results %}
+                    {% set there %}<button type="button" class="station-link" title="{{ r.nearby_station_name }}. Click to set it as your destination." onclick="setWaypoint({{ r.nearby_location_id }}, this)">{{ r.nearby_station_name | short_station }}</button>{% endset %}
+                    <tr>
+                        <td class="name" title="{{ r.name }}">{{ r.name }}</td>
+                        <td class="txt">{{ there if r.direction == "buy_nearby_sell_hub" else hub_name }}</td>
+                        <td class="txt">{{ hub_name if r.direction == "buy_nearby_sell_hub" else there }}</td>
+                        <td>{{ r.jumps if r.jumps is not none else "&mdash;"|safe }}</td>
+                        <td>{{ r.avg_buy_price | price }}</td>
+                        <td>{{ r.avg_sell_price | price }}</td>
+                        <td>{{ "{:,}".format(r.units) }}</td>
+                        <td class="roomy">{{ r.total_capital_required | price }}</td>
+                        <td class="good">{{ r.net_profit | price }}</td>
+                        <td class="good">{{ "{:,.1f}%".format(r.profit_pct * 100) }}</td>
+                        {{ open_button(r) }}
+                    </tr>
+                    {% endfor %}
+                    </tbody>
+                </table></div>
+                {% else %}
+                {{ nothing("No quick hauls within " ~ max_jumps ~ " jump" ~ ("s" if max_jumps != 1 else "") ~ " of " ~ hub_name ~ " right now.", "You can look further out under Limits.") }}
+                {% endif %}
             </div>
-
             {% endif %}
         </div>
 {% endblock %}
 {% block extra_scripts %}
 <script>
-    // ---- HTML-escaping for text built into innerHTML below -- same
-    // reasoning as arbitrage.html's identical helper: item names are
-    // ESI/SDE (CCP's own catalog, effectively trusted), but station names
-    // (r.nearby_station_name below) are NOT -- a player-owned Upwell
-    // structure's name is player-controlled free text, so it must be
-    // escaped before going into innerHTML. ----
-    function escapeHtml(value) {
-        return String(value).replace(/[&<>"']/g, function (ch) {
-            switch (ch) {
-                case '&': return '&amp;';
-                case '<': return '&lt;';
-                case '>': return '&gt;';
-                case '"': return '&quot;';
-                case "'": return '&#39;';
-            }
-        });
-    }
+    if (document.querySelector('.view-tabs')) { wireTabs('stationTradingTab'); }
 
-    function postRemoteAction(url, btn, successText, failMessage) {
-        const originalText = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = '...';
-        fetch(url, { method: 'POST' })
-            .then((response) => response.json().then((data) => ({ ok: response.ok, data: data })))
-            .then(({ ok, data }) => {
-                if (ok && data.ok) {
-                    btn.textContent = successText;
-                } else {
-                    btn.textContent = 'Failed';
-                    alert((data && data.message) || failMessage);
-                }
-            })
-            .catch(() => {
-                btn.textContent = 'Failed';
-                alert('Request failed -- is the app server reachable?');
-            })
-            .finally(() => {
-                setTimeout(function () {
-                    btn.disabled = false;
-                    btn.textContent = originalText;
-                }, 1500);
-            });
-    }
-
-    function openInGame(typeId, btn) {
-        postRemoteAction('/open_in_game/market/' + typeId, btn, 'Opened ✓', 'Could not open the market window in-game.');
-    }
-
-    function setWaypoint(locationId, btn) {
-        postRemoteAction('/open_in_game/waypoint/' + locationId, btn, 'Set ✓', 'Could not set the waypoint in-game.');
-    }
-
-    // ---- Click-to-sort table headers --------------------------------
-    // Same utility as the Arbitrage page. Handles this app's cell formats
-    // -- plain and comma-grouped numbers, percentages, mixed text with a
-    // number in it (e.g. "12 buy / 40 sell"), and "--" placeholders
-    // (always sorted to the bottom, regardless of direction).
-    const SORT_DISABLED_HEADERS = new Set(['Actions']);
-    // Only "Competing Orders" cells mix a leading number into other text
-    // ("19 buy / 58 sell") -- that's the one column this fallback should
-    // apply to. Extending it to every non-numeric column would match
-    // stray digits inside plain text too (an item name like "50MN Quad
-    // LiF..." would get sorted by that embedded number instead of its
-    // name).
-    const SORT_EXTRACT_LEADING_NUMBER_HEADERS = new Set(['Competing Orders']);
-
-    function getDirectRows(table) {
-        // HTMLTableElement.rows is the right tool here -- it returns
-        // exactly the rows that belong to THIS table, including ones the
-        // browser silently wraps in an implicit <tbody> (every plain
-        // <table><tr>...</table> markup gets one -- this file used to
-        // filter table.children for tagName==='TR' directly, which found
-        // NOTHING in a real browser, since table.children is just
-        // [tbody], not the <tr>s themselves. That silently broke sorting
-        // on every table on this page: makeSortable() below saw zero rows
-        // and returned before attaching a single click handler, so nothing
-        // ever appeared clickable -- caught by testing in an actual
-        // browser instead of just the underlying sort-comparison functions
-        // in isolation). None of this page's tables nest another table
-        // today, but table.rows still only returns a table's own rows
-        // even if one did, so this stays correct either way -- same
-        // reasoning as the Arbitrage page's version, which does need that
-        // (to avoid sweeping up its "Hub Prices" sub-table).
-        return Array.from(table.rows);
-    }
-
-    function sortCellValue(cell, headerText) {
-        const text = cell.textContent.trim();
-        if (text === '' || text === '--') {
-            return { isNull: true, num: null, str: '' };
-        }
-        const cleaned = text.replace(/,/g, '').replace(/%$/, '');
-        if (/^-?\d+(\.\d+)?$/.test(cleaned)) {
-            return { isNull: false, num: parseFloat(cleaned), str: text.toLowerCase() };
-        }
-        if (SORT_EXTRACT_LEADING_NUMBER_HEADERS.has(headerText)) {
-            const firstNumber = text.match(/-?\d[\d,]*(\.\d+)?/);
-            if (firstNumber) {
-                return { isNull: false, num: parseFloat(firstNumber[0].replace(/,/g, '')), str: text.toLowerCase() };
-            }
-        }
-        return { isNull: false, num: null, str: text.toLowerCase() };
-    }
-
-    function compareSortValues(a, b, ascending) {
-        if (a.isNull && b.isNull) return 0;
-        if (a.isNull) return 1;
-        if (b.isNull) return -1;
-        const result = (a.num !== null && b.num !== null) ? (a.num - b.num) : (a.str < b.str ? -1 : (a.str > b.str ? 1 : 0));
-        return ascending ? result : -result;
-    }
-
-    function makeSortable(table) {
-        const rows = getDirectRows(table);
-        const headerRow = rows[0];
-        if (!headerRow) return;
-        const headers = Array.from(headerRow.querySelectorAll('th'));
-        if (!headers.length) return;
-
-        let sortState = { columnIndex: -1, ascending: true };
-
-        headers.forEach((th, columnIndex) => {
-            const headerText = th.textContent.trim();
-            if (SORT_DISABLED_HEADERS.has(headerText)) return;
-
-            th.style.cursor = 'pointer';
-            th.title = 'Click to sort';
-            th.addEventListener('click', function () {
-                const dataRows = getDirectRows(table).slice(1);
-                if (dataRows.length < 2) return;
-
-                const ascending = (sortState.columnIndex === columnIndex) ? !sortState.ascending : true;
-                sortState = { columnIndex, ascending };
-
-                headers.forEach((h) => h.classList.remove('sort-asc', 'sort-desc'));
-                th.classList.add(ascending ? 'sort-asc' : 'sort-desc');
-
-                const scored = dataRows.map((row) => ({
-                    row: row,
-                    value: sortCellValue(row.children[columnIndex], headerText),
-                }));
-                scored.sort((a, b) => compareSortValues(a.value, b.value, ascending));
-
-                const frag = document.createDocumentFragment();
-                scored.forEach(({ row }) => frag.appendChild(row));
-                table.appendChild(frag);
-            });
-        });
-    }
-
-    document.querySelectorAll('table').forEach(makeSortable);
-
-    // ---- Live results preview -- renders /station-trading/status's
-    // "results" payload (margin/flips/haul, the exact same shape and
-    // field names the server-rendered tables above use) into
-    // <div id="live-results"> the moment a scan finishes, instead of the
-    // page just sitting on a bare status pill until the redirect below
-    // reloads it. STATION_SCAN_RESULTS on the backend is only ever set
-    // ONCE, atomically, when the whole scan completes (see
-    // app.start_station_scan's worker) -- there's no true incremental/
-    // partial data to show mid-scan -- so this fires exactly once, right
-    // as data.status flips to 'done', using data already being sent on
-    // every poll tick but never previously read. The redirect that
-    // follows still happens (keeps the cache-countdown badge and the
-    // rest of the page's server-rendered state in sync), so this is
-    // purely about not leaving the results dark for that last stretch.
-    function renderStationResults(results, hubName, maxJumps) {
-        const liveResults = document.getElementById('live-results');
-        if (!liveResults || !results) {
-            return;
-        }
-
-        function fmt2(v) { return Number(v || 0).toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
-        function fmt0(v) { return Number(v || 0).toLocaleString(undefined, {maximumFractionDigits: 0}); }
-        function pct(v) { return (Number(v || 0) * 100).toFixed(1) + '%'; }
-
-        const marginRows = (results.margin.results || []).map(function (r) {
-            return '<tr><td>' + escapeHtml(r.name) + '</td><td>' + fmt2(r.my_buy_price) + '</td><td>' + fmt2(r.my_sell_price) + '</td>' +
-                '<td class="good">' + pct(r.margin_pct) + '</td><td>' + fmt2(r.net_profit_per_unit) + '</td><td>' + fmt0(r.max_units) + '</td>' +
-                '<td>' + fmt0(r.total_capital_required) + '</td><td class="good">' + fmt0(r.total_net_profit) + '</td>' +
-                '<td class="muted">' + fmt0(r.buy_order_count) + ' buy / ' + fmt0(r.sell_order_count) + ' sell</td>' +
-                '<td class="muted">' + Number(r.avg_daily_orders || 0).toFixed(1) + '</td>' +
-                '<td><button type="button" class="row-action-btn" onclick="openInGame(' + r.type_id + ', this)">Open in EVE</button></td></tr>';
-        }).join('') || '<tr><td colspan="11" class="muted">No profitable, sufficiently-liquid margin trades found at this budget.</td></tr>';
-
-        const flipRows = (results.flips.results || []).map(function (r) {
-            return '<tr><td>' + escapeHtml(r.name) + '</td><td>' + fmt2(r.avg_buy_price) + '</td><td>' + fmt2(r.avg_sell_price) + '</td>' +
-                '<td>' + fmt0(r.units) + '</td><td>' + fmt0(r.total_capital_required) + '</td><td class="good">' + fmt0(r.net_profit) + '</td>' +
-                '<td class="good">' + pct(r.profit_pct) + '</td>' +
-                '<td><button type="button" class="row-action-btn" onclick="openInGame(' + r.type_id + ', this)">Open in EVE</button></td></tr>';
-        }).join('') || '<tr><td colspan="8" class="muted">No crossed-book instant flips found right now -- these are rare by nature.</td></tr>';
-
-        const haulRows = (results.haul.results || []).map(function (r) {
-            const direction = r.direction === 'buy_nearby_sell_hub' ? 'Buy at Nearby, Sell at Hub' : 'Buy at Hub, Sell at Nearby';
-            const jumps = (r.jumps === null || r.jumps === undefined) ? '--' : r.jumps;
-            return '<tr><td>' + escapeHtml(r.name) + '</td><td class="muted">' + direction + '</td>' +
-                '<td class="muted"><button type="button" class="station-link" style="background:none;border:none;color:var(--accent);cursor:pointer;text-decoration:underline;font:inherit;padding:0;" onclick="setWaypoint(' + r.nearby_location_id + ', this)">' + escapeHtml(r.nearby_station_name) + '</button></td>' +
-                '<td>' + jumps + '</td><td>' + fmt2(r.avg_buy_price) + '</td><td>' + fmt2(r.avg_sell_price) + '</td>' +
-                '<td>' + fmt0(r.units) + '</td><td>' + fmt0(r.total_capital_required) + '</td><td class="good">' + fmt0(r.net_profit) + '</td>' +
-                '<td class="good">' + pct(r.profit_pct) + '</td>' +
-                '<td><button type="button" class="row-action-btn" onclick="openInGame(' + r.type_id + ', this)">Open in EVE</button></td></tr>';
-        }).join('') || '<tr><td colspan="11" class="muted">No profitable quick hauls found within ' + escapeHtml(maxJumps) + ' jump' + (maxJumps != 1 ? 's' : '') + ' right now.</td></tr>';
-
-        // Standing-order candidates. Same field names as the
-        // server-rendered table above, same sort already applied by the
-        // backend -- this is the live preview of it, not a second
-        // ranking.
-        const standing = results.standing;
-        const standingRows = ((standing && standing.results) || []).map(function (r) {
-            return '<tr><td>' + escapeHtml(r.name) + '</td><td class="good">' + (Number(r.return_per_day || 0) * 100).toFixed(2) + '%/day</td>' +
-                '<td>' + fmt2(r.my_buy_price) + '</td><td>' + fmt2(r.my_sell_price) + '</td><td>' + fmt2(r.net_profit_per_unit) + '</td>' +
-                '<td>' + fmt0(r.max_units) + '</td><td>' + fmt0(r.total_capital_required) + '</td>' +
-                '<td class="muted">' + Number(r.cycle_days || 0).toFixed(0) + 'd</td>' +
-                '<td class="muted">' + (r.reprice_drag ? ('~' + Number(r.reprice_drag.expected).toFixed(0) + ' &middot; ' + fmt0(r.reprice_drag.total)) : '&mdash;') + '</td>' +
-                '<td class="muted">' + fmt0(r.avg_daily_volume) + '</td>' +
-                '<td class="muted">&plusmn;' + Number(r.volatility_pct || 0).toFixed(1) + '%</td>' +
-                '<td class="muted">' + fmt0(r.buy_order_count) + ' buy / ' + fmt0(r.sell_order_count) + ' sell</td>' +
-                '<td><button type="button" class="row-action-btn" onclick="openInGame(' + r.type_id + ', this)">Open in EVE</button></td></tr>';
-        }).join('') || '<tr><td colspan="13" class="muted">No standing-order candidates cleared the filters at this budget.</td></tr>';
-
-        const safeHub = escapeHtml(hubName);
-        const html =
-            '<div class="hub-section" style="margin-top: 12px;"><h2>Margin Trades -- ' + safeHub + ' (' + (results.margin.results || []).length + ' of ' + (results.margin.total_found || 0) + ' shown)</h2>' +
-            '<div class="columns"><div class="column"><table><tr><th>Item</th><th>My Buy</th><th>My Sell</th><th>Margin</th><th>Profit/Unit</th><th>Max Units</th><th>Capital Req.</th><th>Total Profit</th><th>Competing Orders</th><th>Avg Daily Orders</th><th>Actions</th></tr>' + marginRows + '</table></div></div></div>' +
-            (standing ? ('<div class="hub-section"><h2>Standing Orders -- ' + safeHub + ' (' + ((standing.results || []).length) + ' of ' + (standing.total_found || 0) + ' shown)</h2>' +
-              (standing.error ? '<p class="note"><strong class="bad">The standing-order screen failed:</strong> ' + escapeHtml(standing.error) + '</p>' : '') +
-              '<div class="columns"><div class="column"><table><tr><th>Item</th><th>Return/day</th><th>My Buy</th><th>My Sell</th><th>Profit/Unit</th><th>Units</th><th>Capital Req.</th><th>Cycle</th><th>Reprices</th><th>Daily Vol.</th><th>Price Move</th><th>Competing Orders</th><th>Actions</th></tr>' + standingRows + '</table></div></div></div>') : '') +
-            '<div class="hub-section"><h2>Instant Flips -- ' + safeHub + ' (' + (results.flips.results || []).length + ' of ' + (results.flips.total_found || 0) + ' shown)</h2>' +
-            '<div class="columns"><div class="column"><table><tr><th>Item</th><th>Buy Price (pay)</th><th>Sell Price (receive)</th><th>Units</th><th>Capital Req.</th><th>Net Profit</th><th>Profit %</th><th>Actions</th></tr>' + flipRows + '</table></div></div></div>' +
-            '<div class="hub-section"><h2>Quick Haul -- ' + safeHub + ' within ' + escapeHtml(maxJumps) + ' jump' + (maxJumps != 1 ? 's' : '') + ' (' + (results.haul.results || []).length + ' of ' + (results.haul.total_found || 0) + ' shown)</h2>' +
-            '<div class="columns"><div class="column"><table><tr><th>Item</th><th>Direction</th><th>Nearby Station</th><th>Jumps</th><th>Buy Price (pay)</th><th>Sell Price (receive)</th><th>Units</th><th>Capital Req.</th><th>Net Profit</th><th>Profit %</th><th>Actions</th></tr>' + haulRows + '</table></div></div></div>';
-
-        liveResults.innerHTML = html;
-        liveResults.querySelectorAll('table').forEach(makeSortable);
-    }
-
+    // A scan runs behind the page. This says how it is going and opens the
+    // page again when it is done, also when the page was opened (or left and
+    // come back to) with one already going.
     (function () {
         const form = document.getElementById('station-scan-form');
-        const progressWrap = document.getElementById('scan-progress');
-        const progressPill = document.getElementById('scan-progress-pill');
-        const progressMessage = document.getElementById('scan-progress-message');
-        const hubSelect = document.getElementById('hub_name');
-        const maxJumpsInput = document.getElementById('max_jumps');
-
-        function setPillState(status) {
-            progressPill.classList.remove('error', 'done');
-            if (status === 'error') progressPill.classList.add('error');
-            if (status === 'done') progressPill.classList.add('done');
+        const said = document.getElementById('scan-progress');
+        const btn = document.getElementById('scan-btn');
+        function tell(text, state) {
+            said.textContent = text;
+            said.classList.toggle('error', state === 'error');
+            btn.disabled = state === 'running';
         }
-
+        function follow() {
+            fetch('/station-trading/status')
+                .then((r) => r.json())
+                .then((data) => {
+                    if (data.status === 'running') {
+                        tell(data.message || 'Scanning...', 'running');
+                        setTimeout(follow, 700);
+                    } else if (data.status === 'error') {
+                        tell(data.message || 'The scan failed.', 'error');
+                    } else {
+                        window.location.href = '/station-trading';
+                    }
+                })
+                .catch(() => tell('Lost touch with the app while scanning. Try again.', 'error'));
+        }
         form.addEventListener('submit', function (event) {
             event.preventDefault();
-            const formData = new FormData(form);
-
-            progressWrap.classList.add('visible');
-            setPillState('running');
-            progressMessage.textContent = 'Starting scan...';
-
-            fetch('/station-trading/scan', { method: 'POST', body: formData })
-                .then((response) => response.json())
-                .then(() => {
-                    const poll = setInterval(function () {
-                        fetch('/station-trading/status')
-                            .then((r) => r.json())
-                            .then((data) => {
-                                setPillState(data.status);
-                                progressMessage.textContent = data.message || 'Working...';
-                                if (data.status === 'done' && data.results) {
-                                    renderStationResults(
-                                        data.results,
-                                        hubSelect ? hubSelect.value : '',
-                                        maxJumpsInput ? maxJumpsInput.value : ''
-                                    );
-                                }
-                                if (data.status === 'done' || data.status === 'error') {
-                                    clearInterval(poll);
-                                    setTimeout(function () {
-                                        window.location.href = '/station-trading';
-                                    }, 600);
-                                }
-                            })
-                            .catch(() => {});
-                    }, 500);
-                })
-                .catch(() => {});
+            tell('Starting...', 'running');
+            fetch(form.action, { method: 'POST', body: new FormData(form) })
+                .then((r) => r.json())
+                .then(follow)
+                .catch(() => tell("The app didn't answer. Is it still running?", 'error'));
         });
-    })();
+        if (said.dataset.status === 'running') { btn.disabled = true; follow(); }
 
-    // Countdown to when this page's own order-book cache expires (see
-    // station_trading._STATION_CACHE_TTL_SECONDS / get_hub_cache_status).
-    // Purely informational -- get_or_build_full_hub_caches() already
-    // fetches every hub's orders up front regardless of which one you're
-    // viewing, so switching the hub dropdown here was always instant;
-    // this just tells you how long until the next scan pulls fresh
-    // prices from ESI instead of reusing what's cached. Ticks down from
-    // the value rendered server-side on page load; the next full page
-    // load (every scan redirects back to /station-trading when done --
-    // see the polling code above) picks up a fresh value automatically.
-    (function () {
-        const el = document.getElementById('cache-countdown');
-        if (!el) {
-            return;
-        }
-        const textEl = el.querySelector('.cache-badge-text');
-        const hasData = el.dataset.hasData === 'true';
-        let secondsRemaining = Math.round(Number(el.dataset.secondsRemaining) || 0);
-
-        function formatMMSS(totalSeconds) {
-            const clamped = Math.max(0, totalSeconds);
-            const m = Math.floor(clamped / 60);
-            const s = clamped % 60;
-            return m + ':' + String(s).padStart(2, '0');
-        }
-
-        function render() {
-            if (!hasData) {
-                el.classList.remove('fresh', 'expired');
-                textEl.textContent = 'No market data fetched yet -- the first scan will pull fresh prices from ESI.';
-            } else if (secondsRemaining <= 0) {
-                el.classList.remove('fresh');
-                el.classList.add('expired');
-                textEl.textContent = 'Cached prices have expired -- the next scan will pull fresh data from ESI.';
-            } else {
-                el.classList.remove('expired');
-                el.classList.add('fresh');
-                textEl.innerHTML = 'Switching hubs reuses cached prices instantly -- refreshes from ESI in <strong>' + formatMMSS(secondsRemaining) + '</strong>';
-            }
-        }
-
-        render();
-        if (hasData && secondsRemaining > 0) {
-            const tick = setInterval(function () {
-                secondsRemaining -= 1;
-                render();
-                if (secondsRemaining <= 0) {
-                    clearInterval(tick);
-                }
-            }, 1000);
-        }
+        // 50000000 is hard to tell from 5000000.
+        iskInWords(document.getElementById('isk_budget'), document.getElementById('budget-words'));
     })();
 </script>
+{% include "_sortable.html" %}
 {% endblock %}

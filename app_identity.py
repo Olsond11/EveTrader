@@ -39,7 +39,7 @@ APP_NAME = "EveTrader"
 # no repository to ask, and a version that reads "unknown" in exactly the
 # situation it matters most (someone else's machine) is worse than one
 # that is occasionally a release behind.
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.6.2"
 
 # Where the source lives, if it is public. Empty by default rather than
 # guessed -- a wrong URL in a User-Agent is worse than no URL, since it
@@ -101,7 +101,7 @@ def user_agent():
     """
     The User-Agent this app sends, e.g.
 
-        EveTrader/0.1.0 (contact: someone@example.com)
+        EveTrader/0.3.0 (contact: someone@example.com)
 
     The app name and version are always present. The parenthesised part
     appears only when there is something real to put in it -- an empty

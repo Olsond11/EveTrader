@@ -162,7 +162,7 @@ print("=" * 72)
 
 posted = {}
 undercut_check.requests = type("R", (), {
-    "post": staticmethod(lambda url, json: posted.update(json) or type(
+    "post": staticmethod(lambda url, json, **kw: posted.update(json) or type(
         "Resp", (), {"status_code": 204, "text": ""})())})()
 undercut_check.DISCORD_WEBHOOK_URL = "https://example.invalid/hook"
 

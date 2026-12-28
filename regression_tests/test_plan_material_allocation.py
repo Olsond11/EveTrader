@@ -237,10 +237,12 @@ assert items[first]["effective_location_id"] == STATION, (
     "the most RECENT delivered job decides the default, not the first one found",
     items[first]["effective_location_id"])
 assert items[first]["location_is_default"] is True, items[first]
-# The Gadget has never been built anywhere.
-assert items[second]["effective_location_id"] is None, items[second]
+# The Gadget has never been built anywhere, so it goes where he last built
+# anything (2026-12-25). It was "wherever" until then, while its profit was
+# worked out at that station.
+assert items[second]["effective_location_id"] == STATION, items[second]
 print(f"   Widget defaults to {STATION} (built there in October, Amarr in September)")
-print(f"   Gadget, never built, defaults to None -- 'wherever'")
+print("   Gadget, never built, defaults to the station of the last job for anything")
 
 print("=" * 72)
 print("7. Pinning a station scopes the material to it")
@@ -264,10 +266,10 @@ assert back["from_stock"] > 0, (
     "pinned back to where the stock is, it counts again", back)
 print(f"   pinned to Jita  -> {back['from_stock']:,} from stock")
 
-# Unpinning restores "wherever".
+# Unpinning restores the default.
 build_plan.update_item(first, build_location_id=None)
 assert plan()[first]["build_location_id"] is None, plan()[first]
-print("   unpinned -> back to wherever, default reapplies")
+print("   unpinned -> the default reapplies")
 
 print("=" * 72)
 print("8. Each station has its OWN pool")
@@ -334,8 +336,11 @@ print(f"   pinned took {pinned_trit['from_stock']:,}, unpinned took "
 #
 # Note "unpinned" is not enough on its own -- the Widget falls back to
 # where it was last built, so clearing its pin still resolves to Jita
-# and both lines share one station pool. It has to be a product with no
-# build history, ordered first.
+# and both lines share one station pool. It has to be a line with no
+# station at all, ordered first: somebody who has never built a thing.
+usual = build_plan.usual_location
+build_plan.usual_location = lambda cur, product, corp_ids=(): (
+    None if product == GADGET else usual(cur, product, corp_ids))
 conn = db.get_connection()
 conn.execute("UPDATE build_plan_items SET created_at = created_at - 100 WHERE id = ?",
              (second,))
@@ -356,6 +361,7 @@ assert a["from_stock"] + b["from_stock"] <= 7_000, (
 assert a["to_buy"] + b["to_buy"] == 3_000, (a, b)
 print(f"   no-station line first: {a['from_stock']:,} + {b['from_stock']:,} "
       f"still within 7,000")
+build_plan.usual_location = usual
 
 print("=" * 72)
 print("11. The plan's copy list swaps build-cheaper materials, like the")

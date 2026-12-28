@@ -1,0 +1,181 @@
+{#
+   Potential inventions: the blueprint originals you own, and what inventing
+   the Tech 2 version from a copy of each would cost and earn.
+
+   Same shape as Opportunities (see that file for the bands and the
+   checkboxes), with one difference: an install cost can be typed in on any
+   row and that row is worked out again in place.
+#}
+{% from "_macros.html" import info, rates_from with context %}
+{% from "_production_macros.html" import decryptor_tag, earns_a_day, earns_a_day_title, high_price_tag, hub_select, overpriced_tag, prices_from, prices_needed, shopping_list_pane, short_tag, sold_per_day, parts_tag, parts_rule with context %}
+
+{% set many_places = (potential_inventions or []) | map(attribute="location_name") | unique | list | length > 1 %}
+{% if pi_shopping_list %}{{ shopping_list_pane(pi_shopping_list, "invent") }}{% endif %}
+
+<div class="pane" id="view-table"{% if pi_shopping_list %} hidden{% endif %}>
+    <div class="bar">
+        <form method="get" action="/production" id="production-form">
+            <input type="hidden" name="activity" value="potential_inventions">
+            <label>Rank by
+                <select name="pi_sort" id="pi_sort" onchange="this.form.submit()">
+                    <option value="net_margin_pct" {{ "selected" if pi_sort == "net_margin_pct" else "" }}>Margin %</option>
+                    <option value="net_margin" {{ "selected" if pi_sort == "net_margin" else "" }}>Margin in ISK</option>
+                    <option value="profit_per_day" {{ "selected" if pi_sort == "profit_per_day" else "" }}>Profit per day</option>
+                </select>
+            </label>
+            <label>Show
+                <select name="pi_limit" id="pi_limit" onchange="this.form.submit()">
+                    {% for lim in ["10", "25", "50", "all"] %}
+                    <option value="{{ lim }}" {{ "selected" if pi_limit == lim else "" }}>{{ "Top " ~ lim if lim != "all" else "All" }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            {{ hub_select(hub_names, selected_hub) }}
+        </form>
+        <input type="search" class="find" id="find-item" placeholder="Find an item" aria-label="Find an item in this list">
+        {% if pi_shopping_list %}<button type="button" class="btn" data-view="view-list">Shopping list &rarr;</button>{% endif %}
+        {% if not cache_cold %}<span class="push">{{ prices_from(selected_hub, hub_cache_status) }}</span>{% endif %}
+        {% call info("Potential inventions") %}
+Every blueprint original you own that can be invented from, and what the Tech 2 item would earn. The Opportunities tab only
+        covers blueprints you already have.
+        <br><br>
+        Every figure is for <strong>one successful invention, built all the way out</strong>: all the runs the invented copy
+        comes with, not one run and not one unit.
+        <br><br>
+        <strong>Invention</strong> is what one success is expected to cost, so it already includes the attempts that fail. If you know what the invention job costs to install where you are, type it in
+        <strong>Install cost</strong> and the row is worked out again. EVE doesn't publish that figure for player structures,
+        so the app's own is an estimate.
+        <strong>Total cost</strong> adds building everything the copy can make, at the ME it comes out with.
+        <br><br>
+        <strong>A green tag like "Parity"</strong> is a decryptor worth its price: one on every attempt, and each unit you sell earns at least a
+        tenth more than without. It is in every figure on the row and on the shopping list. You can turn them off under Options.
+        <br><br>
+        {{ parts_rule("the row") }}
+        <br><br>
+        <strong>Margin</strong> is what you keep after {{ "%.2f"|format(sell_fees.tax * 100) }}% sales tax,
+        {{ "%.2f"|format(sell_fees.broker * 100) }}% broker fee and what repricing your order usually costs you. {{ rates_from(sell_fees.source) }} Point at a margin to see it before fees.
+        It counts the lowest sell order at {{ selected_hub }}, unless that asks over 10% more than people have paid on the last few days any
+        were sold. Then what they paid counts, and the row says <strong>overpriced</strong>. <strong>Price is high</strong> means it sells
+        for 30% or more above its normal price of the last three months. Nothing is counted differently for that.
+        <br><br>
+        <strong>ISK/day</strong> is what the item would earn you in a day if you always had it up for sale: the margin on one,
+        times the part of the day's sales your own orders usually get.
+        <br><br>
+        <strong>What sells comes first.</strong> Invention is paid for up front on a chance, and an item nobody buys turns that
+        into stock you keep. Slow items are never hidden, they are lower down. One is left out only when its cost or its price
+        at {{ selected_hub }} can't be worked out.
+        {% endcall %}
+    </div>
+
+    {% if cache_cold %}
+    {{ prices_needed("Working out what is worth inventing needs to know what everything sells for.", hub_cache_status) }}
+    {% elif potential_inventions %}
+    <form method="get" action="/production" id="potential-inventions-form" class="pane">
+        <input type="hidden" name="activity" value="potential_inventions">
+        <input type="hidden" name="hub" value="{{ selected_hub }}">
+        <input type="hidden" name="pi_sort" value="{{ pi_sort }}">
+        <input type="hidden" name="pi_limit" value="{{ pi_limit }}">
+        {# Tells /production/opportunities/fetch_history which tab asked, so one
+           route serves both. See its docstring. #}
+        <input type="hidden" name="tab" value="potential_inventions">
+        <div class="scroller">
+            <table class="list">
+                <thead>
+                    <tr>
+                        <th><span class="sr-only">Pick</span></th>
+                        <th class="txt name">Invents</th>
+                        {% if many_places %}<th class="txt where spare">Where</th>{% endif %}
+                        <th title="The chance one attempt succeeds, with your own skills.">Chance</th>
+                        <th class="spare" title="Runs on the copy one success gives you.">Runs</th>
+                        <th title="How many attempts to put on the shopping list, or on your Build Plan.">Attempts</th>
+                        <th title="What one success is expected to cost, failed attempts included.">Invention</th>
+                        <th title="What the invention job costs to install where you are, if you know it. The row is worked out again when you leave the box.">Install cost</th>
+                        <th title="Inventing it and building everything it can make.">Total cost</th>
+                        <th class="spare" title="Everything it makes, at the lowest sell order at {{ selected_hub }}.">Sells for</th>
+                        <th title="What you keep after fees and repricing.">Margin</th>
+                        <th>%</th>
+                        <th title="How many sell in a day across this hub's region, over the last 30 days. Not a promise you would get all of them.">Sold/day</th>
+                        <th title="What it would earn you in a day if you always had it up for sale: the margin on one, times how many of the day's sales are usually yours.">ISK/day</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% set _pi_bands = pi_band_counts if pi_band_counts else [(none, potential_inventions | length)] %}
+                {% for band, band_total in _pi_bands %}
+                {% set band_rows = (potential_inventions | selectattr("sellability", "equalto", band) | list) if band else potential_inventions %}
+                {% if band_rows %}
+                {% if band %}
+                <tr class="band">
+                    <td colspan="{{ 14 if many_places else 13 }}">
+                        {% set how_many = band_rows | length if band_rows | length == band_total else band_rows | length ~ " of " ~ band_total %}
+                        {% if band == "sells" %}
+                        <strong>Sells <small>{{ how_many }}</small></strong> the invented item sold in this hub's region in the last 30 days
+                        {% elif band == "not checked" %}
+                        <strong>Not checked <small>{{ how_many }}</small></strong> nobody has looked up whether these sell, so they are not ruled out
+                        <button type="submit" class="action-btn" formmethod="post" formaction="/production/opportunities/fetch_history" formnovalidate
+                                title="Asks EVE for 30 days of sales for the items shown here, then groups them again. It answers about 100 a minute.">Look up their sales{% if band_rows | length > 50 %} (about {{ (band_rows | length / 100) | round(0, "ceil") | int }} min){% endif %}</button>
+                        {% elif band == "no recorded sales" %}
+                        <strong>No recorded sales <small>{{ how_many }}</small></strong> nothing traded in the last 30 days, so a margin here is only on paper
+                        {% else %}
+                        <strong>{{ band }} <small>{{ how_many }}</small></strong>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endif %}
+                {% for pi in band_rows %}
+                {% set picked = (pi_shopping_list.blueprints | selectattr("item_id", "equalto", pi.source_item_id) | first) if pi_shopping_list else none %}
+                {% set can_run = pi.invention_skill_gate.meets_requirements and pi.manufacturing_skill_gate.meets_requirements %}
+                <tr data-pi-row="{{ pi.source_blueprint_type_id }}">
+                    <td><input type="checkbox" name="source_item_id" value="{{ pi.source_item_id }}" aria-label="Put {{ pi.product_name }} on the shopping list"{{ " checked" if picked else "" }}>
+                        {%- if pi.decryptor %}<input type="hidden" name="decryptor_{{ pi.source_item_id }}" value="{{ pi.decryptor.key }}">{% endif %}
+                        <input type="hidden" name="invent_{{ pi.source_item_id }}" value="{{ pi.product_type_id }}:{{ pi.total_units_produced }}:{{ pi.chance }}:{{ pi.product_name }}"></td>
+                    <td class="txt name" title="{{ pi.t2_blueprint_name }}, invented from {{ pi.source_blueprint_name }}. {{ pi.location_name }}"><div><span>{{ pi.product_name }}
+                        {%- if pi.total_units_produced != 1 %} <span class="muted" title="Everything the invented copy can make.">&times;{{ "{:,}".format(pi.total_units_produced) }}</span>{% endif %}</span>
+                        {%- if not can_run %} <span class="tag bad" title="{% if not pi.invention_skill_gate.meets_requirements %}To invent: {% for m in pi.invention_skill_gate.missing %}{{ m.name }} (need {{ m.required_level }}, have {{ m.trained_level }}){% if not loop.last %}, {% endif %}{% endfor %}{% endif %}{% if not pi.invention_skill_gate.meets_requirements and not pi.manufacturing_skill_gate.meets_requirements %}. {% endif %}{% if not pi.manufacturing_skill_gate.meets_requirements %}To build: {% for m in pi.manufacturing_skill_gate.missing %}{{ m.name }} (need {{ m.required_level }}, have {{ m.trained_level }}){% if not loop.last %}, {% endif %}{% endfor %}{% endif %}">Missing skill</span>{% endif %}
+                        {%- if pi.thin_order_book %} <span class="tag" title="Fewer than 2 orders, or under 500k ISK of them, on the better side of the market here. The price could be anybody's guess.">thin book</span>{% endif %}
+                        {{- decryptor_tag(pi) }}{{ overpriced_tag(pi.asking_price, pi.sell_price, selected_hub) }}{{ high_price_tag(pi, pi.sell_price, "one success") }}{{ parts_tag(pi, selected_hub) }}
+                        {{- short_tag(pi, selected_hub) }}</div></td>
+                    {% if many_places %}<td class="txt muted where spare" title="{{ pi.location_name }}">{{ pi.location_name | short_station }}</td>{% endif %}
+                    <td>{{ "{:.1%}".format(pi.chance) }}</td>
+                    <td class="spare" title="ME {{ pi.final_me }}%, TE {{ pi.final_te }}%">{{ pi.final_runs }}</td>
+                    <td><input type="number" name="runs_{{ pi.source_item_id }}" value="{{ picked.attempts if picked else 1 }}" min="1" aria-label="Attempts at {{ pi.product_name }}"></td>
+                    <td><span data-pi="invention_cost">{{ pi.invention_cost | price }}</span><span data-pi="override_tag" class="muted">{% if pi.invention_install_cost_is_override %} (yours){% endif %}</span></td>
+                    <td><input type="number" class="wide" name="install_cost_{{ pi.source_blueprint_type_id }}" min="0" step="any" placeholder="estimated"
+                               value="{{ install_cost_overrides.get(pi.source_blueprint_type_id, '') }}" aria-label="Install cost for inventing {{ pi.product_name }}"></td>
+                    <td data-pi="total_build_cost" title="{{ (pi.manufacturing_material_cost + pi.manufacturing_install_cost) | price }} of it is building everything the copy can make.">{{ pi.total_build_cost | price }}</td>
+                    <td class="spare" data-pi="total_revenue">{{ pi.revenue | price }}</td>
+                    <td title="{{ pi.margin | price }} before fees"><span data-pi="net_margin" class="{{ 'good' if pi.net_margin >= 0 else 'bad' }}">{{ pi.net_margin | price }}</span></td>
+                    <td title="{{ "{:+.1f}".format(pi.margin_pct) }}% before fees"><span data-pi="net_margin_pct" class="{{ 'good' if pi.net_margin_pct >= 0 else 'bad' }}">{{ "{:+.1f}".format(pi.net_margin_pct) }}%</span></td>
+                    <td>{{ sold_per_day(pi) }}</td>
+                    <td title="{{ earns_a_day_title(pi) }}">{{ earns_a_day(pi) }}</td>
+                </tr>
+                {% endfor %}
+                {% endif %}
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        <div class="bar actions">
+            <span id="picked-count" class="muted">Tick the ones to invent</span>
+            <label title="Prices the list at both hubs, so you can see which is cheaper.">Compare with
+                <select name="compare_hub" id="compare_hub_pi">
+                    <option value="">no other hub</option>
+                    {% for h in hub_names %}
+                    {% if h != selected_hub %}
+                    <option value="{{ h }}" {{ "selected" if h == compare_hub else "" }}>{{ h }}</option>
+                    {% endif %}
+                    {% endfor %}
+                </select>
+            </label>
+            <button type="submit" class="btn push" title="Puts the table back in order using the install costs you typed. The rows themselves are already up to date.">Rank again with my costs</button>
+            <button type="submit" class="btn" formmethod="post" formaction="/production/potential_inventions/plan" title="The Build Plan then keeps track of each one from copying to building, with its decryptor, and the Jobs page says who can start what. It is for what your attempts can be expected to give, one success at the least, so it can ask for more attempts than you typed.">Add to my build plan</button>
+            <button type="submit" class="btn primary" formmethod="post" formaction="/production/potential_inventions/shopping_list">Make shopping list</button>
+        </div>
+    </form>
+    {% else %}
+    <div class="empty">
+        <p><strong>Nothing you own can be invented from and priced at {{ selected_hub }} right now.</strong></p>
+        <p>Invention needs a blueprint original with a Tech 2 version. One you have is left out when its cost, or what the item
+            sells for at this hub, can't be worked out. Slow sellers are never left out.</p>
+    </div>
+    {% endif %}
+</div>

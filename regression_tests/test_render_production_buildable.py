@@ -1,10 +1,18 @@
-import sys, os
-from jinja2 import Environment, FileSystemLoader
+import tempfile
 
 import test_support  # puts the project root on sys.path (used just below)
+test_support.install_stubs()
 
-env = Environment(loader=FileSystemLoader(os.path.join(test_support.PROJECT_ROOT, "templates")))
-template = env.get_template("production.html")
+import db
+scratch = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+scratch.close()
+db.DB_PATH = scratch.name
+db.run_schema_migrations()
+
+# The app's own environment, for its filters. Nothing is requested from it:
+# every value the page needs is passed in below.
+import app as flaskapp
+template = flaskapp.app.jinja_env.get_template("production.html")
 
 common_kwargs = dict(
     # Every production.html render in production_routes passes this (see
@@ -115,7 +123,7 @@ html = template.render(
     buildable_results=[],
 )
 assert "Widget Blueprint" in html
-assert "2 copies combined" in html
+assert "BPC &times;2, ME 5" in html
 assert "Jita IV - Moon 4, Amarr VIII" in html
 assert "<th>Character</th>" not in html
 print("Case 3 (opportunities, combined row, no redundant Character column) OK")

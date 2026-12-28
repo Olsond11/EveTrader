@@ -1,12 +1,13 @@
 ; EVE Trader -- Inno Setup script
 ;
-; Turns dist\EveTrader.exe into an installer with a Start Menu entry, an
-; uninstaller and an upgrade path. PyInstaller produces an executable, not
-; an installation: no Start Menu entry, nothing in "Installed apps", and
-; no way to upgrade other than overwriting a file by hand.
+; Turns the dist\EveTrader folder into an installer with a Start Menu
+; entry, an uninstaller and an upgrade path. PyInstaller produces a
+; program, not an installation: no Start Menu entry, nothing in "Installed
+; apps", and no way to upgrade other than overwriting files by hand.
 ;
 ; HOW TO BUILD
-;   1. pyinstaller eve_trader.spec          -> dist\EveTrader.exe
+;   1. pyinstaller -y eve_trader.spec       -> dist\EveTrader\EveTrader.exe
+;      (-y because it asks before replacing the folder from last time)
 ;   2. Install Inno Setup (jrsoftware.org/isdl.php), then either open this
 ;      file in its compiler and press Build, or run:
 ;          iscc installer.iss
@@ -23,7 +24,7 @@
 ; about the install is handled here.
 
 #define MyAppName "EVE Trader"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.6.2"
 #define MyAppExeName "EveTrader.exe"
 
 [Setup]
@@ -50,6 +51,9 @@ WizardStyle=modern
 ; keeps the Start Menu entry, rather than stacking a second entry in
 ; "Installed apps". AppId above is what ties versions together, so it must
 ; never change between releases.
+; Asks for the app to be closed first if it is running. The name is the one
+; app_lifecycle.py holds for as long as it does.
+AppMutex=EveTraderIsRunning
 DisableDirPage=auto
 DisableProgramGroupPage=yes
 
@@ -59,8 +63,13 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
+[InstallDelete]
+; What the last version came with, which this one may not need. Only ever
+; files this installer put there: nothing of the user's is in {app}.
+Type: filesandordirs; Name: "{app}\_internal"
+
 [Files]
-Source: "dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\EveTrader\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -68,9 +77,9 @@ Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-; postinstall + nowait: the app starts a local web server and then opens
-; the browser itself, so this must not wait for it to exit. skipifsilent
-; keeps an unattended install unattended.
+; postinstall + nowait: the app opens its own window and runs until that is
+; closed, so this must not wait for it to exit. skipifsilent keeps an
+; unattended install unattended.
 Filename: "{app}\{#MyAppExeName}"; Description: "Start {#MyAppName} now"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]

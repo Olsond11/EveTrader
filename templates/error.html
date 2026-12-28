@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Something went wrong{% endblock %}
+{% block page_class %}fill{% endblock %}
+{% block content %}
+        <div class="box" style="flex: 1"><div class="empty">
+            <p><strong>Something went wrong on this page.</strong></p>
+            <p>Nothing you had saved is lost. Going back and trying again often works, and the other pages are not affected.</p>
+            {% if log_path %}
+            <p>What happened, in detail, is at the end of this file:<br><code style="user-select: all; overflow-wrap: anywhere">{{ log_path }}</code></p>
+            {% endif %}
+        </div></div>
+{% endblock %}

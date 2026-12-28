@@ -144,6 +144,12 @@ def get_most_traded_items(limit=10):
     trade_count tie-break give deterministic ordering when two items have
     traded the same number of times.
 
+    Things he BUILT are not things he bought. A finished job is stored as
+    a purchase at cost (a negative transaction_id, manufactured_lots.py) so
+    the profit report can match sales to it. Counted here (until
+    2026-12-22) nearly all the "buys" of something he makes were his own
+    jobs, and the "average price you buy at" was what they cost to build.
+
     Returns [{type_id, name, trade_count, buy_count, sell_count,
     total_quantity}, ...], most-traded first, capped at `limit`. Empty
     list if there's no transaction history yet (nothing synced, or a
@@ -162,6 +168,7 @@ def get_most_traded_items(limit=10):
             SUM(t.quantity) AS total_quantity
         FROM transactions t
         JOIN items ON items.type_id = t.type_id
+        WHERE t.transaction_id > 0
         GROUP BY t.type_id
         ORDER BY trade_count DESC, total_quantity DESC, t.type_id ASC
         LIMIT ?
@@ -200,7 +207,7 @@ def get_personal_weekday_breakdown(type_id):
     cur.execute("""
         SELECT date, quantity, unit_price, is_buy
         FROM transactions
-        WHERE type_id = ?
+        WHERE type_id = ? AND transaction_id > 0
     """, (type_id,))
     rows = cur.fetchall()
     conn.close()

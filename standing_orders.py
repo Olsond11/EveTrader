@@ -43,8 +43,14 @@ figures come from undercut_check's on_market_days (the earliest issue
 date ever recorded) and are lower bounds.
 """
 
+import math
+import time
+from datetime import datetime, timezone
+
 import db
+import esi_client
 import market_history
+import market_share
 import market_universe
 from industry_calculator.pricing import get_sell_fee_rate
 
@@ -56,6 +62,10 @@ from industry_calculator.pricing import get_sell_fee_rate
 # order look like it fills tomorrow, which makes return-per-day look
 # enormous on exactly the thin items where an order really sits for
 # months. Adjustable, like his other cutoffs.
+#
+# SINCE 2026-12-23 THIS IS THE LAST RESORT. market_share.py measures it
+# from his own orders, item by item and separately for buying and selling,
+# and only falls back here while there is nothing to measure.
 MARKET_SHARE_SETTING_KEY = "standing_order_market_share"
 DEFAULT_MARKET_SHARE = 0.20
 
@@ -120,11 +130,10 @@ def daily_volume_detail(region_id, type_id, window_days=VOLUME_WINDOW_DAYS):
     history = market_history.peek_history(region_id, type_id, days=window_days)
     if history is None:
         return {"volume": None, "checked": False, "days": 0}
-    volumes = [day.get("volume") or 0 for day in history]
-    if not volumes:
+    if not history:
         return {"volume": None, "checked": True, "days": 0}
-    return {"volume": sum(volumes) / len(volumes), "checked": True,
-            "days": len(volumes)}
+    return {"volume": market_history.per_day(history, window_days), "checked": True,
+            "days": len(history)}
 
 
 # ---------------------------------------------------------------------------
@@ -180,10 +189,11 @@ def sellability(region_id, type_id, window_days=VOLUME_WINDOW_DAYS):
         checked, volume 0 / None -> SELLABILITY_NO_SALES
         never checked            -> SELLABILITY_UNCHECKED
 
-    A checked average of exactly 0.0 bands as NO_SALES, not SELLS. ESI
-    publishes a history row only for a day an item actually traded, so a
-    stored run of zero-volume days is a genuine measurement of nothing
-    selling.
+    "No recorded sales" means none in the window. ESI publishes a history
+    row only for a day an item actually traded, so an item last sold three
+    months ago has history and still has no sales here. (Until 2026-12-22
+    its last 30 rows were read as its last 30 days, and it banded as
+    selling.)
 
     Reads only stored history, because daily_volume_detail reads only
     stored history (peek_history, never get_history). That is what makes
@@ -207,6 +217,37 @@ def sellability(region_id, type_id, window_days=VOLUME_WINDOW_DAYS):
     return {"band": band, **detail}
 
 
+def earning_rate(region_id, type_id, margin_per_unit, daily_volume, shares=None):
+    """
+    {profit_per_day, yours_per_day, share_note} -- what an item earns in a
+    day if it is always up for sale: the margin on one, times how many sell,
+    times how many of those his orders usually get.
+
+    The sharper form of the bands above, which the maintainer asked for first and
+    which stay: "There are high margin % items that rarely sell and some
+    items may not sell for a lot but they sell a large quantity." A band
+    says whether a thing sells; this is what puts a thin margin that sells
+    all day above a fat one that sells twice a month (2026-12-23).
+
+    None for all of it without a daily volume. A volume nobody has looked up
+    is not a volume of zero, and the bands already say which it is.
+
+    It is what the MARKET would take, not what he could make: how long the
+    job runs, and how many job slots he has, are not in it.
+    """
+    if margin_per_unit is None or not daily_volume:
+        return {"profit_per_day": None, "yours_per_day": None, "share_note": None}
+    found = market_share.share_for(region_id, type_id, False, shares)
+    yours = daily_volume * found["share"]
+    return {"profit_per_day": margin_per_unit * yours, "yours_per_day": yours,
+            "share_note": market_share.in_words(found, False)}
+
+
+def yours_per_day(region_id, type_id, daily_volume, shares=None):
+    """How many of a day's sales his own orders can expect. None when nobody has looked."""
+    return earning_rate(region_id, type_id, 0.0, daily_volume, shares)["yours_per_day"]
+
+
 def net_margin_per_unit(buy_price, sell_price, fee_rate=None, sales_tax=None,
                         broker_fee=None, location_id=None):
     """
@@ -221,8 +262,7 @@ def net_margin_per_unit(buy_price, sell_price, fee_rate=None, sales_tax=None,
     make a standing order look better than it is.
 
     The rates come from get_sell_fee_rate, which already accounts for his
-    skills and for the venue -- a structure's posted rate plus the SCC
-    surcharge, where Broker Relations does nothing. Passing them in is
+    skills and for the station the order is at. Passing them in is
     for tests and for pricing a hypothetical venue.
     """
     if buy_price is None or sell_price is None:
@@ -243,13 +283,8 @@ def fill_days(volume_remain, volume_per_day, share=None):
     are different claims. Returning a very large number instead would
     sort the item to the bottom as though it had been measured.
     """
-    if not volume_remain or not volume_per_day or volume_per_day <= 0:
-        return None
-    share = get_market_share() if share is None else share
-    mine_per_day = volume_per_day * share
-    if mine_per_day <= 0:
-        return None
-    return volume_remain / mine_per_day
+    return market_share.days_to_sell(volume_remain, volume_per_day,
+                                     get_market_share() if share is None else share)
 
 
 def return_per_day(margin_per_unit, units, capital_locked, days):
@@ -312,6 +347,7 @@ def order_economics(status, cost_basis_by_type=None, share=None):
         "is_buy_order": is_buy,
         "volume_remain": volume_remain,
         "daily_volume": None,
+        "share_note": None,
         "fill_days": None,
         "margin_per_unit": None,
         "capital_locked": None,
@@ -324,6 +360,9 @@ def order_economics(status, cost_basis_by_type=None, share=None):
 
     if region_id and type_id:
         out["daily_volume"] = daily_volume(region_id, type_id)
+        if share is None:
+            found = market_share.share_for(region_id, type_id, is_buy)
+            share, out["share_note"] = found["share"], market_share.in_words(found, is_buy)
     out["fill_days"] = fill_days(volume_remain, out["daily_volume"], share=share)
     # EVERY missing input, not the first one found. Two can be absent at
     # once, and naming only one means fixing it changes nothing and the
@@ -351,8 +390,7 @@ def order_economics(status, cost_basis_by_type=None, share=None):
     out["reprice_drag"] = None
     effective_margin = out["margin_per_unit"]
     if out["margin_per_unit"] is not None and out["fill_days"]:
-        drag = reprice_drag((price or 0) * volume_remain, out["fill_days"],
-                            type_id=type_id, location_id=location_id)
+        drag = reprice_drag((price or 0) * volume_remain, out["fill_days"], location_id=location_id)
         if drag and volume_remain:
             out["reprice_drag"] = drag
             effective_margin = out["margin_per_unit"] - (drag["total"] / volume_remain)
@@ -394,9 +432,83 @@ def sync_order_market_history(statuses):
         seen.add(key)
         try:
             market_history.ensure_history_synced(key[0], key[1])
+        except esi_client.EsiRateLimited:
+            break       # the rest would only wait in the same queue; next time
         except Exception:
             continue
     return len(seen)
+
+
+# Sales figures for what he could build are looked up again after this long,
+# so many at a time. ESI answers 100 a minute for the whole app, and this
+# must never be what a scan he is waiting for has to queue behind.
+BUILDABLE_HISTORY_MAX_AGE_SECONDS = 2 * 24 * 60 * 60
+BUILDABLE_HISTORY_AT_ONCE = 40
+# After this many that wouldn't come, it is EVE or the connection and not the
+# items. And one that wouldn't is left for a day, or the same few at the head
+# of the queue would stop all the others for good.
+BUILDABLE_HISTORY_FAILURES = 3
+_NO_HISTORY_SINCE = {}          # (region, type): when it last wouldn't come
+
+
+def top_up_buildable_history(region_id, at_most=BUILDABLE_HISTORY_AT_ONCE, also=()):
+    """
+    Keep the sales figures of everything he could build or invent current,
+    the oldest first, a few after each data refresh. Also whatever would say
+    what one of his batches was expected to earn (turned_out.wants_history).
+    Whatever is left of at_most after that goes to `also`, [(region_id,
+    type_ids, how old they may be)]: what he has now, at every hub he sells at
+    (where_to_sell.wants_history), and then what he could build
+    (what_to_start.wants_history).
+    Returns how many it looked up.
+
+    Until 2026-12-24 nothing did this. The Production lists read what is
+    stored and never ask, so what an item sells for and how fast was
+    whatever it had been the last time he pressed the button: ten days old
+    for 106 of his 208 products, and never looked up at all for 47. He
+    expects one refresh to bring everything ("I thought everything pulled
+    from the one data refresh").
+    """
+    import industry_calculator
+    import turned_out
+
+    due = _due_for_a_look(region_id, industry_calculator.buildable_products(), turned_out.wants_history(region_id))
+    for other_region, type_ids, max_age in also:
+        due += [one for one in _due_for_a_look(other_region, type_ids, max_age=max_age) if one not in due]
+    looked_up = failed = 0
+    for region_id, type_id in due[:at_most]:
+        if esi_client.error_budget()["low"]:
+            break
+        try:
+            market_history.ensure_history_synced(
+                region_id, type_id, max_age=BUILDABLE_HISTORY_MAX_AGE_SECONDS)
+        except esi_client.EsiRateLimited:
+            break       # the rest would only wait in the same queue; next time
+        except Exception:
+            _NO_HISTORY_SINCE[(region_id, type_id)] = time.time()
+            failed += 1
+            if failed >= BUILDABLE_HISTORY_FAILURES:
+                break
+            continue
+        looked_up += 1
+    return looked_up
+
+
+def _due_for_a_look(region_id, type_ids, in_any_case=frozenset(), max_age=BUILDABLE_HISTORY_MAX_AGE_SECONDS):
+    """
+    [(region_id, type_id)], the longest ago first: those of type_ids whose
+    sales figures are too old, and in_any_case. Not one that wouldn't come
+    within the last day.
+    """
+    conn = db.get_connection()
+    asked = dict(conn.execute(
+        "SELECT type_id, fetched_at FROM market_history_sync WHERE region_id = ?", (region_id,)))
+    conn.close()
+    due_before = time.time() - max_age
+    a_day_ago = time.time() - 24 * 60 * 60
+    stale = {t for t in type_ids if asked.get(t, 0) < due_before}
+    return [(region_id, t) for t in sorted(stale | in_any_case, key=lambda t: (asked.get(t, 0), t))
+            if _NO_HISTORY_SINCE.get((region_id, t), 0) < a_day_ago]
 
 
 # ---------------------------------------------------------------------------
@@ -466,7 +578,7 @@ def price_stability(history):
     return market_volatility._recent_volatility_pct(history), True
 
 
-def _round_trip_days(units, volume_per_day, share=None):
+def _round_trip_days(units, volume_per_day, share=None, buy_share=None):
     """
     Days for BOTH orders to clear, which is the cycle a standing margin
     trade actually turns on.
@@ -475,9 +587,13 @@ def _round_trip_days(units, volume_per_day, share=None):
     estimate. Charging only one of them would halve every cycle and
     double every return -- and it would do it silently, because a
     one-sided number looks perfectly reasonable on its own.
+
+    buy_share when the two sides are known to differ, which they do: his
+    buy orders win a good deal less of the market than his sell orders.
     """
-    one_side = fill_days(units, volume_per_day, share=share)
-    return None if one_side is None else one_side * 2
+    selling = fill_days(units, volume_per_day, share=share)
+    buying = fill_days(units, volume_per_day, share=buy_share or share)
+    return None if selling is None or buying is None else buying + selling
 
 
 def find_standing_candidates(hub_name, isk_budget=None, share=None,
@@ -487,7 +603,7 @@ def find_standing_candidates(hub_name, isk_budget=None, share=None,
                              max_volatility_pct=SLOW_MAX_VOLATILITY_PCT,
                              max_fill_days=SLOW_MAX_FILL_DAYS,
                              top_n=SLOW_TOP_N, pool_size=SLOW_CANDIDATE_POOL,
-                             sync_history=True, measurements=None):
+                             sync_history=True, measurements=None, progress=None):
     """
     Items at `hub_name` worth standing a two-sided order in, best return
     per day first.
@@ -511,8 +627,7 @@ def find_standing_candidates(hub_name, isk_budget=None, share=None,
     fell out, because a screener that only ever shows survivors gives no
     way to tell "nothing qualifies" from "the filters are too tight".
 
-    WHAT IT COSTS. The shared hub snapshot (free if warm, a real burst if
-    not), plus at most `pool_size` market-history calls, each cached for
+    WHAT IT COSTS. The hub's orders (free if a scan just loaded them), plus at most `pool_size` market-history calls, each cached for
     a day. The pool is pre-ranked by total profit at full size -- the
     deliberately optimistic ordering, since every later filter can only
     shrink a candidate, never promote one. Items already outside the
@@ -527,18 +642,19 @@ def find_standing_candidates(hub_name, isk_budget=None, share=None,
     region_id = TRADE_HUBS[hub_name]
     isk_budget = (station_trading.DEFAULT_ISK_BUDGET
                   if isk_budget is None else isk_budget)
-    share = get_market_share() if share is None else share
+    # Asked for once: this runs on a scan's own thread, where nothing else
+    # would remember it from one candidate to the next.
+    shares = market_share.measure() if share is None else None
 
-    hub_cache = station_trading.get_or_build_full_hub_caches()[hub_name]
-    station_cache = station_trading._station_orders(hub_cache, location_id)
-    tax_rate, broker_rate, fee_rate_source = get_effective_fee_components()
+    station_cache = station_trading.orders_at(hub_name)
+    tax_rate, broker_rate, fee_rate_source = get_effective_fee_components(location_id)
 
     candidates = station_trading.spread_candidates(
         station_cache, tax_rate, broker_rate, isk_budget)
 
     rejected = {"implausible": 0, "too_thin": 0, "too_busy": 0,
                 "too_jumpy": 0, "stability_unknown": 0, "too_slow": 0,
-                "no_history": 0}
+                "no_history": 0, "not_checked": 0}
 
     # COMPETITION IS NOT A FILTER, and the first version had it as the
     # first one. The maintainer's live Jita run threw out 4,850 of 5,000 spreads on
@@ -583,14 +699,30 @@ def find_standing_candidates(hub_name, isk_budget=None, share=None,
     pool = in_band[:pool_size]
 
     results = []
-    for c in pool:
+    for n, c in enumerate(pool):
+        if progress and n and n % 10 == 0:
+            progress(f"Checking standing-order candidates: {n} of {len(pool)}...")
         if sync_history:
             try:
-                market_history.ensure_history_synced(region_id, c["type_id"])
+                market_history.ensure_history_synced(
+                    region_id, c["type_id"], max_age=market_history.SCAN_MAX_AGE_SECONDS)
             except Exception:
                 pass  # one bad fetch is one missing candidate, not a dead scan
         history = market_history.peek_history(region_id, c["type_id"],
                                               days=VOLUME_WINDOW_DAYS)
+        if history is None:
+            # Never successfully asked about, which is a fact about us and
+            # not about the item. Counted apart from the ones that nobody
+            # trades.
+            if measurements is not None:
+                measurements.append({"type_id": c["type_id"], "daily_volume": None,
+                                     "competing": max(c["buy_order_count"],
+                                                      c["sell_order_count"]),
+                                     "margin_pct": c["margin_pct"],
+                                     "volatility_pct": None, "cycle_days": None,
+                                     "verdict": "not_checked"})
+            rejected["not_checked"] += 1
+            continue
         if not history:
             if measurements is not None:
                 measurements.append({"type_id": c["type_id"], "daily_volume": None,
@@ -602,8 +734,7 @@ def find_standing_candidates(hub_name, isk_budget=None, share=None,
             rejected["no_history"] += 1
             continue
 
-        volumes = [h.get("volume") or 0 for h in history]
-        volume_per_day = sum(volumes) / len(volumes) if volumes else 0.0
+        volume_per_day = market_history.per_day(history, VOLUME_WINDOW_DAYS)
         measured = None
         if measurements is not None:
             measured = {"type_id": c["type_id"], "daily_volume": volume_per_day,
@@ -661,7 +792,17 @@ def find_standing_candidates(hub_name, isk_budget=None, share=None,
         # and counted -- never quietly shrunk until it fits, which would
         # turn "this item can't take your money" into a flattering row.
         units = c["max_units"]
-        cycle_days = _round_trip_days(units, volume_per_day, share=share)
+        if share is not None:
+            sell_share = buy_share = share
+            share_note = None
+        else:
+            selling = market_share.share_for(region_id, c["type_id"], False, shares)
+            buying = market_share.share_for(region_id, c["type_id"], True, shares)
+            sell_share, buy_share = selling["share"], buying["share"]
+            share_note = (market_share.in_words(buying, True) + ", and "
+                          + market_share.in_words(selling, False))
+        cycle_days = _round_trip_days(units, volume_per_day, share=sell_share,
+                                      buy_share=buy_share)
         if measured is not None:
             measured["cycle_days"] = cycle_days
         if cycle_days is None or cycle_days > max_fill_days:
@@ -676,10 +817,9 @@ def find_standing_candidates(hub_name, isk_budget=None, share=None,
         # true of both legs. Valued at the capital rather than tracking
         # each leg's own value separately -- the two differ by the
         # margin, which is small against the fee arithmetic, and
-        # pretending to a precision the reprice RATE does not have would
-        # be false comfort.
-        drag = reprice_drag(capital, cycle_days, type_id=c["type_id"],
-                            location_id=location_id)
+        # pretending to a precision the count does not have would be
+        # false comfort.
+        drag = reprice_drag(capital, cycle_days, location_id=location_id)
         margin_after = c["net_profit_per_unit"]
         if drag and units:
             margin_after = c["net_profit_per_unit"] - (drag["total"] / units)
@@ -702,7 +842,9 @@ def find_standing_candidates(hub_name, isk_budget=None, share=None,
             "return_per_day": rpd,
             "reprice_drag": drag,
             "margin_after_reprices": margin_after if drag else None,
-            "market_share": share,
+            "sell_share": sell_share,
+            "buy_share": buy_share,
+            "share_note": share_note,
         })
         if measured is not None:
             measured["verdict"] = "kept"
@@ -734,82 +876,92 @@ def find_standing_candidates(hub_name, isk_budget=None, share=None,
 # Reprice drag: what the babysitting costs.
 #
 # The maintainer, 2026-10-30: "The cost of reposting orders will add up pretty
-# quick." He is right, and nothing above accounts for it. Every figure
-# in this module so far assumes you post an order once and wait, when in
-# practice an order on a contested item gets repriced repeatedly over
-# its life and EVE charges a broker fee each time.
+# quick." Every figure above assumes you post an order once and wait. In
+# practice an order on a contested item is moved again and again until it is
+# gone, and EVE charges a fee each time.
 #
-# On a 40-day cycle that is not a rounding error. An order repriced
-# every other day pays twenty fees, and at a typical structure rate on
-# an order worth a few million ISK that can be a real share of the
-# margin -- which means a return-per-day figure computed without it is
-# not conservative, it is wrong in the flattering direction.
+# MEASURED, NOT ASSUMED, from his own order_change_log. But not as a rate a
+# day. Until 2026-12-25 it was: price changes, over orders, over the days the
+# LOG had been running. An order is up for a few days and the log for four
+# months, so that came to one reprice a month for somebody who does it daily:
+# a twentieth of the real cost of something that sells in a week. A rate over
+# the days the orders were up isn't it either: he moves an order nearly every
+# day at first, and hardly after ten days, and what takes a year to sell was
+# charged for a year of it.
 #
-# MEASURED, NOT ASSUMED. The rate comes from his own order_change_log:
-# how many price changes this app has actually recorded, over how long
-# it has been watching. Picking a number like "assume five reprices"
-# would have been quicker and would have been a guess wearing a
-# decimal point -- and the data to do better has been accumulating in
-# that table since August.
+# So it is read straight off his orders: of all that were still up after so
+# many days, how often had they been moved by then. An item's own record is
+# no better at telling than all of them together (tried on the second half
+# of his 622 orders, going by the first), so there is one answer for all.
 # ---------------------------------------------------------------------------
 
-# Below this many logged days there is not enough history to claim a
-# rate. Reported as unknown; the figure then says it excludes reprice
-# cost rather than quietly treating the cost as zero.
-MIN_REPRICE_HISTORY_DAYS = 7.0
+# How many orders an answer has to rest on. For a longer time than that many
+# of his orders have lasted, it is the answer for the longest that many did.
+ORDERS_TO_GO_BY = 20
+_ORDER_LIVES = {"key": None, "lives": [], "answers": {}}
 
 
-def reprice_rate(type_id=None):
+def _order_lives():
     """
-    (reprices_per_order_per_day, source) from the recorded change log.
-
-    source is "item" when this item's own history was used, "overall"
-    when it fell back to the average across every order, and None when
-    there is not enough log to say. None is a real answer and is passed
-    through as "unknown" -- see the module note above.
-
-    Per ORDER per day, not per day: an order repriced twice daily costs
-    twice as much to hold as one repriced daily, regardless of how many
-    orders happen to be open alongside it.
+    [(days up, [(day, ISK repriced)], ISK listed)], one for each sell order
+    the app saw from its first day.
     """
     conn = db.get_connection()
     try:
-        row = conn.execute(
-            "SELECT COUNT(*), COUNT(DISTINCT order_id), MIN(detected_at), "
-            "MAX(detected_at) FROM order_change_log "
-            "WHERE old_price IS NOT NULL AND new_price IS NOT NULL "
-            "AND old_price != new_price AND type_id = ?",
-            (type_id,)).fetchone() if type_id else None
-        source = "item"
-        if not row or not row[0] or not _log_span_days(row[2], row[3]):
-            row = conn.execute(
-                "SELECT COUNT(*), COUNT(DISTINCT order_id), MIN(detected_at), "
-                "MAX(detected_at) FROM order_change_log "
-                "WHERE old_price IS NOT NULL AND new_price IS NOT NULL "
-                "AND old_price != new_price").fetchone()
-            source = "overall"
+        key = (str(db.DB_PATH), conn.execute("SELECT MAX(id) FROM order_change_log").fetchone()[0],
+               int(time.time() // 3600))
+        if _ORDER_LIVES["key"] == key:
+            return _ORDER_LIVES
+        still_up = {row[0] for row in conn.execute("SELECT order_id FROM character_orders")}
+        orders = {}
+        for order_id, old_price, new_price, units, old_issued, issued, seen in conn.execute(
+                "SELECT order_id, old_price, new_price, new_volume_remain, old_issued, new_issued, detected_at "
+                "FROM order_change_log WHERE is_buy_order = 0 ORDER BY id"):
+            seen, placed = _parse_log_time(seen), _parse_log_time(issued)
+            if old_price is None and placed and new_price and units:
+                orders[order_id] = {"placed": placed, "listed": new_price * units, "moved": [], "last": seen}
+            order = orders.get(order_id)
+            if order is None:
+                continue
+            order["last"] = max(order["last"], seen)
+            if old_price is not None and new_price != old_price and issued != old_issued and placed:
+                order["moved"].append((placed, new_price * (units or 0)))
     finally:
         conn.close()
-
-    if not row:
-        return None, None
-    changes, orders, first, last = row
-    span = _log_span_days(first, last)
-    if not changes or not orders or not span or span < MIN_REPRICE_HISTORY_DAYS:
-        return None, None
-    return (changes / orders) / span, source
+    now, day = datetime.now(timezone.utc), 86400.0
+    lives = [(((now if order_id in still_up else o["last"]) - o["placed"]).total_seconds() / day,
+              [((when - o["placed"]).total_seconds() / day, value) for when, value in o["moved"]], o["listed"])
+             for order_id, o in orders.items()]
+    _ORDER_LIVES.update(key=key, lives=lives, answers={})
+    return _ORDER_LIVES
 
 
-def _log_span_days(first, last):
-    start, end = _parse_log_time(first), _parse_log_time(last)
-    if start is None or end is None:
+def reprices_in(days):
+    """
+    (times, worth) -- how often one of his sell orders has been repriced by
+    the time it has been up for `days`, and for how many times what it was
+    listed for: an order that has half sold costs half as much to move.
+    None when he hasn't had ORDERS_TO_GO_BY, which is not the same as never.
+    """
+    known = db.remembered(("order lives",), _order_lives)
+    if len(known["lives"]) < ORDERS_TO_GO_BY:
         return None
-    days = (end - start).total_seconds() / 86400.0
-    return days if days > 0 else None
+    longest = sorted((life[0] for life in known["lives"]), reverse=True)[ORDERS_TO_GO_BY - 1]
+    days = min(round(days, 1), longest)
+    if days not in known["answers"]:
+        def by(day):
+            moved = [([value for when, value in moves if when <= day], listed)
+                     for up, moves, listed in known["lives"] if up >= day]
+            return (sum(len(values) for values, _listed in moved) / len(moved),
+                    sum(sum(values) / listed for values, listed in moved) / len(moved))
+        # The few orders that last a month are the ones nobody undercuts. That
+        # makes a month cheaper than two weeks, which it can't be.
+        times, worth = zip(*(by(day) for day in [*range(1, math.ceil(days)), days]))
+        known["answers"][days] = max(times), max(worth)
+    return known["answers"][days]
 
 
 def _parse_log_time(value):
-    from datetime import datetime, timezone
     if value is None:
         return None
     try:
@@ -819,12 +971,11 @@ def _parse_log_time(value):
     return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
 
 
-def reprice_drag(order_value, days, type_id=None, location_id=None,
-                 rate_per_day=None):
+def reprice_drag(order_value, days, location_id=None):
     """
-    {"fee_each", "expected", "total", "rate_per_day", "source"} -- what
-    holding this order for `days` is expected to cost in relist fees, or
-    None when the rate is unknown.
+    {"fee_each", "expected", "total"} -- what keeping this order the cheapest
+    for `days` is expected to cost in fees, over about `expected` reprices,
+    or None when he hasn't repriced enough for the app to say.
 
     One reprice of an order whose total value does not change costs
     `(1 - discount) x broker_rate x value` -- that is EVE's own relist
@@ -833,37 +984,51 @@ def reprice_drag(order_value, days, type_id=None, location_id=None,
     not reimplemented here: arbitrage_calculator.relist_fee is called
     with old and new value equal, so if CCP changes it, this moves too.
 
-    Returning None rather than 0.0 for an unmeasurable rate is the whole
+    Returning None rather than 0.0 when it can't be told is the whole
     discipline of this module repeated once more. Zero would silently
-    improve every return-per-day figure on the page, and it would do it
-    on the items with the least history -- which are exactly the ones
-    where an unknown should make you more careful, not less.
+    improve every return-per-day figure on the page.
     """
     import arbitrage_calculator
 
     if not order_value or not days or days <= 0:
         return None
-    source = None
-    if rate_per_day is None:
-        rate_per_day, source = reprice_rate(type_id)
-    if rate_per_day is None:
+    usual = reprices_in(days)
+    if usual is None:
         return None
+    times, worth = usual
 
-    discount, _discount_source = arbitrage_calculator.get_relist_discount()
-    venue = arbitrage_calculator.get_broker_fee_rate_for(location_id)
-    fee_each = arbitrage_calculator.relist_fee(
-        order_value, order_value, venue["rate"], discount)
+    discount, rate = db.remembered(("relist fee", location_id), lambda: (
+        arbitrage_calculator.get_relist_discount()[0],
+        arbitrage_calculator.get_broker_fee_rate_for(location_id)["rate"]))
+    fee_each = arbitrage_calculator.relist_fee(order_value, order_value, rate, discount)
     if fee_each is None:
         return None
+    return {"fee_each": fee_each, "expected": times, "total": fee_each * worth}
 
-    expected = rate_per_day * days
-    return {
-        "fee_each": fee_each,
-        "expected": expected,
-        "total": fee_each * expected,
-        "rate_per_day": rate_per_day,
-        "source": source,
-    }
+
+def repricing_each(price, units, per_day, location_id):
+    """
+    What repricing takes off each unit of something he makes, in ISK, for the
+    pages that work out ONE RUN of it. One run is not what he puts up for
+    sale: this goes by as many as sell in his days of stock
+    (restock.get_target_cover_days), or by `units` when those take longer.
+
+    per_day is how many of a day's sales are his, None when nobody has
+    looked. 0.0 when he hasn't repriced enough to go by.
+    """
+    import restock
+
+    days = max(db.remembered(("cover days",), restock.get_target_cover_days), units / per_day if per_day else 0)
+    batch = max(units, (per_day or 0) * days, 1)
+    drag = reprice_drag(price * batch, days, location_id=location_id)
+    return drag["total"] / batch if drag else 0.0
+
+
+def repricing_at(hub_name, type_id, price, units):
+    """repricing_each for one item at a hub, with how fast it sells looked up here."""
+    region_id = market_universe.HUBS.get(hub_name)
+    per_day = yours_per_day(region_id, type_id, sellability(region_id, type_id)["volume"])
+    return repricing_each(price, units, per_day, market_universe.HUB_STATIONS.get(hub_name))
 
 
 # ---------------------------------------------------------------------------

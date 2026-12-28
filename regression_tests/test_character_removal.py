@@ -146,7 +146,7 @@ assert db.get_character(PRIMARY_ID) is not None, "the primary character must NOT
 print("OK: the route refuses to remove the primary character, with a clear error, no DB change")
 
 # --- Removing a non-primary character: full cleanup. ---
-resp2 = client.post(f"/characters/{ALT_ID}/remove")
+resp2 = client.post(f"/characters/{ALT_ID}/remove", follow_redirects=True)
 assert resp2.status_code == 200
 assert db.get_character(ALT_ID) is None
 assert count("character_skills", ALT_ID) == 0

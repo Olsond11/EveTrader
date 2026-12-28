@@ -213,18 +213,20 @@ st.get_hub_cache_status = lambda: {"has_data": False, "seconds_remaining": 0, "t
 import app as flaskapp
 flaskapp.app.config["TESTING"] = True
 flaskapp.get_or_refresh_character_data = lambda *a, **k: None
+import app_routes.character_data
+app_routes.character_data.top_up_sales_figures = lambda: None      # asks EVE, in the background
 db.set_order_compare_hubs(["Dodixie"])
 
 client = flaskapp.app.test_client()
 html = client.get("/orders").get_data(as_text=True)
-assert "No competition here" in html, (
+assert "Only you" in html, (
     "the page still can't say that a comparison found nobody. That wording is the whole fix: 'Best' and "
     "'we found no one' looked identical, which is why this went unnoticed."
 )
 assert 'name="compare_hubs" value="Dodixie"' in html, "the hub toggle is missing from the page"
 assert "120.00" in html, "Dodixie's competing bid never reached the table"
 # The buy row's Best Price must NOT be his own 100.00 dressed up as a finding.
-buy_row = html.split("My Buy Orders")[1]
+buy_row = html.split('data-side="buy"')[1]
 assert "&mdash;" in buy_row, "the empty Best Price cell isn't rendering as a dash"
 print("   dash shown, hub toggle present, Dodixie's 120.00 in the table")
 

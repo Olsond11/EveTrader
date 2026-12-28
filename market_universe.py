@@ -38,8 +38,10 @@ import json
 import os
 import random
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import db
 from db import get_connection, list_characters, DATA_DIR
 from auth import get_token
 import app_identity as _app_identity
@@ -93,6 +95,7 @@ TRADE_HUB_IDS = {
 # module has always exported; it is now a view of TRADE_HUB_IDS rather
 # than a second list of hubs.
 HUBS = {name: ids["region"] for name, ids in TRADE_HUB_IDS.items()}
+HUB_STATIONS = {name: ids["station"] for name, ids in TRADE_HUB_IDS.items()}
 
 
 # Market group NAMES to scope the scan to -- adjust freely. These are the
@@ -503,71 +506,43 @@ def _load_etag_cache(cache_path=ETAG_CACHE_PATH):
         return {}
 
 
-def _evict_etag_entries_to_fit(cache, max_bytes):
-    """
-    Drops entries from `cache`, in place and oldest-first, until its encoded
-    size fits in max_bytes.
-
-    Measures each entry's encoded cost ONCE, then evicts against a running
-    total. The obvious implementation -- re-encode the whole cache, pop one
-    entry, re-encode, repeat -- is quadratic, and this cache gets big enough
-    in practice for that to matter enormously. Measured against synthetic
-    caches of the real shape (ESI order-book pages, ~1000 orders each):
-    9MB took 1.5s, 18MB 5.9s, 34MB 21s, 66MB 81s -- cleanly O(n^2), which
-    extrapolates to roughly SIXTEEN MINUTES on the 225MiB cache this app had
-    actually accumulated by 2026-09-16.
-
-    That cost lands on a background scan thread, so it wouldn't freeze the
-    UI -- the scan would just appear to hang at the very end with a core
-    pegged. The nastier part is that nothing is written until the shrink
-    finishes, so killing the app while it's grinding leaves the oversized
-    file on disk untouched and the NEXT run pays the same sixteen minutes
-    over again. One pass to measure plus one to evict is O(n) and does the
-    same job in seconds.
-
-    Eviction order is dict insertion order. Python dicts do NOT move a key
-    on update, so an entry refreshed many times keeps its original
-    position -- this is "least recently ADDED", not a true LRU. That's the
-    right shape here anyway: what piles up is entries for regions/pages a
-    targeted scan touched once and never looked at again, which are exactly
-    the oldest-added ones. (build_all_hub_caches_async already prunes to
-    the keys it saw; it's the targeted merge-save path that grows.)
-    """
-    sizes = {}
-    # 2 for the enclosing {}. Each entry costs its encoded key, a ':', its
-    # encoded value, and a ',' -- one comma more than a real encoding uses,
-    # since the last entry has none. That makes this over-estimate by
-    # exactly one byte, which is the safe direction to be wrong in.
-    total = 2
-    for key, value in cache.items():
-        size = (
-            len(json.dumps(key, separators=_ETAG_JSON_SEPARATORS).encode("utf-8"))
-            + 1
-            + len(json.dumps(value, separators=_ETAG_JSON_SEPARATORS).encode("utf-8"))
-            + 1
-        )
-        sizes[key] = size
-        total += size
-
-    for key in list(cache):
-        if total <= max_bytes:
-            break
-        del cache[key]
-        total -= sizes[key]
-
-
 def _save_etag_cache(cache, cache_path=ETAG_CACHE_PATH):
-    """Persist ETags, capped at ETAG_CACHE_MAX_BYTES (see _evict_etag_entries_to_fit)."""
-    encoded = json.dumps(cache, separators=_ETAG_JSON_SEPARATORS).encode("utf-8")
-    if len(encoded) > ETAG_CACHE_MAX_BYTES:
-        _evict_etag_entries_to_fit(cache, ETAG_CACHE_MAX_BYTES)
-        encoded = json.dumps(cache, separators=_ETAG_JSON_SEPARATORS).encode("utf-8")
+    """
+    Persist ETags, capped at ETAG_CACHE_MAX_BYTES. Entries that don't fit
+    are dropped from `cache` too, oldest-added first.
 
-    # Written as bytes rather than via json.dump(f) so the encoding above
-    # isn't thrown away and redone -- at this size that second pass is real
-    # seconds. json.dumps defaults to ensure_ascii=True, so `encoded` is
-    # pure ASCII and round-trips through _load_etag_cache regardless of the
-    # machine's locale.
+    Encodes each entry once, newest first, and STOPS at the cap. History,
+    because both earlier versions were correct and slow: the first
+    re-encoded the whole cache per eviction (about sixteen minutes on the
+    225MiB file this app had accumulated by 2026-09-16); the second
+    encoded everything twice to find out how much to throw away. A
+    five-hub scan is about 1,040 pages and 32MB holds about 140 of them,
+    so that was 250MB of JSON built and discarded at the end of every
+    scan -- 5 seconds and 550MB of memory, measured 2026-12-22, inside
+    the 13 seconds a scan took.
+
+    "Oldest" is dict insertion order. Python dicts do NOT move a key on
+    update, so this is least recently ADDED, not a true LRU -- the right
+    shape here, since what piles up is pages a targeted scan touched once
+    and never looked at again. (build_all_hub_caches_async already prunes
+    to the keys it saw; it's the targeted merge-save path that grows.)
+    """
+    kept = []
+    total = 2                               # the enclosing {}
+    for key in reversed(list(cache)):
+        entry = (json.dumps(key, separators=_ETAG_JSON_SEPARATORS) + ":"
+                 + json.dumps(cache[key], separators=_ETAG_JSON_SEPARATORS))
+        size = len(entry) + (1 if kept else 0)      # ASCII, so chars == bytes
+        if total + size > ETAG_CACHE_MAX_BYTES:
+            break
+        kept.append(entry)
+        total += size
+    for key in list(cache)[:len(cache) - len(kept)]:
+        del cache[key]
+    encoded = ("{" + ",".join(reversed(kept)) + "}").encode("ascii")
+
+    # json.dumps defaults to ensure_ascii=True, so `encoded` is pure ASCII
+    # and round-trips through _load_etag_cache whatever the locale.
     with open(cache_path, "wb") as f:
         f.write(encoded)
 
@@ -625,7 +600,6 @@ def _save_category_cache(type_ids, allowed_category_names, cache_path):
 
 def build_allowed_type_ids(
     allowed_category_names=ALLOWED_CATEGORIES,
-    max_workers=10,
     use_cache=True,
     cache_path=CATEGORY_CACHE_PATH,
     cache_ttl_seconds=CATEGORY_CACHE_TTL_SECONDS,
@@ -651,14 +625,13 @@ def build_allowed_type_ids(
         if cached is not None:
             return cached
 
-    group_ids = fetch_market_group_tree()
-    groups = {}  # group_id -> full group dict (name, types, parent_group_id)
-
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(fetch_market_group, gid): gid for gid in group_ids}
-        for future in as_completed(futures):
-            group = future.result()
-            groups[group["market_group_id"]] = group
+    # The whole tree, which market_browser keeps for a week. This used to
+    # walk it over again (2,100 requests) whenever the categories differed
+    # from last time, and choosing a ship's hold on the Arbitrage page and
+    # then not choosing one changes them twice.
+    import market_browser           # lazy: it imports this module
+    groups = {int(gid): group for gid, group in
+              market_browser.get_full_market_group_tree(use_cache=use_cache).items()}
 
     # Build parent -> children map so we can walk down from any matched root.
     children_of = {}
@@ -883,6 +856,10 @@ STRUCTURE_ID_THRESHOLD = 1_000_000_000_000
 # one attempt fails -- e.g. right after granting the new scope via
 # re-login, or after gaining docking access somewhere new.
 STRUCTURE_NAME_RETRY_INTERVAL_SECONDS = 3600
+# Owners rename a structure when its broker rate changes, and the app goes
+# by the rate in the name (arbitrage_calculator.broker_rate_in_name), so a
+# name that has been read is read again after this long.
+STRUCTURE_NAME_REREAD_SECONDS = 24 * 3600
 # The maintainer, 2026-09-14: shortened from " (docking access required to see
 # name)" -- with the 13-digit structure ID already in the string, the old
 # wording pushed rows in the industry tables wide enough to need
@@ -934,9 +911,68 @@ _LEGACY_STRUCTURE_NAME_UNRESOLVED_SUFFIXES = (
 )
 
 
+# Lookups that failed because ESI or the connection did, not because there
+# was no answer: ("station", 60003760) -> when to ask again.
+#
+# These used to be written to the database as if they were answers -- a
+# station named "Station #60003760", a system with no security status, a
+# route with no jump count, a system with no neighbours -- and every reader
+# treats "there is a row" as "this is known". One dropped connection was a
+# wrong answer for good. Now a failure is only remembered here, long enough
+# that a page isn't held up by the same dead lookup on every view.
+LOOKUP_RETRY_SECONDS = 600
+_FAILED_LOOKUPS = {}
+
+
+def _lookup_failed(kind, key):
+    _FAILED_LOOKUPS[(kind, key)] = time.time() + LOOKUP_RETRY_SECONDS
+
+
+def _due_for_lookup(kind, keys):
+    now = time.time()
+    return [k for k in keys if _FAILED_LOOKUPS.get((kind, k), 0) <= now]
+
+
+def _is_a_no(exc):
+    """True if ESI answered and the answer was "no such thing"."""
+    return getattr(getattr(exc, "response", None), "status_code", None) == 404
+
+
+def _look_up_all(kind, fetch, keys, max_workers):
+    """
+    fetch(key) for every key, in parallel -> {key: result}. A key ESI says
+    does not exist maps to None; one that couldn't be asked about is left
+    out, and won't be asked again for LOOKUP_RETRY_SECONDS.
+
+    Finishes before the caller opens a database connection, so that a slow
+    reply is never waited for with a write lock held.
+    """
+    found = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(fetch, key): key for key in keys}
+        for future in as_completed(futures):
+            key = futures[future]
+            try:
+                found[key] = future.result()
+            except requests.exceptions.RequestException as exc:
+                if _is_a_no(exc):
+                    found[key] = None
+                else:
+                    _lookup_failed(kind, key)
+    return found
+
+
+# Databases already checked for old placeholder text. Once per run of the
+# app is enough: nothing writes that text any more. It used to be every
+# call, and get_station_name is called six hundred times by one page.
+_LEGACY_TEXT_CHECKED = set()
+
+
 def _ensure_stations_table(conn):
     conn.execute(_STATIONS_TABLE_SQL)
-    _migrate_legacy_unresolved_placeholder_text(conn)
+    if db.DB_PATH not in _LEGACY_TEXT_CHECKED:
+        _migrate_legacy_unresolved_placeholder_text(conn)
+        _LEGACY_TEXT_CHECKED.add(db.DB_PATH)
 
 
 def _migrate_legacy_unresolved_placeholder_text(conn):
@@ -1054,6 +1090,51 @@ def _fetch_structure_info_any_character(structure_id, tokens, timeout=10):
     raise last_exc or requests.exceptions.RequestException("no character tokens available")
 
 
+def known_structure_name(location_id):
+    """What this player structure was called when last read. None for an NPC
+    station or one never read. Only looks in the database."""
+    conn = get_connection()
+    row = conn.execute("SELECT name FROM stations WHERE location_id = ? AND is_structure = 1",
+                       (location_id,)).fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def reread_structure_names(token):
+    """
+    Reads again, once a day, the name of every player structure there is an
+    order in. ensure_station_names_cached never asks twice about a name it
+    has, which was right while a name was only a label.
+
+    Whatever goes wrong, the name it had stays: being refused today does
+    not make yesterday's name wrong. A refusal waits for tomorrow. ESI or
+    the connection being down is tried again at the next refresh.
+    """
+    now = time.time()
+    conn = get_connection()
+    due = [row[0] for row in conn.execute(
+        """
+        SELECT location_id FROM stations
+        WHERE is_structure = 1 AND name NOT LIKE ?
+          AND (last_attempted_at IS NULL OR last_attempted_at <= ?)
+          AND location_id IN (SELECT location_id FROM character_orders)
+        """, ("%" + _STRUCTURE_NAME_UNRESOLVED_SUFFIX, now - STRUCTURE_NAME_REREAD_SECONDS))]
+    conn.close()
+
+    for location_id in due:
+        try:
+            name = _fetch_structure_info(location_id, token).get("name")
+        except requests.exceptions.RequestException as exc:
+            if getattr(getattr(exc, "response", None), "status_code", None) not in (401, 403, 404):
+                raise
+            name = None
+        conn = get_connection()
+        conn.execute("UPDATE stations SET name = COALESCE(?, name), last_attempted_at = ? "
+                     "WHERE location_id = ?", (name or None, now, location_id))
+        conn.commit()
+        conn.close()
+
+
 def ensure_station_names_cached(location_ids, max_workers=20):
     """
     Resolves station/structure names for a batch of location_ids and
@@ -1169,6 +1250,7 @@ def ensure_station_names_cached(location_ids, max_workers=20):
                     [(loc, f"Structure #{loc}{_STRUCTURE_NAME_UNRESOLVED_SUFFIX}") for loc in new_ids],
                 )
         else:
+            rows = []       # written after every reply is in, not during
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futures = {
                     pool.submit(_fetch_structure_info_any_character, loc, tokens): loc
@@ -1176,49 +1258,51 @@ def ensure_station_names_cached(location_ids, max_workers=20):
                 }
                 for future in as_completed(futures):
                     loc = futures[future]
+                    attempted_at = now
                     try:
                         data = future.result()
-                    except requests.exceptions.RequestException:
+                    except requests.exceptions.RequestException as exc:
                         name = f"Structure #{loc}{_STRUCTURE_NAME_UNRESOLVED_SUFFIX}"
                         system_id = None
+                        status = getattr(getattr(exc, "response", None), "status_code", None)
+                        if status not in (401, 403, 404):
+                            # ESI or the connection, not a locked door: the
+                            # hour-long wait is for a real refusal.
+                            attempted_at = (now - STRUCTURE_NAME_RETRY_INTERVAL_SECONDS
+                                            + LOOKUP_RETRY_SECONDS)
                     else:
                         name = data.get("name") or f"Structure #{loc}"
                         system_id = data.get("solar_system_id")
-                    cur.execute(
-                        """
-                        INSERT INTO stations (location_id, name, system_id, is_structure, last_attempted_at)
-                        VALUES (?, ?, ?, 1, ?)
-                        ON CONFLICT(location_id) DO UPDATE SET
-                            name = excluded.name, system_id = excluded.system_id,
-                            last_attempted_at = excluded.last_attempted_at
-                        """,
-                        (loc, name, system_id, now),
-                    )
+                    rows.append((loc, name, system_id, attempted_at))
+            cur.executemany(
+                """
+                INSERT INTO stations (location_id, name, system_id, is_structure, last_attempted_at)
+                VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT(location_id) DO UPDATE SET
+                    name = excluded.name, system_id = excluded.system_id,
+                    last_attempted_at = excluded.last_attempted_at
+                """,
+                rows,
+            )
         conn.commit()
 
-    if station_ids:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {pool.submit(_fetch_station_info, loc): loc for loc in station_ids}
-            for future in as_completed(futures):
-                loc = futures[future]
-                try:
-                    data = future.result()
-                except requests.exceptions.RequestException:
-                    name = f"Station #{loc}"
-                    system_id = None
-                else:
-                    name = data.get("name") or f"Station #{loc}"
-                    system_id = data.get("system_id")
-                cur.execute(
-                    """
-                    INSERT INTO stations (location_id, name, system_id, is_structure)
-                    VALUES (?, ?, ?, 0)
-                    ON CONFLICT(location_id) DO UPDATE SET name = excluded.name, system_id = excluded.system_id
-                    """,
-                    (loc, name, system_id),
-                )
-        conn.commit()
     conn.close()
+
+    found = _look_up_all("station", _fetch_station_info,
+                         _due_for_lookup("station", station_ids), max_workers)
+    if found:
+        conn = get_connection()
+        conn.executemany(
+            """
+            INSERT INTO stations (location_id, name, system_id, is_structure)
+            VALUES (?, ?, ?, 0)
+            ON CONFLICT(location_id) DO UPDATE SET name = excluded.name, system_id = excluded.system_id
+            """,
+            [(loc, (data or {}).get("name") or f"Station #{loc}",
+              (data or {}).get("system_id")) for loc, data in found.items()],
+        )
+        conn.commit()
+        conn.close()
 
 
 def get_station_name(location_id):
@@ -1246,17 +1330,14 @@ def get_station_name(location_id):
 
 
 # ---------------------------------------------------------------------------
-# System security status (so routes can be filtered/labeled by low-sec vs
-# high-sec vs null-sec, since the region-wide order book fetch above pulls
-# in orders from every station in the region -- not just the trade hub
-# station itself, and some trade-hub regions do have low-sec pockets).
+# System security status, for the label beside a station: Intaki is a trade
+# hub in low-sec, and the stations near a hub can be too (Quick haul).
 # ---------------------------------------------------------------------------
 
 SECURITY_HIGH = "high"
 SECURITY_LOW = "low"
 SECURITY_NULL = "null"
 SECURITY_UNKNOWN = "unknown"
-ALL_SECURITY_LEVELS = {SECURITY_HIGH, SECURITY_LOW, SECURITY_NULL}
 
 _SYSTEMS_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS systems (
@@ -1321,32 +1402,21 @@ def ensure_system_security_cached(system_ids, max_workers=20):
     conn.commit()
     conn.close()
 
-    if not missing:
+    found = _look_up_all("system", _fetch_system_info,
+                         _due_for_lookup("system", missing), max_workers)
+    if not found:
         return
-
     conn = get_connection()
-    cur = conn.cursor()
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_fetch_system_info, sid): sid for sid in missing}
-        for future in as_completed(futures):
-            sid = futures[future]
-            try:
-                data = future.result()
-            except requests.exceptions.RequestException:
-                name = None
-                security_status = None
-            else:
-                name = data.get("name")
-                security_status = data.get("security_status")
-            cur.execute(
-                """
-                INSERT INTO systems (system_id, name, security_status)
-                VALUES (?, ?, ?)
-                ON CONFLICT(system_id) DO UPDATE SET
-                    name = excluded.name, security_status = excluded.security_status
-                """,
-                (sid, name, security_status),
-            )
+    conn.executemany(
+        """
+        INSERT INTO systems (system_id, name, security_status)
+        VALUES (?, ?, ?)
+        ON CONFLICT(system_id) DO UPDATE SET
+            name = excluded.name, security_status = excluded.security_status
+        """,
+        [(sid, (data or {}).get("name"), (data or {}).get("security_status"))
+         for sid, data in found.items()],
+    )
     conn.commit()
     conn.close()
 
@@ -1504,34 +1574,22 @@ def ensure_jump_counts_cached(system_id_pairs, max_workers=20):
             missing.append((o, d))
     conn.close()
 
-    if not missing:
+    # None is "ESI says there is no route" (one end is in a disconnected
+    # pocket of space) and is worth remembering. A route that couldn't be
+    # asked about is not in `found` at all.
+    found = _look_up_all("jumps", lambda pair: _fetch_route_jumps(*pair),
+                         _due_for_lookup("jumps", missing), max_workers)
+    if not found:
         return
-
     conn = get_connection()
-    cur = conn.cursor()
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_fetch_route_jumps, o, d): (o, d) for o, d in missing}
-        for future in as_completed(futures):
-            o, d = futures[future]
-            try:
-                jumps = future.result()
-            except requests.exceptions.RequestException:
-                # No route ESI will compute (e.g. one endpoint is in a
-                # disconnected pocket of space) or a transient failure --
-                # cache as unknown so this exact pair isn't retried on
-                # every future scan; a real transient failure just means
-                # this pair shows "--" until something else nudges the
-                # cache (a manual DB edit, a schema reset), same tradeoff
-                # ensure_station_names_cached already makes for stations.
-                jumps = None
-            cur.execute(
-                """
-                INSERT INTO jump_routes (origin_system_id, destination_system_id, jumps)
-                VALUES (?, ?, ?)
-                ON CONFLICT(origin_system_id, destination_system_id) DO UPDATE SET jumps = excluded.jumps
-                """,
-                (o, d, jumps),
-            )
+    conn.executemany(
+        """
+        INSERT INTO jump_routes (origin_system_id, destination_system_id, jumps)
+        VALUES (?, ?, ?)
+        ON CONFLICT(origin_system_id, destination_system_id) DO UPDATE SET jumps = excluded.jumps
+        """,
+        [(o, d, jumps) for (o, d), jumps in found.items()],
+    )
     conn.commit()
     conn.close()
 
@@ -1625,45 +1683,30 @@ def ensure_system_adjacency_cached(system_ids, max_workers=20):
     )
     resolved = {row[0] for row in cur.fetchall()}
     conn.close()
-    missing = [sid for sid in system_ids if sid not in resolved]
+    missing = _due_for_lookup(
+        "neighbours", [sid for sid in system_ids if sid not in resolved])
     if not missing:
         return
 
     # Phase 1: each unresolved system's own stargate + station list.
-    system_data = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_fetch_system_info, sid): sid for sid in missing}
-        for future in as_completed(futures):
-            sid = futures[future]
-            try:
-                system_data[sid] = future.result()
-            except requests.exceptions.RequestException:
-                system_data[sid] = {}
+    system_data = _look_up_all("neighbours", _fetch_system_info, missing, max_workers)
 
     # Phase 2: resolve every distinct stargate discovered above, batched
     # across the whole frontier in one parallel burst rather than
     # per-system.
     all_stargate_ids = set()
     for data in system_data.values():
-        all_stargate_ids.update(data.get("stargates") or [])
+        all_stargate_ids.update((data or {}).get("stargates") or [])
 
-    stargate_destinations = {}
-    if all_stargate_ids:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {pool.submit(_fetch_stargate_destination, gid): gid for gid in all_stargate_ids}
-            for future in as_completed(futures):
-                gid = futures[future]
-                try:
-                    stargate_destinations[gid] = future.result()
-                except requests.exceptions.RequestException:
-                    stargate_destinations[gid] = None
+    stargate_destinations = _look_up_all(
+        "stargate", _fetch_stargate_destination, all_stargate_ids, max_workers)
 
     conn = get_connection()
     _ensure_system_adjacency_tables(conn)
     cur = conn.cursor()
     discovered_station_ids = set()
-    for sid in missing:
-        data = system_data.get(sid) or {}
+    for sid, data in system_data.items():
+        data = data or {}
         for gid in data.get("stargates") or []:
             dest = stargate_destinations.get(gid)
             if dest:
@@ -1672,7 +1715,12 @@ def ensure_system_adjacency_cached(system_ids, max_workers=20):
                     (sid, dest),
                 )
         discovered_station_ids.update(data.get("stations") or [])
-        cur.execute("INSERT OR IGNORE INTO system_adjacency_resolved (system_id) VALUES (?)", (sid,))
+        if all(gid in stargate_destinations for gid in data.get("stargates") or []):
+            cur.execute("INSERT OR IGNORE INTO system_adjacency_resolved (system_id) VALUES (?)", (sid,))
+        else:
+            # A gate that couldn't be looked up is a neighbour missing from
+            # the map. Marking the system done would make it missing for good.
+            _lookup_failed("neighbours", sid)
     conn.commit()
     conn.close()
 
@@ -1794,15 +1842,11 @@ def ensure_system_regions_cached(system_ids, max_workers=20):
 
     # Reuses _fetch_system_info (already fetches the whole system object
     # elsewhere in this module) purely for its constellation_id field.
-    system_constellation = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futures = {pool.submit(_fetch_system_info, sid): sid for sid in missing}
-        for future in as_completed(futures):
-            sid = futures[future]
-            try:
-                system_constellation[sid] = future.result().get("constellation_id")
-            except requests.exceptions.RequestException:
-                system_constellation[sid] = None
+    system_constellation = {
+        sid: (data or {}).get("constellation_id")
+        for sid, data in _look_up_all(
+            "constellation", _fetch_system_info,
+            _due_for_lookup("constellation", missing), max_workers).items()}
 
     unresolved_constellations = {cid for cid in system_constellation.values() if cid}
     conn = get_connection()
@@ -1818,18 +1862,14 @@ def ensure_system_regions_cached(system_ids, max_workers=20):
     conn.close()
     unresolved_constellations -= already_have
 
-    constellation_region = {}
-    if unresolved_constellations:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {
-                pool.submit(_fetch_constellation_region, cid): cid for cid in unresolved_constellations
-            }
-            for future in as_completed(futures):
-                cid = futures[future]
-                try:
-                    constellation_region[cid] = future.result()
-                except requests.exceptions.RequestException:
-                    constellation_region[cid] = None
+    constellation_region = _look_up_all(
+        "region", _fetch_constellation_region, unresolved_constellations, max_workers)
+    # A system is only recorded once its region is known, because the row
+    # is what stops it being asked about again.
+    unknown = unresolved_constellations - constellation_region.keys()
+    for sid in [s for s, cid in system_constellation.items() if cid in unknown]:
+        del system_constellation[sid]
+        _lookup_failed("constellation", sid)
 
     conn = get_connection()
     _ensure_region_lookup_tables(conn)
@@ -1883,11 +1923,344 @@ def get_system_region(system_id):
 # bounds how many times a single page will back off and retry (honoring
 # the server's own Retry-After) before giving up and letting the error
 # propagate like any other HTTP failure, same as it always did.
-_MAX_RATE_LIMIT_RETRIES = 3
-_RATE_LIMIT_RETRY_FALLBACK_SECONDS = 5.0  # used only if ESI omits Retry-After
+# ---------------------------------------------------------------------------
+# What ESI says is left of the market-order budget
+# ---------------------------------------------------------------------------
+#
+# MEASURED 2026-12-17, from the maintainer's own machine while the warm kept failing:
+#
+#   429  Retry-After: 1
+#   X-Ratelimit-Group: market-order
+#   X-Ratelimit-Limit: 12000/15m
+#   X-Ratelimit-Remaining: 0
+#
+# 12,000 tokens per 15 minutes, in a FLOATING window -- tokens come back
+# as individual requests age out, not on a reset. A 2XX costs 2 tokens, a
+# 304 costs 1, and a 4XX costs FIVE
+# (developers.eveonline.com/docs/services/esi/rate-limiting).
+#
+# THAT PRICING IS WHY A LIMITED CLIENT STAYS LIMITED. A refused request
+# costs two and a half times a successful one, so retrying while at zero
+# spends the budget that recovery depends on. This warm runs twenty page
+# fetches concurrently and each one used to back off and retry three
+# times ON ITS OWN -- twenty pages x four attempts x five tokens is 400
+# tokens spent achieving nothing, per failed warm, which is how "the
+# error is still happening" survives every fix aimed at request volume.
+#
+# So the budget is now READ (every response carries it) and SHARED (one
+# refusal stops the whole run, instead of nineteen others each paying to
+# learn the same thing).
+_RATE_LIMIT_STATE = {"remaining": None, "remaining_at": None, "limit": None,
+                     "group": None, "observed_at": None, "limited_until": 0.0}
+_RATE_LIMIT_LOCK = threading.Lock()
+
+# How long a reading of `remaining` is believed.
+#
+# IT USED TO BE FOREVER, and that locked the scanner out for good (the maintainer,
+# 2026-12-22). A scan finished with 1,377 left, under the floor below.
+# Every later scan was refused on that number, and being refused meant no
+# request, and no request meant no newer number. The real budget was full
+# again within fifteen minutes; the app was still quoting 1,377 eight
+# hours later and would have until it was restarted.
+#
+# So a reading this old is asked again, for one page, before it is acted
+# on. Short, because the bucket refills at about 13 tokens a second and
+# the question costs two.
+BUDGET_READING_MAX_AGE_SECONDS = 60
+
+# After a scan fails, how long before another may start.
+#
+# The callers of the shared cache queue on its lock. When the scan they
+# were waiting for failed there was still no cache, so each one in turn
+# ran its own: six full 1,040-page scans in two minutes, which is what
+# took the budget down to that 1,377.
+SCAN_FAILURE_COOLDOWN_SECONDS = 60
+_LAST_SCAN_FAILURE = {"at": None, "reason": None}
+
+# Below this many tokens, a full five-hub warm is not started. It is
+# hundreds of pages at 1-2 tokens each, so beginning one on a nearly
+# empty bucket guarantees a part-finished run AND leaves nothing for the
+# interactive screens -- My Orders, the Build Plan, a single item lookup
+# -- which each need only a handful and are what the user is actually
+# looking at.
+WARM_TOKEN_FLOOR = 2_000
+
+# How many market-order pages may be in flight at once.
+#
+# Was 20, which is bursty against a group whose sustained allowance is
+# 12,000 tokens per 15 minutes -- about 13 tokens a second, or six and a
+# half successful page fetches. Twenty in flight asks for a multiple of
+# that in every round trip, which is precisely the "bursting constantly"
+# ESI's own best practices tell callers not to do.
+#
+# Eight is a step down rather than a calculation: the real protection is
+# the shared refusal above, and pacing to a token budget is the next
+# lever if 429s come back. Named once so the two entry points cannot
+# drift apart.
+WARM_MAX_CONCURRENT_REQUESTS = 8
+
+
+def note_rate_limit(headers, status_code=None):
+    """
+    Record what ESI just told us about the market-order budget.
+
+    Called on EVERY response from the group, not just refusals: the point
+    is to know we are approaching zero before arriving there, which is
+    what ESI's own guidance asks for ("If the X-Ratelimit-Remaining is
+    approaching zero, start to slow down").
+
+    Best-effort and silent: a header that cannot be parsed must never
+    fail the request it arrived on.
+    """
+    try:
+        remaining = headers.get("X-Ratelimit-Remaining")
+        remaining = int(remaining) if remaining is not None else None
+    except (TypeError, ValueError):
+        remaining = None
+    limited_until = None
+    if status_code == 429:
+        try:
+            limited_until = time.time() + float(headers.get("Retry-After"))
+        except (TypeError, ValueError):
+            limited_until = time.time() + RATE_LIMIT_RETRY_FALLBACK_SECONDS
+    with _RATE_LIMIT_LOCK:
+        if remaining is not None:
+            _RATE_LIMIT_STATE["remaining"] = remaining
+            # Its own timestamp: observed_at moves on every response, and
+            # one without the header must not make an old number look new.
+            _RATE_LIMIT_STATE["remaining_at"] = time.time()
+        _RATE_LIMIT_STATE["limit"] = headers.get("X-Ratelimit-Limit") or _RATE_LIMIT_STATE["limit"]
+        _RATE_LIMIT_STATE["group"] = headers.get("X-Ratelimit-Group") or _RATE_LIMIT_STATE["group"]
+        _RATE_LIMIT_STATE["observed_at"] = time.time()
+        if limited_until is not None:
+            # Never move it EARLIER: another page's later refusal may ask
+            # for longer, and the whole point is one shared answer.
+            _RATE_LIMIT_STATE["limited_until"] = max(
+                _RATE_LIMIT_STATE["limited_until"], limited_until)
+
+
+def rate_limit_state():
+    """
+    {remaining, limit, group, observed_at, limited_for} -- what ESI last
+    said, for the pages that want to explain a refusal with a number.
+
+    limited_for is seconds still to wait, 0 when not limited.
+    """
+    with _RATE_LIMIT_LOCK:
+        state = dict(_RATE_LIMIT_STATE)
+    state["limited_for"] = max(0.0, state.pop("limited_until", 0.0) - time.time())
+    return state
+
+
+# A wait shorter than this is treated as no wait at all.
+#
+# Retry-After can come back as a fraction of a second, and blocking on
+# one is worse than useless: the refusal takes longer to report than the
+# wait it is reporting, and it reports it as "wait 0s", which reads as a
+# bug. Found by an existing test tripping over the new gate (2026-12-17)
+# -- the stub's Retry-After was 0.01s and the next call was refused for
+# "0s".
+_RATE_LIMIT_CLEAR_EPSILON_SECONDS = 0.5
+
+
+def limited_for_seconds():
+    """How long the market-order group has asked us to wait. 0 if not."""
+    with _RATE_LIMIT_LOCK:
+        waiting = max(0.0, _RATE_LIMIT_STATE["limited_until"] - time.time())
+    return waiting if waiting >= _RATE_LIMIT_CLEAR_EPSILON_SECONDS else 0.0
+
+
+def _log_warm_budget(before, after, pages, seconds, succeeded, note="", hubs=None):
+    """
+    One line per scan saying what it actually cost.
+
+    The maintainer, 2026-12-18, after three rounds of fixes aimed at guesses: the
+    app had no idea what a scan spends, and neither did I. Page 49 of The
+    Forge said that region alone has 49+ pages; everything past that was
+    arithmetic on assumptions.
+
+    TOKENS ARE MEASURED AS THE BUDGET DELTA, not counted per request.
+    ESI's own numbers are the authority (2 for a 2XX, 1 for a 304), and
+    deriving the spend from X-Ratelimit-Remaining needs no bookkeeping
+    that can drift from them. The tokens-per-page ratio then tells you
+    the mix for free: near 1.0 means the ETags are working and the pages
+    came back 304, near 2.0 means they were all re-downloaded.
+
+    It is an UPPER BOUND, and says so: anything else spending at the same
+    time -- My Orders on its five-minute tick, a store being ranked -- is
+    inside the same delta. A number that overstates the scan's own cost
+    is the safe direction for a figure used to decide whether to run one.
+
+    Never raises: this is a diagnostic at the end of a scan, and a
+    logging bug must not fail the scan that earned the data.
+    """
+    try:
+        outcome = "finished" if succeeded else "FAILED"
+        spent = (before - after) if (before is not None and after is not None) else None
+        # A 2XX costs 2 tokens and a 304 costs 1, so a scan cannot exceed
+        # 2 per page. Anything above that is not this scan's rate -- it is
+        # proof that something else spent inside the same window, which is
+        # worth SAYING rather than printing as though a page cost 40
+        # tokens. (The failure case does this routinely: the budget was
+        # already draining when the scan started.)
+        if spent and pages and (spent / pages) <= 2.0:
+            per_page = f"{spent / pages:.2f}/page"
+        elif spent and pages:
+            per_page = (f"more than 2/page, so other traffic spent inside this "
+                        f"window too -- a scan alone cannot exceed 2")
+        else:
+            per_page = "?"
+        budget = (f"{before:,} -> {after:,}"
+                  if before is not None and after is not None else "unknown")
+        # DISTINCT pages, not requests: the pre-start probe fetches page 1
+        # of the first region and the walk then fetches it again, so one
+        # page is requested twice (the second time as a 1-token 304,
+        # thanks to the ETag the probe earned). Requests are therefore
+        # slightly above this number, which is why the token figure is
+        # measured from the budget rather than inferred from the count.
+        print(f"Market scan{' of ' + ', '.join(hubs) if hubs else ''} {outcome}: "
+              f"{pages} distinct page(s) in {seconds:.1f}s, "
+              f"budget {budget}"
+              + (f", about {spent:,} tokens ({per_page}, upper bound)"
+                 if spent is not None else "")
+              + (f" -- {note}" if note else ""))
+    except Exception:
+        pass
+
+
+def _budget_reading_is_current():
+    """True when `remaining` is known and recent enough to act on."""
+    with _RATE_LIMIT_LOCK:
+        read_at = _RATE_LIMIT_STATE["remaining_at"]
+        known = _RATE_LIMIT_STATE["remaining"] is not None
+    return (known and read_at is not None
+            and time.time() - read_at <= BUDGET_READING_MAX_AGE_SECONDS)
+
+
+def _refuse_if_budget_short():
+    """
+    Raise when too little of the market-order budget is left for a scan.
+
+    One definition, consulted twice: once on what an earlier response
+    told us, and again after the probe that exists for when nothing has.
+    """
+    state = rate_limit_state()
+    if state["remaining"] is not None and state["remaining"] < WARM_TOKEN_FLOOR:
+        raise MarketOrdersRateLimited(
+            f"only {state['remaining']} of ESI's market-order budget "
+            f"({state['limit']}) is left, and a market scan needs more than "
+            f"{WARM_TOKEN_FLOOR}. Not started, so what remains stays "
+            f"available for My Orders and single-item lookups.")
+
+
+class MarketScanJustFailed(Exception):
+    """A scan failed moments ago; another now would only repeat it."""
+
+
+def _refuse_if_scan_just_failed():
+    failed_at = _LAST_SCAN_FAILURE["at"]
+    if failed_at is None:
+        return
+    ago = time.time() - failed_at
+    if 0 <= ago < SCAN_FAILURE_COOLDOWN_SECONDS:
+        raise MarketScanJustFailed(
+            f"the last market scan failed {ago:.0f}s ago "
+            f"({_LAST_SCAN_FAILURE['reason']}). Try again in "
+            f"{SCAN_FAILURE_COOLDOWN_SECONDS - ago:.0f}s.")
+
+
+class MarketOrdersRateLimited(Exception):
+    """
+    The group refused us and said when to come back.
+
+    Raised INSTEAD of making a request, once any page in a run has been
+    refused. A request made while limited is a 4XX, and a 4XX costs five
+    tokens -- the most expensive way there is to learn something already
+    known.
+    """
+
+
+# Public, because market_browser's synchronous per-item fetch backs off
+# against the SAME limit and must not carry a second opinion about how
+# long to wait (2026-12-17). Two sets of numbers for one server-side rule
+# is how they drift apart.
+MAX_RATE_LIMIT_RETRIES = 3
+RATE_LIMIT_RETRY_FALLBACK_SECONDS = 5.0  # used only if ESI omits Retry-After
+_MAX_RATE_LIMIT_RETRIES = MAX_RATE_LIMIT_RETRIES          # legacy local name
+_RATE_LIMIT_RETRY_FALLBACK_SECONDS = RATE_LIMIT_RETRY_FALLBACK_SECONDS
+
+
+# The parts of a market order anything here reads. ESI sends twelve fields
+# and a five-hub scan is over a million orders held in memory at once, so
+# the other five (issued, duration, range, system_id, volume_total) cost
+# hundreds of megabytes for nothing. ADD A FIELD HERE BEFORE READING IT.
+_ORDER_FIELDS = ("order_id", "type_id", "location_id", "price",
+                 "volume_remain", "min_volume", "is_buy_order")
+
+
+def _slim_order(order):
+    return {k: order[k] for k in _ORDER_FIELDS if k in order}
+
+
+# A page that fails for a reason that has nothing to do with this app is
+# asked for again, this many times, before the whole scan is given up on.
+#
+# There are about 1,040 pages in a scan and one failure loses all of them,
+# so with no retry a scan needs a thousand consecutive successes. The maintainer's
+# log for the week to 2026-12-22 has 45 scans that failed after reaching
+# most or all of their pages.
+PAGE_RETRIES = 2
+PAGE_RETRY_SECONDS = 1.0
+_RETRYABLE_STATUSES = {500, 502, 503, 504}
+# Dropped connections, cut-off replies. The getattr is for the test suite,
+# whose aiohttp is a stand-in without the exception classes.
+_CONNECTION_ERRORS = getattr(aiohttp, "ClientError", OSError)
+
+
+async def _gather_or_cancel(coros):
+    """
+    asyncio.gather, except that when one fails the rest are STOPPED.
+
+    Plain gather raises the first failure and leaves the others running.
+    They then found their session closed, so one refused page became
+    hundreds of "Session is closed" tracebacks in the log (27 times in the
+    week to 2026-12-22) -- and until then went on spending the
+    market-order budget on a scan that had already failed.
+    """
+    tasks = [asyncio.ensure_future(c) for c in coros]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def _fetch_json_with_etag(session, url, params, etag_cache, semaphore, seen_keys=None):
+    """
+    _fetch_page_once, asked again if ESI itself was the problem: a 5xx, a
+    dropped connection or a timeout. Never for a 4xx, which is about the
+    request and would only be refused again, and never for the rate limit,
+    which has its own handling.
+    """
+    for attempt in range(PAGE_RETRIES + 1):
+        try:
+            return await _fetch_page_once(session, url, params, etag_cache,
+                                          semaphore, seen_keys)
+        except MarketOrdersRateLimited:
+            raise
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            passing = (status in _RETRYABLE_STATUSES if status is not None
+                       else isinstance(exc, (OSError, asyncio.TimeoutError,
+                                             _CONNECTION_ERRORS)))
+            if not passing or attempt == PAGE_RETRIES:
+                raise
+        await asyncio.sleep(PAGE_RETRY_SECONDS * (attempt + 1))
+
+
+async def _fetch_page_once(session, url, params, etag_cache, semaphore, seen_keys=None):
     """
     Fetches one page with conditional-request support: if we have a cached
     ETag for this exact URL+params, send it via If-None-Match. A 304
@@ -1916,10 +2289,24 @@ async def _fetch_json_with_etag(session, url, params, etag_cache, semaphore, see
     request_headers = {"If-None-Match": cached["etag"]} if cached else {}
 
     for attempt in range(_MAX_RATE_LIMIT_RETRIES + 1):
+        # ASK THE SHARED ANSWER FIRST. Another page in this same run may
+        # already have been refused, and a request sent while limited is a
+        # 4XX at five tokens -- the most expensive possible way to be told
+        # something nineteen siblings already know.
+        waiting = limited_for_seconds()
+        if waiting > 0:
+            raise MarketOrdersRateLimited(
+                f"ESI's market-order budget is spent; it asked us to wait "
+                f"{waiting:.0f}s. Nothing was requested.")
+
         async with semaphore:
             async with session.get(
                 url, params=params, headers=request_headers, timeout=aiohttp.ClientTimeout(total=30)
             ) as resp:
+                # Every response, not just refusals: knowing the budget is
+                # LOW is what lets anything slow down before it is gone.
+                note_rate_limit(resp.headers, resp.status)
+
                 if resp.status == 304 and cached:
                     return cached["body"], resp.headers
 
@@ -1929,9 +2316,27 @@ async def _fetch_json_with_etag(session, url, params, etag_cache, semaphore, see
                     except (TypeError, ValueError):
                         delay = _RATE_LIMIT_RETRY_FALLBACK_SECONDS
                     delay += random.uniform(0, 1)
+                elif resp.status == 429:
+                    # RETRIES EXHAUSTED on this page. raise_for_status here
+                    # produced the message the maintainer kept pasting -- "429,
+                    # message='Too Many Requests', url='...page=49'" -- which
+                    # names a page and says nothing about what to do. The
+                    # wait is already recorded above, so say that instead.
+                    waiting = limited_for_seconds()
+                    raise MarketOrdersRateLimited(
+                        f"ESI's market-order budget ran out partway through "
+                        f"this scan. It asked us to wait {waiting:.0f}s"
+                        if waiting else
+                        "ESI's market-order budget ran out partway through "
+                        "this scan.")
                 else:
+                    if resp.status == 404 and params.get("page", 1) > 1:
+                        # The order book got shorter while it was being
+                        # read, so the last page no longer exists. That is
+                        # an empty page, not a failed scan.
+                        return [], resp.headers
                     resp.raise_for_status()
-                    body = await resp.json()
+                    body = [_slim_order(o) for o in await resp.json()]
                     etag = resp.headers.get("ETag")
                     if etag:
                         etag_cache[cache_key] = {"etag": etag, "body": body}
@@ -1939,6 +2344,8 @@ async def _fetch_json_with_etag(session, url, params, etag_cache, semaphore, see
 
         # Only reached after a 429 with retries left -- the semaphore
         # slot and response were both released above before sleeping.
+        # note_rate_limit has already recorded the wait, so the pages
+        # queued behind this one will not even try.
         await asyncio.sleep(delay)
 
 
@@ -1963,7 +2370,7 @@ async def fetch_region_orders_async(session, region_id, etag_cache, semaphore, s
             )
             for p in range(2, total_pages + 1)
         ]
-        for body, _ in await asyncio.gather(*tasks):
+        for body, _ in await _gather_or_cancel(tasks):
             all_orders.extend(body)
 
     return all_orders
@@ -2068,7 +2475,8 @@ async def build_all_hub_caches_async(
     min_order_count=MIN_ORDER_COUNT,
     min_isk_depth=MIN_ISK_DEPTH,
     min_gross_profit_pct=MIN_GROSS_PROFIT_PCT,
-    max_concurrent_requests=20,
+    max_concurrent_requests=WARM_MAX_CONCURRENT_REQUESTS,
+    hubs=None,
 ):
     """
     Fetches and caches order books for all 5 hubs concurrently -- both
@@ -2077,38 +2485,129 @@ async def build_all_hub_caches_async(
     loaded from disk at the start and saved back at the end, so unchanged
     pages across separate runs get skipped as cheap 304s.
 
-    Every call here fetches ALL hubs (see HUBS), so every cache_key that
-    exists right now gets touched by this one run. Before saving, the
+    Without `hubs`, a call fetches ALL hubs (see HUBS), so every cache_key
+    that exists right now gets touched by this one run. Before saving, the
     cache is pruned down to just the keys seen during this run -- that
     drops any leftover entries from pages that no longer exist (order
     book shrank, hub removed, etc.), which otherwise accumulate forever
     since entries were only ever added, never removed.
+
+    `hubs`, some of the names in HUBS, fetches only those (2026-12-26).
+    Nothing is pruned then: what this run didn't touch belongs to the hubs
+    it wasn't asked for.
     """
+    regions = {name: region for name, region in HUBS.items() if hubs is None or name in hubs}
+    # PRE-FLIGHT. A five-hub warm is hundreds of pages; starting one on a
+    # spent bucket buys a part-finished cache and leaves nothing for the
+    # screens the user is actually looking at. Refusing up front is both
+    # cheaper and answerable -- the message carries the number.
+    waiting = limited_for_seconds()
+    if waiting > 0:
+        raise MarketOrdersRateLimited(
+            f"ESI's market-order budget is spent. It asked us to wait "
+            f"{waiting:.0f}s before asking again, so this scan was not "
+            f"started. The budget refills continuously -- leaving the app "
+            f"idle is what lets it recover.")
+    _refuse_if_scan_just_failed()
+    try:
+        # Only on a CURRENT reading. An old one is re-read by the probe
+        # below; refusing on it here is what made the refusal permanent.
+        if _budget_reading_is_current():
+            _refuse_if_budget_short()
+    except MarketOrdersRateLimited as exc:
+        _log_warm_budget(rate_limit_state()["remaining"],
+                         rate_limit_state()["remaining"], 0, 0.0, False,
+                         note=str(exc))
+        raise
+
     etag_cache = _load_etag_cache()
     seen_keys = set()
     semaphore = asyncio.Semaphore(max_concurrent_requests)
 
-    async with aiohttp.ClientSession(headers=_esi_request_headers()) as session:
-        tasks = {
-            name: build_hub_cache_async(
-                session,
-                region_id,
-                etag_cache,
-                semaphore,
-                allowed_type_ids,
-                min_order_count,
-                min_isk_depth,
-                min_gross_profit_pct,
-                seen_keys,
-            )
-            for name, region_id in HUBS.items()
-        }
-        results = await asyncio.gather(*tasks.values())
+    succeeded = False
+    failure = None
+    # Captured AFTER the probe below, since on a fresh process the probe is
+    # what first establishes it.
+    budget_before = rate_limit_state()["remaining"]
+    started_at = time.time()
+    try:
+        async with aiohttp.ClientSession(headers=_esi_request_headers()) as session:
+            # THE BUDGET HAS TO BE KNOWN BEFORE COMMITTING TO HUNDREDS OF
+            # PAGES. The floor check above can only act on what some
+            # earlier response told us, and a freshly started process has
+            # been told nothing -- so the first warm after a restart
+            # charged in blind and was refused at page 49 of The Forge
+            # (the maintainer, 2026-12-18). One page of one region answers the
+            # question for 2 tokens, and it is a page this run needs
+            # anyway: the ETag it earns makes the real fetch of it a 304.
+            # The same goes for a reading that has gone stale.
+            if not _budget_reading_is_current():
+                probe_region = next(iter(regions.values()))
+                try:
+                    await _fetch_json_with_etag(
+                        session, f"{ESI_BASE}/markets/{probe_region}/orders/",
+                        {"order_type": "all", "page": 1}, etag_cache,
+                        semaphore, seen_keys)
+                except MarketOrdersRateLimited:
+                    raise
+                except Exception:
+                    # A probe that failed for any OTHER reason (a timeout,
+                    # a 5xx) says nothing about the budget. Carry on: the
+                    # scan's own error handling is no worse than before.
+                    pass
+                _refuse_if_budget_short()
+                budget_before = rate_limit_state()["remaining"]
 
-    caches = dict(zip(tasks.keys(), results))
-    etag_cache = {k: v for k, v in etag_cache.items() if k in seen_keys}
-    _save_etag_cache(etag_cache)
-    return caches
+            tasks = {
+                name: build_hub_cache_async(
+                    session,
+                    region_id,
+                    etag_cache,
+                    semaphore,
+                    allowed_type_ids,
+                    min_order_count,
+                    min_isk_depth,
+                    min_gross_profit_pct,
+                    seen_keys,
+                )
+                for name, region_id in regions.items()
+            }
+            results = await _gather_or_cancel(tasks.values())
+        succeeded = True
+        _LAST_SCAN_FAILURE["at"] = None
+    except Exception as exc:
+        # The log used to say only FAILED, so why a scan that reached
+        # every page still failed was not recoverable afterwards.
+        failure = f"{type(exc).__name__}: {str(exc)[:200]}"
+        # A rate-limit refusal has its own gates, with a clearer message.
+        if not isinstance(exc, MarketOrdersRateLimited):
+            _LAST_SCAN_FAILURE.update({"at": time.time(), "reason": failure})
+        raise
+    finally:
+        # SAVED EVEN WHEN THE RUN FAILED, and this is the one that was
+        # making every retry worse. _save_etag_cache used to sit after
+        # the gather, so a scan refused at page 49 discarded the ETags
+        # its first 48 pages had earned -- and the next attempt then paid
+        # 2 tokens apiece for pages that would have cost 1 as 304s. A
+        # failing warm made the following warm twice as expensive, out of
+        # a budget that only refills while idle.
+        #
+        # The PRUNE stays on the success path only: seen_keys holds just
+        # what this run reached, so pruning after a partial run would
+        # delete the ETags for every page it never got to -- throwing
+        # away the cheap retry in a different way.
+        if succeeded and len(regions) == len(HUBS):
+            etag_cache = {k: v for k, v in etag_cache.items() if k in seen_keys}
+        _save_etag_cache(etag_cache)
+        # LOGGED ON BOTH PATHS. A failed scan is the more informative one:
+        # how far it got before the budget ran out is the number that says
+        # whether a scan is affordable at all.
+        _log_warm_budget(budget_before, rate_limit_state()["remaining"],
+                         len(seen_keys), time.time() - started_at, succeeded,
+                         note=failure or "",
+                         hubs=None if len(regions) == len(HUBS) else regions)
+
+    return dict(zip(tasks.keys(), results))
 
 
 def build_all_hub_caches(
@@ -2117,6 +2616,7 @@ def build_all_hub_caches(
     min_order_count=MIN_ORDER_COUNT,
     min_isk_depth=MIN_ISK_DEPTH,
     min_gross_profit_pct=MIN_GROSS_PROFIT_PCT,
+    hubs=None,
 ):
     """
     Sync entry point -- everything else in your app (Flask routes, other
@@ -2141,6 +2641,7 @@ def build_all_hub_caches(
             min_isk_depth=min_isk_depth,
             min_gross_profit_pct=min_gross_profit_pct,
             max_concurrent_requests=max_workers,
+            hubs=hubs,
         )
     )
 
@@ -2151,7 +2652,7 @@ async def build_region_caches_async(
     min_order_count=MIN_ORDER_COUNT,
     min_isk_depth=MIN_ISK_DEPTH,
     min_gross_profit_pct=MIN_GROSS_PROFIT_PCT,
-    max_concurrent_requests=20,
+    max_concurrent_requests=WARM_MAX_CONCURRENT_REQUESTS,
 ):
     """
     Same per-region order-book fetch as build_all_hub_caches_async, but for
@@ -2183,7 +2684,7 @@ async def build_region_caches_async(
             )
             for region_id in region_ids
         }
-        results = await asyncio.gather(*tasks.values())
+        results = await _gather_or_cancel(tasks.values())
 
     caches = dict(zip(tasks.keys(), results))
     _save_etag_cache(etag_cache)  # merge-save: etag_cache was mutated in place with new/refreshed entries

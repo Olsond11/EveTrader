@@ -116,8 +116,12 @@ def fake_order_book(type_id, hub_name):
 ic.market_browser.get_item_order_book = fake_order_book
 ic.esi_client.fetch_industry_cost_indices = lambda: []
 
+fee_asked_for, at_hub = [], ic.get_sell_fee_rate
+ic.get_sell_fee_rate = lambda location_id=None: fee_asked_for.append(location_id) or at_hub(location_id)
 result = ic.get_build_vs_buy(9001, 1, "Jita")
+ic.get_sell_fee_rate = at_hub
 assert result is not None
+assert fee_asked_for == [JITA_STATION], ("sold at Jita, so Jita's broker fee", fee_asked_for)
 
 rate = result["sell_fee_rate"]
 assert abs(rate - combined) < 1e-12, (rate, combined)

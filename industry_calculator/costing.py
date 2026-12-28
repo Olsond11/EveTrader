@@ -24,7 +24,10 @@ import db
 from db import get_connection, get_primary_character_id
 import report
 from . import blueprints as _blueprints
+from . import job_time
+from . import substitution as _substitution
 import market_browser
+import market_universe
 
 import industry_calculator as _ic
 from .constants import (
@@ -33,7 +36,7 @@ from .constants import (
     INVENTION_ACTIVITY_ID,
     DECRYPTORS,
 )
-from .pricing import estimate_install_cost, estimate_research_job_cost, _sell_orders_at_hub_station
+from .pricing import estimate_install_cost, estimate_research_job_cost, at_normal_price, sale_price
 
 # ---------------------------------------------------------------------------
 # Orchestrator
@@ -103,7 +106,7 @@ def _acting_character_id(owning_character_id, for_character_id):
 
 
 def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=None,
-                     for_character_id=None):
+                     for_character_id=None, to_get=None):
     """
     Full build-vs-buy comparison for one owned blueprint INSTANCE
     (character_blueprints.item_id -- not blueprint_type_id, since two
@@ -123,6 +126,12 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
     only install_cost/build_cost/margin/margin_pct (the numbers actually
     used for the build-vs-buy verdict) switch to the override.
 
+    A T2 item's T1 version, and any other part of it, is built too when that
+    is cheaper: built_parts then says what each costs and saves, what it is
+    made of is in material_line_items, and its own job is in build_cost, as
+    parts_install_cost, but NOT in install_cost, which is this job's alone and
+    is what install_cost_override replaces.
+
     When this blueprint is itself produced via invention (a T2 item --
     see get_invention_amortization), build_cost also folds in an
     estimated invention_cost: what a FRESH, no-decryptor invention
@@ -133,13 +142,17 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
     invention_amortization / invention_cost / invention_cost_is_unknown
     let the page show and explain this piece separately from the
     manufacturing job's own material/install cost.
+
+    to_get is blueprints_to_get.candidate's answer, for a blueprint he doesn't
+    have, and is then looked at instead of blueprint_item_id. The materials are
+    at today's prices, whatever he holds.
     """
     conn = get_connection()
     cur = conn.cursor()
     source, source_params = _blueprint_lookup_source(cur, for_character_id)
     cur.execute(f"""
         SELECT cb.type_id, cb.material_efficiency, cb.location_id, bp_item.name,
-               cb.quantity,
+               cb.quantity, cb.time_efficiency,
                sbp.product_type_id, prod_item.name, sbp.quantity,
                cb.character_id, c.name, cb.corporation_id, co.name
         FROM {source}
@@ -154,11 +167,15 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
     row = cur.fetchone()
     conn.close()
 
+    if to_get is not None:
+        row = (to_get["type_id"], to_get["material_efficiency"], to_get["location_id"], to_get["blueprint_name"],
+               -1 if to_get["is_bpo"] else -2, 0, to_get["product_type_id"], to_get["product_name"],
+               to_get["product_quantity"], None, None, None, None)
     if row is None:
         return None
 
     (blueprint_type_id, material_efficiency, location_id, blueprint_name,
-     blueprint_quantity,
+     blueprint_quantity, time_efficiency,
      product_type_id, product_name, product_qty_per_run,
      owning_character_id, owning_character_name,
      owning_corporation_id, owning_corporation_name) = row
@@ -172,12 +189,17 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
     # "in stock" (correct pooled across 6 characters, wrong for "can this
     # one build it") before this. See report._get_reconciled_holdings_by_type's
     # docstring for the full story.
-    material_line_items, material_cost = _ic.price_materials(requirements, hub_name, character_id=acting_character_id)
-
     system_id = _ic._get_blueprint_system_id(location_id)
     system_id_is_estimated = system_id is None
     if system_id is None:
         system_id = _ic.HUB_SYSTEM_IDS[hub_name]  # best-effort fallback -- see _get_blueprint_system_id
+
+    material_line_items, material_cost, built_parts = _substitution.price_with_parts_built(
+        requirements, hub_name,
+        {**_substitution.part_blueprints([blueprint_type_id], report.station_of(location_id), acting_character_id),
+         **(to_get or {}).get("parts", {})},
+        system_id, character_id=acting_character_id, ignore_holdings=to_get is not None)
+    parts_install_cost = sum(part["install_cost"] for part in built_parts)
 
     install_cost_breakdown = estimate_install_cost(blueprint_type_id, runs, system_id)
     install_cost_is_override = install_cost_override is not None
@@ -201,8 +223,7 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
     # Station-only, same rule as materials -- get_item_order_book's own
     # best_sell is region-wide (see market_browser.fetch_region_order_book),
     # which isn't hub_name's own trade-hub station. The maintainer, 2026-08-30.
-    product_sell_orders = _sell_orders_at_hub_station(product_book.get("sell_orders") or [], hub_name)
-    sell_price_per_unit = min((o["price"] for o in product_sell_orders), default=None)
+    sell_price_per_unit, asking_price = sale_price(product_book.get("sell_orders"), hub_name, product_type_id)
     revenue = (sell_price_per_unit * total_units_produced) if sell_price_per_unit is not None else None
 
     # Fold in what a fresh invention attempt for THIS blueprint would
@@ -216,7 +237,8 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
     # estimate is incomplete" -- same distinction install_cost_is_unknown
     # already draws for the manufacturing job itself.
     invention_amortization = get_invention_amortization(
-        blueprint_type_id, hub_name, system_id, character_id=acting_character_id)
+        blueprint_type_id, hub_name, system_id, character_id=acting_character_id,
+        **({"ignore_holdings": True} if to_get else {}))
     is_invented = invention_amortization is not None
     invention_cost_is_unknown = is_invented and invention_amortization["invention_cost_is_unknown"]
     invention_cost = (invention_amortization["cost_per_run"] * runs) if is_invented else 0.0
@@ -251,7 +273,7 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
     # gift.
     acquisition_cost_is_unknown = bool(is_bpc and not is_invented and acquisition is None)
 
-    build_cost = material_cost + install_cost + invention_cost + acquisition_cost
+    build_cost = material_cost + install_cost + parts_install_cost + invention_cost + acquisition_cost
     margin = (revenue - build_cost) if revenue is not None else None
     # The maintainer, 2026-09-27: the same margin after sales tax and broker fee, kept
     # ALONGSIDE the gross one rather than replacing it -- see
@@ -260,9 +282,19 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
     # returned too, so the page can show the fee bite as its own line and
     # name the rates it used instead of leaving the reader to derive both
     # from a pair of margins.
-    sell_fee_rate, sales_tax_rate, broker_fee_rate, fee_source = _ic.get_sell_fee_rate()
+    sell_fee_rate, sales_tax_rate, broker_fee_rate, fee_source = _ic.get_sell_fee_rate(
+        market_universe.HUB_STATIONS.get(hub_name))
+    # And what keeping the order the cheapest usually costs him, as on every
+    # page that prices something to build (2026-12-25).
+    import standing_orders      # it imports this package
+    repricing = 0.0 if not revenue else total_units_produced * standing_orders.repricing_at(
+        hub_name, product_type_id, sell_price_per_unit, total_units_produced)
     net_revenue = _ic.apply_sell_fees(revenue, sell_fee_rate)
+    net_revenue = net_revenue - repricing if net_revenue is not None else None
     net_margin = (net_revenue - build_cost) if net_revenue is not None else None
+    at_normal = at_normal_price(
+        hub_name, product_type_id, sell_price_per_unit, total_units_produced, build_cost,
+        1 - sell_fee_rate - repricing / revenue) if revenue else None
 
     return {
         "blueprint_name": blueprint_name,
@@ -276,6 +308,8 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
         "material_cost": material_cost,
         "install_cost_breakdown": install_cost_breakdown,
         "install_cost": install_cost,
+        "built_parts": built_parts,
+        "parts_install_cost": parts_install_cost,
         "install_cost_is_override": install_cost_is_override,
         "install_cost_is_unknown": install_cost_is_unknown,
         "system_id_is_estimated": system_id_is_estimated,
@@ -290,6 +324,9 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
         "is_bpc": is_bpc,
         "build_cost": build_cost,
         "sell_price_per_unit": sell_price_per_unit,
+        "asking_price": asking_price,
+        "at_normal": at_normal,
+        "repricing": repricing,
         "revenue": revenue,
         "margin": margin,
         "margin_pct": (margin / build_cost * 100) if (margin is not None and build_cost > 0) else None,
@@ -303,6 +340,9 @@ def get_build_vs_buy(blueprint_item_id, runs, hub_name, install_cost_override=No
         **_blueprints._blueprint_owner_fields(
             owning_character_id, owning_character_name,
             owning_corporation_id, owning_corporation_name),
+        "time_efficiency": time_efficiency,
+        "seconds": job_time.time_job(blueprint_type_id, MANUFACTURING_ACTIVITY_ID, runs,
+                                     acting_character_id, time_efficiency),
         "skill_gate": _ic.check_activity_skills(acting_character_id, blueprint_type_id, MANUFACTURING_ACTIVITY_ID),
     }
 
@@ -345,21 +385,25 @@ def get_research_job(blueprint_item_id, target_level, activity_id, hub_name,
      owning_character_id, owning_character_name,
      owning_corporation_id, owning_corporation_name) = row
     acting_character_id = _acting_character_id(owning_character_id, for_character_id)
-    current_level = current_me if activity_id == MATERIAL_EFFICIENCY_ACTIVITY_ID else current_te
-    num_jobs = max(0, target_level - current_level)
+    # In LEVELS, 0 to 10, for both. ESI gives TE as the percentage it saves,
+    # two for each level; compared with a target level as it stood, a
+    # blueprint at 5 of 10 read as already there.
+    current_level = current_me if activity_id == MATERIAL_EFFICIENCY_ACTIVITY_ID else current_te // 2
+    num_levels = max(0, target_level - current_level)
 
     system_id = _ic._get_blueprint_system_id(location_id)
     system_id_is_estimated = system_id is None
     if system_id is None:
         system_id = _ic.HUB_SYSTEM_IDS[hub_name]  # best-effort fallback -- see _get_blueprint_system_id
 
-    job_cost_breakdown = estimate_research_job_cost(blueprint_type_id, system_id, activity_id)
+    job_cost_breakdown = estimate_research_job_cost(
+        blueprint_type_id, system_id, activity_id,
+        from_level=min(current_level, target_level), to_level=target_level)
     # Same "None means unknown, not free" reasoning as get_build_vs_buy's
     # install_cost_is_unknown above -- collapsing an unresolved job cost to
     # 0.0 would understate total_cost rather than flag it as incomplete.
     job_cost_is_unknown = job_cost_breakdown is None
-    cost_per_job = job_cost_breakdown["cost_per_level"] if job_cost_breakdown else 0.0
-    total_cost = cost_per_job * num_jobs
+    total_cost = job_cost_breakdown["total"] if job_cost_breakdown else 0.0
 
     return {
         "blueprint_name": blueprint_name,
@@ -368,15 +412,16 @@ def get_research_job(blueprint_item_id, target_level, activity_id, hub_name,
         "hub_name": hub_name,
         "current_level": current_level,
         "target_level": target_level,
-        "num_jobs": num_jobs,
+        "num_levels": num_levels,
         "job_cost_breakdown": job_cost_breakdown,
-        "cost_per_job": cost_per_job,
         "job_cost_is_unknown": job_cost_is_unknown,
         "total_cost": total_cost,
         "system_id_is_estimated": system_id_is_estimated,
         **_blueprints._blueprint_owner_fields(
             owning_character_id, owning_character_name,
             owning_corporation_id, owning_corporation_name),
+        "seconds": job_time.time_job(blueprint_type_id, activity_id, current_level, target_level,
+                                     acting_character_id, how=job_time.research_seconds),
         "skill_gate": _ic.check_activity_skills(acting_character_id, blueprint_type_id, activity_id),
     }
 
@@ -487,6 +532,7 @@ def get_invention_job(blueprint_item_id, attempts, hub_name, decryptor_key=None,
         **_blueprints._blueprint_owner_fields(
             owning_character_id, owning_character_name,
             owning_corporation_id, owning_corporation_name),
+        "seconds": job_time.time_job(blueprint_type_id, INVENTION_ACTIVITY_ID, attempts, acting_character_id),
         "skill_gate": _ic.check_activity_skills(acting_character_id, blueprint_type_id, INVENTION_ACTIVITY_ID),
     }
 
@@ -532,7 +578,8 @@ def _find_inventor_blueprint_type_id(product_blueprint_type_id):
 
 
 def cost_build_from_type(blueprint_type_id, runs, material_efficiency, hub_name,
-                         system_id, hub_caches=None, character_id=None):
+                         system_id, hub_caches=None, character_id=None,
+                         parts_from=None, ignore_holdings=False):
     """
     What it would cost to run `runs` of a blueprint you may not own.
 
@@ -547,6 +594,11 @@ def cost_build_from_type(blueprint_type_id, runs, material_efficiency, hub_name,
     second time. Three inline copies of a cost model is how two screens
     start quietly disagreeing about the same build.
 
+    parts_from is {type_id: blueprint} for materials he can build himself:
+    see substitution.price_with_parts_built. `built_parts` has the ones that
+    are, and install_cost has their jobs in it. ignore_holdings is
+    price_materials': everything at today's prices, whatever he has.
+
     Returns None when the build can't be priced at all -- a material with
     no price anywhere, or an install cost that can't be estimated. None
     means "can't say", never zero: a build quoted at nothing would rank
@@ -554,26 +606,30 @@ def cost_build_from_type(blueprint_type_id, runs, material_efficiency, hub_name,
     """
     requirements = _ic.get_material_requirements(
         blueprint_type_id, runs, material_efficiency)
-    material_line_items, material_cost = _ic.price_materials(
-        requirements, hub_name, hub_caches=hub_caches, character_id=character_id)
-    if any(m["market_unavailable"] for m in material_line_items):
+    material_line_items, material_cost, built_parts = _substitution.price_with_parts_built(
+        requirements, hub_name, parts_from, system_id, hub_caches=hub_caches, character_id=character_id,
+        ignore_holdings=ignore_holdings)
+    if _ic.unpriced(material_line_items):
         return None
 
     install_cost_breakdown = estimate_install_cost(blueprint_type_id, runs, system_id)
     if install_cost_breakdown is None:
         return None
+    install_cost = install_cost_breakdown["total"] + sum(p["install_cost"] for p in built_parts)
 
     return {
         "material_cost": material_cost,
         "material_line_items": material_line_items,
-        "install_cost": install_cost_breakdown["total"],
+        "install_cost": install_cost,
         "install_cost_breakdown": install_cost_breakdown,
-        "total": material_cost + install_cost_breakdown["total"],
+        "built_parts": built_parts,
+        "total": material_cost + install_cost,
     }
 
 
 def get_invention_amortization(t2_blueprint_type_id, hub_name, system_id, hub_caches=None,
-                                install_cost_override=None, character_id=None):
+                                install_cost_override=None, character_id=None, decryptor_key=None,
+                                ignore_holdings=False):
     """
     Estimates how much of a FRESH invention job's expected cost lands on
     each production run of a T2 blueprint that's produced via invention --
@@ -595,10 +651,9 @@ def get_invention_amortization(t2_blueprint_type_id, hub_name, system_id, hub_ca
     everywhere else in this app and isn't what a fresh invention
     decision hinges on).
 
-    Deliberately assumes a fresh, NO-DECRYPTOR invention attempt (the
-    base case: get_invention_probability's default when decryptor_key is
-    None) rather than trying to guess what a specific owned BPC actually
-    used -- ESI exposes no invention provenance at all (no record of
+    Deliberately assumes a fresh, NO-DECRYPTOR invention attempt unless
+    decryptor_key says which one he means to use, rather than trying to
+    guess what a specific owned BPC actually used -- ESI exposes no invention provenance at all (no record of
     which attempt produced a given BPC, what decryptor if any was used,
     or what that attempt cost), so there is no real number to look up
     here, only an estimate of what inventing one FRESH today would cost.
@@ -639,13 +694,17 @@ def get_invention_amortization(t2_blueprint_type_id, hub_name, system_id, hub_ca
     if inventor_blueprint_type_id is None:
         return None
 
-    materials = _ic.get_invention_materials(inventor_blueprint_type_id, attempts=1)
+    # Named only when there is one: most callers and every fake know no such argument.
+    with_one = {"decryptor_key": decryptor_key} if decryptor_key else {}
+    materials = _ic.get_invention_materials(inventor_blueprint_type_id, attempts=1, **with_one)
     if not materials:
         return None
     material_line_items, material_cost = _ic.price_materials(
-        materials, hub_name, hub_caches=hub_caches, character_id=character_id)
+        materials, hub_name, hub_caches=hub_caches, character_id=character_id,
+        **({"ignore_holdings": True} if ignore_holdings else {}))
 
-    probability = _ic.get_invention_probability(inventor_blueprint_type_id, get_primary_character_id())
+    probability = _ic.get_invention_probability(
+        inventor_blueprint_type_id, get_primary_character_id(), **with_one)
     chance = probability["chance"] if probability else None
     final_runs = probability["final_runs"] if probability else None
     if not chance or not final_runs:
@@ -655,7 +714,8 @@ def get_invention_amortization(t2_blueprint_type_id, hub_name, system_id, hub_ca
         return None
 
     install_cost_breakdown = estimate_install_cost(
-        inventor_blueprint_type_id, 1, system_id, activity_id=INVENTION_ACTIVITY_ID)
+        inventor_blueprint_type_id, 1, system_id, activity_id=INVENTION_ACTIVITY_ID,
+        invented_blueprint_type_id=t2_blueprint_type_id)
     invention_install_cost_is_override = install_cost_override is not None
     # Same "estimate failure only matters when there's no override"
     # relationship as get_build_vs_buy's install_cost_is_unknown -- an

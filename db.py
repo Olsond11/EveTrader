@@ -1,7 +1,9 @@
+import contextlib
 import datetime as _dt
 import os
 import shutil
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -202,14 +204,19 @@ def _enable_wal(conn):
     still applies.
     """
     global _WAL_STATE
-    if _WAL_STATE is not None:
-        return _WAL_STATE
-    try:
-        mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()
-        _WAL_STATE = bool(mode) and str(mode[0]).lower() == "wal"
-    except sqlite3.Error:
-        _WAL_STATE = False
+    if _WAL_STATE is None:
+        try:
+            mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            _WAL_STATE = bool(mode) and str(mode[0]).lower() == "wal"
+        except sqlite3.Error:
+            _WAL_STATE = False
     if _WAL_STATE:
+        # EVERY connection, unlike journal_mode above: that one is written
+        # into the database file, this one is a setting of the connection
+        # and starts again at FULL each time. Until 2026-12-22 it sat
+        # behind the same once-per-process check, so only the first
+        # connection the app ever opened had it.
+        #
         # WAL's standard companion. FULL fsyncs on every commit, which
         # WAL does not need for durability against process crashes --
         # only against OS crashes -- and the write churn of a contracts
@@ -230,17 +237,118 @@ def journal_mode_state():
     return _WAL_STATE
 
 
+# Connections finished with and waiting to be used again, for a thread that
+# is inside reuse_connections(). Absent for every other thread.
+_LOCAL = threading.local()
+
+
+class _Connection(sqlite3.Connection):
+    """
+    A connection whose close() can mean "done with it for now".
+
+    Every function in this app opens its own connection and closes it,
+    which is a good habit and costs nothing until a page calls thirteen
+    hundred of them: that was the Overview on 2026-12-22, and opening
+    files was more than half the time it took. See reuse_connections.
+    """
+    idle = False
+    path = None
+
+    def close(self):
+        waiting = getattr(_LOCAL, "waiting", None)
+        if self.idle:
+            return                      # closed twice; it is only one connection
+        if waiting is None or self.path != str(DB_PATH):
+            super().close()
+            return
+        # What a real close does with work that was never committed.
+        if self.in_transaction:
+            self.rollback()
+        self.row_factory = None
+        self.idle = True
+        waiting.append(self)
+
+    def really_close(self):
+        super().close()
+
+    def commit(self):
+        super().commit()
+        answers = getattr(_LOCAL, "answers", None)
+        if answers:
+            answers.clear()             # see remembered
+
+
+@contextlib.contextmanager
+def reuse_connections():
+    """
+    For the length of the block, on this thread only, a closed connection
+    is kept and handed to the next caller instead of being opened again.
+    Two in use at once are still two connections, so nothing about who
+    sees whose uncommitted work changes.
+
+    At the end EVERY connection opened inside is closed, including any whose
+    owner never got to: an error between a write and its commit used to
+    leave the database locked for everyone else, for as long as Python kept
+    the error around.
+    """
+    if getattr(_LOCAL, "waiting", None) is not None:
+        yield                           # already inside one
+        return
+    _LOCAL.waiting = []
+    _LOCAL.opened = []
+    _LOCAL.answers = {}
+    try:
+        yield
+    finally:
+        opened = _LOCAL.opened
+        _LOCAL.waiting = _LOCAL.opened = _LOCAL.answers = None
+        for conn in opened:
+            conn.really_close()
+
+
+def remembered(key, work_out):
+    """
+    work_out(), or what it returned last time inside this same
+    reuse_connections() block. Forgotten the moment the block writes
+    anything. Outside of one, simply work_out().
+
+    For a question a page asks once per row whose answer is about the whole
+    page. Pricing one blueprint begins with "what do I have in stock", and
+    the Opportunities list prices three hundred: it worked out the same
+    stock three hundred times, eight seconds of the nine it took.
+
+    The answer is shared, so it is not the caller's to change.
+    """
+    answers = getattr(_LOCAL, "answers", None)
+    if answers is None:
+        return work_out()
+    if key not in answers:
+        answers[key] = work_out()
+    return answers[key]
+
+
 def get_connection():
+    waiting = getattr(_LOCAL, "waiting", None)
+    while waiting:
+        conn = waiting.pop()
+        if conn.path == str(DB_PATH):
+            conn.idle = False
+            return conn
+        conn.really_close()             # the tests move the database about
     # timeout is the BUSY timeout: how long to wait for a lock rather
     # than raise "database is locked" immediately.
-    conn = sqlite3.connect(DB_PATH, timeout=BUSY_TIMEOUT_SECONDS)
+    conn = sqlite3.connect(DB_PATH, timeout=BUSY_TIMEOUT_SECONDS, factory=_Connection)
+    conn.path = str(DB_PATH)
+    if waiting is not None:
+        _LOCAL.opened.append(conn)
     conn.execute("PRAGMA foreign_keys = ON")  # SQLite doesn't enforce FKs by default
     _enable_wal(conn)
     return conn
 
+
 def init_db():
     conn = get_connection()
-    with open(SCHEMA_PATH, "r") as f:
+    with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
         conn.executescript(f.read())
     conn.commit()
     conn.close()
@@ -304,6 +412,8 @@ def run_schema_migrations():
     # (2026-10-30). See the column's note in Schema.sql.
     add_column_if_missing("character_orders", "duration", "INTEGER")
     add_column_if_missing("order_change_log", "is_buy_order", "INTEGER")
+    add_column_if_missing("order_change_log", "region_id", "INTEGER")
+    add_column_if_missing("order_change_log", "gone_at", "TEXT")
     # Invention's output is probabilistic (e.g. a T2 BPC from a datacore
     # run only succeeds some % of the time) -- sde_import.py captures that
     # per-product probability when EVE Ref's API provides one, but the
@@ -333,6 +443,10 @@ def run_schema_migrations():
     # delivered job's best-effort actual ME. See Schema.sql's comment on
     # character_industry_jobs.
     add_column_if_missing("character_industry_jobs", "blueprint_id", "INTEGER")
+    # When a job was DELIVERED, which can be days after its end_date. See
+    # build_plan._delivered_output (2026-12-22).
+    add_column_if_missing("character_industry_jobs", "completed_date", "TEXT")
+    add_column_if_missing("corporation_industry_jobs", "completed_date", "TEXT")
     # Multi-character support (the maintainer, 2026-08-29) -- see
     # MULTI_CHARACTER_PLAN.md. These three tables' primary keys
     # (item_id/job_id, both globally unique across characters) don't need
@@ -375,8 +489,17 @@ def run_schema_migrations():
     # role requirement differs from the other two, so it can fail alone
     # -- see the column's note in Schema.sql.
     add_column_if_missing("corporations", "jobs_fetched_at", "REAL")
+    # Where a loyalty-store corporation came from (2026-12-17). The list
+    # is replaced wholesale from Fuzzwork on every refresh, which until
+    # now meant a hand-added store was destroyed by the next one. Nexus
+    # FreeNet, the Winter Nexus event store, is not in Fuzzwork's list at
+    # all -- see store_lp_corporations.
+    add_column_if_missing("lp_corporations", "source", "TEXT")
     add_column_if_missing("corporations", "sync_failures", "INTEGER")
     add_column_if_missing("build_plan_items", "build_location_id", "INTEGER")
+    add_column_if_missing("build_plan_items", "decryptor", "TEXT")
+    add_column_if_missing("build_plan_items", "sell_hub", "TEXT")
+    add_column_if_missing("build_plan_items", "own_use", "INTEGER NOT NULL DEFAULT 0")
 
     # 2026-11-23: lets --contracts distinguish "synced, found nothing"
     # from "never synced". See the column's note in Schema.sql for why
@@ -424,7 +547,7 @@ def run_schema_migrations():
 
     conn.commit()
 
-    with open(SCHEMA_PATH, "r") as f:
+    with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
         conn.executescript(f.read())
     conn.commit()
     conn.close()
@@ -584,8 +707,12 @@ def register_character(character_id, name, is_primary=False):
     """
     conn = get_connection()
     conn.execute("""
-        INSERT OR IGNORE INTO characters (character_id, name, is_primary, is_active, added_at)
+        INSERT INTO characters (character_id, name, is_primary, is_active, added_at)
         VALUES (?, ?, ?, 1, ?)
+        -- Except to put right the stand-in name (auth.fetch_character_name)
+        -- from a login while ESI wasn't answering. Nothing else could.
+        ON CONFLICT(character_id) DO UPDATE SET name = excluded.name
+        WHERE characters.name = 'Character ' || characters.character_id
     """, (character_id, name, 1 if is_primary else 0, time.time()))
     conn.commit()
     conn.close()
@@ -1081,15 +1208,28 @@ def delete_lp_offer_runs(corporation_id, offer_id):
         conn.close()
 
 
+LP_SOURCE_FUZZWORK = "fuzzwork"
+LP_SOURCE_MANUAL = "manual"
+
+
 def store_lp_corporations(rows):
     """
-    Replace the stored list of corporations that run LP stores.
+    Replace the FETCHED list of corporations that run LP stores.
 
     Wholesale replacement rather than upsert: this IS the list as the
     source publishes it, and a corporation that disappears from it has
     no store any more. Nothing else references these rows, so there is
     no history to protect -- unlike contracts, which can never be
     re-fetched and so are never pruned.
+
+    HAND-ADDED ROWS SURVIVE IT (2026-12-17). Fuzzwork's list does not
+    include Nexus FreeNet, the Winter Nexus event store, and almost
+    certainly will not include the next event's either -- so a store can
+    be added by corporation id (see add_lp_corporation), and the delete
+    below is scoped to the rows this fetch owns. Before that scoping,
+    adding a store by hand worked right up until someone pressed
+    Refresh, which is the worst kind of working: it looks fixed, and the
+    thing that breaks it is a button labelled as harmless.
     """
     if not rows:
         return 0
@@ -1097,25 +1237,80 @@ def store_lp_corporations(rows):
     conn = get_connection()
     try:
         cur = conn.cursor()
-        cur.execute("DELETE FROM lp_corporations")
+        # NULL counts as fetched: rows written before the source column
+        # existed all came from Fuzzwork, and a refresh is exactly how
+        # they should be replaced.
+        cur.execute("DELETE FROM lp_corporations WHERE source IS NULL OR source != ?",
+                    (LP_SOURCE_MANUAL,))
         cur.executemany(
-            "INSERT INTO lp_corporations (corporation_id, name, fetched_at) VALUES (?,?,?)",
-            [(int(r["corporation_id"]), str(r["name"]), now) for r in rows])
+            "INSERT OR REPLACE INTO lp_corporations "
+            "(corporation_id, name, fetched_at, source) VALUES (?,?,?,?)",
+            [(int(r["corporation_id"]), str(r["name"]), now, LP_SOURCE_FUZZWORK)
+             for r in rows])
         conn.commit()
     finally:
         conn.close()
     return len(rows)
 
 
+def add_lp_corporation(corporation_id, name):
+    """
+    Add one loyalty store by corporation id, by hand.
+
+    For a store Fuzzwork does not list. Marked manual so a later refresh
+    leaves it alone; INSERT OR REPLACE so re-adding an id that a refresh
+    has since picked up converts it rather than failing on the primary
+    key.
+
+    The CALLER must have established that the store exists -- see
+    production_routes, which refuses to add an id ESI serves no offers
+    for. A picker entry that opens an empty table would be worse than no
+    entry at all.
+    """
+    conn = get_connection()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO lp_corporations "
+            "(corporation_id, name, fetched_at, source) VALUES (?,?,?,?)",
+            (int(corporation_id), str(name), time.time(), LP_SOURCE_MANUAL))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def remove_lp_corporation(corporation_id):
+    """
+    Remove a HAND-ADDED store. Returns True if a row went.
+
+    Scoped to manual rows on purpose: the fetched list is owned by the
+    refresh, and letting the UI delete from it would mean a corporation
+    silently reappearing on the next refresh with no explanation. An
+    event store, though, is worth removing when the event ends -- Winter
+    Nexus runs to 7 Jan 2027 -- and that should not need a code change.
+    """
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            "DELETE FROM lp_corporations WHERE corporation_id = ? AND source = ?",
+            (int(corporation_id), LP_SOURCE_MANUAL))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 def list_lp_corporations():
     conn = get_connection()
     try:
         rows = conn.execute(
-            "SELECT corporation_id, name, fetched_at FROM lp_corporations ORDER BY name"
+            "SELECT corporation_id, name, fetched_at, source FROM lp_corporations "
+            "ORDER BY name"
         ).fetchall()
     finally:
         conn.close()
-    return [{"corporation_id": r[0], "name": r[1], "fetched_at": r[2]} for r in rows]
+    return [{"corporation_id": r[0], "name": r[1], "fetched_at": r[2],
+             # NULL means it predates the column, which means Fuzzwork.
+             "source": r[3] or LP_SOURCE_FUZZWORK} for r in rows]
 
 
 def get_blueprint_acquisition_cost(blueprint_type_id):
@@ -1543,6 +1738,16 @@ def get_build_economics(product_type_ids, hub_name):
             economics = json.loads(payload)
         except (TypeError, ValueError):
             continue
+        # Stored by a version that sold everything at the hub it was priced
+        # for, and didn't say so. The Build Plan wouldn't open (2026-12-26).
+        economics.setdefault("sold_at", str(hub_name))
+        # And one that built the T1 item and nothing else had it by itself.
+        t1_item = economics.pop("t1_built", None)
+        economics.setdefault("built_parts", [{**t1_item, "is_t1": True}] if t1_item else [])
+        # And one that said nothing of the price at this hub when it was to be
+        # sold at another, or of a part nobody was selling.
+        economics.setdefault("home_price", economics.get("sell_price") if economics["sold_at"] == hub_name else None)
+        economics.setdefault("none_for_sale", [])
         economics["computed_at"] = computed_at
         economics["age_seconds"] = max(0.0, now - (computed_at or 0))
         out[product_type_id] = economics
@@ -1710,6 +1915,32 @@ def set_market_venue(location_id, broker_fee_rate, note=None):
 def delete_market_venue(location_id):
     conn = get_connection()
     conn.execute("DELETE FROM market_venues WHERE location_id = ?", (location_id,))
+    conn.commit()
+    conn.close()
+
+
+def get_charged_broker_rate(location_id):
+    """The broker rate EVE last charged at this station, or None."""
+    conn = get_connection()
+    row = conn.execute("SELECT broker_fee_rate FROM charged_broker_rates WHERE location_id = ?",
+                       (location_id,)).fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def list_charged_broker_rates():
+    """{location_id: rate} for every station one is known for."""
+    conn = get_connection()
+    rows = conn.execute("SELECT location_id, broker_fee_rate FROM charged_broker_rates").fetchall()
+    conn.close()
+    return dict(rows)
+
+
+def set_charged_broker_rates(rates):
+    """`rates` is {location_id: (rate, when)}. Stations not in it keep theirs."""
+    conn = get_connection()
+    conn.executemany("INSERT OR REPLACE INTO charged_broker_rates (location_id, broker_fee_rate, charged_at) "
+                     "VALUES (?, ?, ?)", [(place, rate, when) for place, (rate, when) in rates.items()])
     conn.commit()
     conn.close()
 

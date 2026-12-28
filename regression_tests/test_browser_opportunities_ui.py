@@ -65,23 +65,18 @@ BASE = f"http://127.0.0.1:{PORT}"
 
 with sync_playwright() as p:
     browser = p.chromium.launch()
-    page = browser.new_page(viewport={"width": 1000, "height": 500})
+    page = browser.new_page(viewport={"width": 1400, "height": 700})
     page.goto(f"{BASE}/production?activity=opportunities&hub=Jita")
 
     # ---- Task 1: live Build cost / Margin / Margin % recalculation ----
     build_cost_cell = page.locator("tr[data-build-cost-per-run] .cell-build-cost .value").first
-    # .value, not the cell itself: from 2026-09-27 each of these cells holds
-    # two lines -- inner_text() on the <td> would return both joined by a
-    # newline. .value is the headline figure and carries the good/bad class;
-    # .gross is the muted footnote.
-    #
-    # Note which is which: .value holds the NET margin (the maintainer: "I am more
-    # interested in what my net margin is over just what the margin is. I
-    # will need to pay the fees regardless"), and .gross holds the
-    # before-fees number. These were the other way round for about a day.
+    # .value holds the NET margin (the maintainer: "I am more interested in what my net
+    # margin is over just what the margin is. I will need to pay the fees
+    # regardless"). The before-fees number was a second line in the cell and
+    # is its tooltip since 2026-12-23, when the rows became one line each.
     margin_cell = page.locator("tr[data-build-cost-per-run] .cell-margin .value").first
     margin_pct_cell = page.locator("tr[data-build-cost-per-run] .cell-margin-pct .value").first
-    margin_gross_cell = page.locator("tr[data-build-cost-per-run] .cell-margin .gross").first
+    margin_with_gross = page.locator("tr[data-build-cost-per-run] .cell-margin").first
     # Located by class, like the three cells above it. This was previously
     # `td).nth(8)` -- a positional index, which had ALREADY drifted once
     # (2026-08-29, when multi-character support inserted a Character column)
@@ -102,7 +97,14 @@ with sync_playwright() as p:
     initial_sell_price_text = sell_price_cell.inner_text()
     print("Initial (qty=1):", initial_build_cost_text, initial_margin_text, initial_sell_price_text)
 
-    expected_initial_build_cost = f"{build_cost_per_run:,.2f}"
+    # The page's own rule for prices, so the script and the server can't part.
+    shown = flaskapp._format_price
+    expected_initial_build_cost = shown(build_cost_per_run)
+
+    def same(text, value):
+        # To the ISK, not to the digit: Python rounds a half to the even
+        # number and a browser rounds it up.
+        return text == shown(float(text.replace(",", ""))) and abs(float(text.replace(",", "")) - value) <= 0.5
     assert initial_build_cost_text == expected_initial_build_cost, (initial_build_cost_text, expected_initial_build_cost)
 
     # Change Shop for to 10 and confirm the cells update live (no navigation).
@@ -120,20 +122,21 @@ with sync_playwright() as p:
     expected_margin_10 = (sell_price * 10) - expected_build_cost_10
     expected_margin_pct_10 = expected_margin_10 / expected_build_cost_10 * 100
 
-    assert new_build_cost_text == f"{expected_build_cost_10:,.2f}", (new_build_cost_text, expected_build_cost_10)
+    assert same(new_build_cost_text, expected_build_cost_10), (new_build_cost_text, expected_build_cost_10)
     fee_rate = float(page.locator("table[data-sell-fee-rate]").first.get_attribute("data-sell-fee-rate"))
     assert fee_rate > 0, "expected a non-zero sell fee rate stamped on the opportunities table"
     expected_net_10 = (sell_price * 10 * (1 - fee_rate)) - expected_build_cost_10
     expected_net_pct_10 = expected_net_10 / expected_build_cost_10 * 100
     # The headline cells show NET and must rescale with "Shop for".
-    assert new_margin_text == f"{expected_net_10:,.2f}", (new_margin_text, expected_net_10)
+    assert same(new_margin_text, expected_net_10), (new_margin_text, expected_net_10)
     assert new_margin_pct_text == f"{expected_net_pct_10:+.1f}%", (new_margin_pct_text, expected_net_pct_10)
-    # The muted gross footnote rescales alongside it.
-    assert margin_gross_cell.inner_text() == f"gross {expected_margin_10:,.2f}", (
-        margin_gross_cell.inner_text(), expected_margin_10)
+    # The before-fees figure rescales alongside it.
+    gross, words = margin_with_gross.get_attribute("title").split(" ", 1)
+    assert same(gross, expected_margin_10) and words == "before fees", (
+        margin_with_gross.get_attribute("title"), expected_margin_10)
     assert expected_net_10 < expected_margin_10, "net must be below gross once fees are taken off"
     # Sell price must NOT change.
-    assert new_sell_price_text == initial_sell_price_text == f"{sell_price:,.2f}", (new_sell_price_text, initial_sell_price_text)
+    assert new_sell_price_text == initial_sell_price_text == shown(sell_price), (new_sell_price_text, initial_sell_price_text)
     print("OK: Build cost/Margin/Margin % recalculated live; Sell price unchanged")
 
     print(f"OK: both lines rescaled at a {fee_rate * 100:.2f}% fee rate "
@@ -154,47 +157,18 @@ with sync_playwright() as p:
     assert restored_build_cost_text == expected_initial_build_cost, (restored_build_cost_text, expected_initial_build_cost)
     print("OK: setting Shop for back to 1 restores the original 1-run figures")
 
-    # ---- Task 2: sticky scrollbar ----
-    # Shrink the viewport further so the opportunities table is guaranteed
-    # to overflow horizontally, then confirm a .sticky-scrollbar sibling was
-    # created for the .column, is actually visible, uses position: sticky,
-    # and stays synced both ways with the real scroll container.
-    page.set_viewport_size({"width": 480, "height": 400})
-    page.wait_for_timeout(300)  # let the resize listener re-run initStickyScrollbars
-
-    column = page.locator(".column").first
-    sticky_bar = page.locator(".sticky-scrollbar").first
-
-    assert sticky_bar.count() == 1, "expected exactly one sticky-scrollbar to be created for the first .column"
-    display = sticky_bar.evaluate("el => getComputedStyle(el).display")
-    position = sticky_bar.evaluate("el => getComputedStyle(el).position")
-    assert display != "none", "sticky scrollbar should be visible once the table overflows"
-    assert position == "sticky", f"expected position: sticky, got {position}"
-    print("OK: sticky scrollbar exists, is visible, and uses position: sticky")
-
-    # Native scrollbar on .column itself should be suppressed (we only want
-    # the one synced bar visible to the user).
-    column_scrollbar_width = column.evaluate("""el => {
-        return el.offsetHeight - el.clientHeight;
-    }""")
-    # (Not a strict cross-platform guarantee for scrollbar-width, but
-    # scrollbar-width: none / ::-webkit-scrollbar height:0 should keep this
-    # at 0 in Chromium.)
-    print("column offsetHeight - clientHeight (native horizontal scrollbar space):", column_scrollbar_width)
-
-    # Scroll the real column and confirm the sticky bar follows.
-    column.evaluate("el => { el.scrollLeft = 50; el.dispatchEvent(new Event('scroll')); }")
+    # ---- Task 2: the table never pushes the page sideways ----
+    # The maintainer, 2026-08-28: "you now need to scroll to see everything to the
+    # right, and the scroll bar is stuck to the bottom". Since 2026-12-23 the
+    # table scrolls in a box that ends at the bottom of the window, so its own
+    # scrollbar is always in reach and the synced second one is gone.
+    page.set_viewport_size({"width": 900, "height": 600})
     page.wait_for_timeout(100)
-    bar_scroll_left = sticky_bar.evaluate("el => el.scrollLeft")
-    assert bar_scroll_left == 50, f"expected sticky bar to follow column.scrollLeft, got {bar_scroll_left}"
-    print("OK: sticky bar's scrollLeft follows the real column's scroll")
-
-    # And the reverse: scrolling the sticky bar should move the real column.
-    sticky_bar.evaluate("el => { el.scrollLeft = 20; el.dispatchEvent(new Event('scroll')); }")
-    page.wait_for_timeout(100)
-    column_scroll_left = column.evaluate("el => el.scrollLeft")
-    assert column_scroll_left == 20, f"expected column to follow sticky bar's scroll, got {column_scroll_left}"
-    print("OK: real column's scrollLeft follows the sticky bar's scroll")
+    box = page.locator("#view-table .scroller")
+    assert box.evaluate("el => el.scrollWidth > el.clientWidth"), "made narrow enough to need scrolling"
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "the page itself went sideways"
+    assert box.evaluate("el => el.getBoundingClientRect().bottom <= innerHeight"), "its scrollbar is off the screen"
+    print("OK: a table too wide for the window scrolls in its own box, with its scrollbar in view")
 
     browser.close()
 

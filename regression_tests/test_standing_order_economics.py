@@ -16,6 +16,7 @@ the number is just profit wearing a different hat.
 
 Prices are fixed by the fixture so every figure is checkable by hand.
 """
+import re
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -79,8 +80,8 @@ assert naive > margin, (
     "forgetting the broker fee on the buy side overstates the margin", naive, margin)
 print(f"   (forgetting the buy-side broker fee would claim {naive:.2f})")
 
-assert abs(standing_orders.fill_days(100, 50, share=0.2) - 10.0) < 0.001
-print("   100 units, 50/day traded, 20% share -> 10 days")
+assert abs(standing_orders.fill_days(100, 50, share=0.2) - 10.25) < 0.001
+print("   100 units, 50/day traded, 20% share -> 10 days, and a few hours for the first buyer")
 
 # 10 ISK x 100 units = 1,000 on 10,000 of capital over 10 days = 1%/day.
 assert abs(standing_orders.return_per_day(10.0, 100, 10_000.0, 10.0) - 0.01) < 1e-9
@@ -123,7 +124,7 @@ status = {"type_id": FAT, "region_id": FORGE, "location_id": JITA,
 economics = standing_orders.order_economics(
     status, cost_basis_by_type={FAT: 100.0}, share=share)
 assert abs(economics["daily_volume"] - 10.0) < 0.01, economics
-assert abs(economics["fill_days"] - 50.0) < 0.01, economics
+assert abs(economics["fill_days"] - 50.25) < 0.01, economics
 assert abs(economics["capital_locked"] - 10_000.0) < 0.01, (
     "a SELL order ties up what the stock COST, not what it is optimistically "
     "listed at -- listing high doesn't commit more ISK", economics)
@@ -185,7 +186,7 @@ standing_orders.set_market_share(0.2)
 # really does sit for months.
 optimistic = standing_orders.fill_days(100, 10, share=1.0)
 conservative = standing_orders.fill_days(100, 10, share=0.2)
-assert conservative == optimistic * 5, (optimistic, conservative)
+assert abs((conservative - 0.25) - (optimistic - 0.25) * 5) < 1e-9, (optimistic, conservative)
 print(f"   100% share claims {optimistic:.0f}d; 20% share says {conservative:.0f}d")
 
 print("=" * 72)
@@ -222,6 +223,7 @@ import app as flaskapp                  # before app_routes: they import `app`
 import app_routes.settings_and_orders   # noqa: F401
 import app_routes.character_data as cd
 flaskapp.get_or_refresh_character_data = lambda *a, **k: None
+cd.top_up_sales_figures = lambda: None      # asks EVE, in the background
 cd.get_or_refresh_character_data = lambda *a, **k: None
 flaskapp.app.config["TESTING"] = True
 client = flaskapp.app.test_client()
@@ -238,7 +240,7 @@ print("   the sell table shows return/day, fill time and capital tied up")
 # The buy side. 300 units at 90 is 27,000 ISK committed; 500 traded a day
 # at a 20% share clears it in ~3 days. Neither figure is a return, and
 # both are the point: this is where the money is actually parked.
-buy_row = flat[flat.find("My Buy Orders"):]
+buy_row = flat[flat.find('data-side="buy"'):]
 assert "Tied up" in buy_row, buy_row[:400]
 assert "27,000 ISK" in buy_row, (
     "a buy order's capital is exact -- bid x volume -- and the page has to "
@@ -246,6 +248,23 @@ assert "27,000 ISK" in buy_row, (
 assert "fills in ~3d" in buy_row, (
     "ISK committed with no timescale is half the answer", buy_row[:800])
 print("   the buy table shows ISK committed and expected fill time")
+
+# Past a year it only says so (2026-12-23). His own list read "142105d":
+# an estimate from a share of what trades, printed as if it were counted.
+words = flaskapp._format_days
+assert [words(d, "short") for d in (0.4, 1, 90.4, 365, 366, 142105)] == ["<1d", "1d", "90d", "365d", ">1y", ">1y"]
+assert [words(d, "about") for d in (0.4, 50, 9999)] == ["under a day", "~50d", "over a year"]
+assert [words(d, "words") for d in (0.4, 1.2, 12, 9999)] == ["under a day", "1 day", "12 days", "over a year"]
+assert [words(d) for d in (0.4, 12, 9999)] == ["under 1", "12", "over 365"]
+conn = db.get_connection()
+conn.execute("UPDATE character_orders SET volume_remain = 5000000")
+conn.commit()
+conn.close()
+flat = " ".join(client.get("/orders").get_data(as_text=True).split())
+assert ">&gt;1y</td>" in flat and "fills in over a year" in flat, flat[flat.find("Fat Margin"):][:900]
+sorts = [float(n) for n in re.findall(r'<td class="muted spare" data-sort="([\d.]+)"', flat)]
+assert len(set(sorts)) > 1 and min(sorts) > 365, ("still sorted by the real number", sorts)
+print("   a fill time past a year says that, and still sorts by its own number")
 
 print()
 print("ALL CASES PASSED")

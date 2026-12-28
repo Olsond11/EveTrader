@@ -1,131 +1,37 @@
 {% extends "base.html" %}
-{% block title %}My Orders{% endblock %}
+{% block title %}EVE Trader - My Orders{% endblock %}
+{% block page_class %}fill{% endblock %}
 {% block extra_style %}
-        html, body { max-width: 100%; overflow-x: hidden; }
-        /* Side-by-side (flex, then grid auto-fit) both still squeezed each
-           table into ~650-660px. That's fine most of the time, but the
-           table's real minimum width shifts row to row -- a 7-digit ISK
-           price (very common in EVE, e.g. the 1,980,000.00 buy order)
-           widens the price columns just enough to push the table a bit
-           past the card's width. The card itself didn't overflow the
-           page, but the table INSIDE it did, so the last column or two
-           (Actions) silently scrolled out of view via overflow-x:auto --
-           easy to miss since Chrome's overlay scrollbar is faint on a
-           dark background, which is exactly what the last screenshot
-           showed (blank space to the right of "My Buy Orders" with no
-           visible content or scrollbar hint). Simplest fix: stop trying
-           to fit two 6-column tables side by side at all. Stack Sell
-           Orders above Buy Orders, each getting the full page width, so
-           there's always enough room regardless of price length. */
-        .columns { display: flex; flex-direction: column; gap: 24px; }
-        .column {
-            width: 100%;
-            background: rgba(var(--panel-rgb), 0.95);
-            border: 1px solid var(--line);
-            border-radius: 12px;
-            padding: 18px;
-            /* Fallback for very narrow browser windows only. */
-            overflow-x: auto;
+        /* ONE LINE PER ORDER (2026-12-22). Age, station and return each
+           wrapped to three lines, so a screen held eight orders. The row
+           now carries what you compare down the list; the rest of what is
+           known about an order shows along the bottom for the row that is
+           selected. Buy and sell orders share the one table, with a filter,
+           instead of the buy orders starting several screens down. */
+        .list th.name { min-width: 160px; }
+        /* On a smaller screen, drop what the strip below repeats. */
+        @media (max-width: 1400px) {
+            .list .spare, .list .sec-badge { display: none; }
+            .list th, .list td { padding-left: 7px; padding-right: 7px; }
         }
-        h1 { margin-top: 0; }
-        table { border-collapse: collapse; width: 100%; }
-        th, td { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--line); vertical-align: top; }
-        th:first-child, td:first-child { text-align: left; }
-        /* Hub comparison toggles (2026-10-05). Its own row above the two
-           tables rather than inline with them: it governs BOTH, and a
-           control that changes two things shouldn't look like it belongs
-           to whichever one it happens to sit next to. */
-        .compare-hubs-form {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 14px;
-            margin: 0 0 18px;
-        }
-        .compare-hubs-form label {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            cursor: pointer;
-        }
-        .best { color: var(--good); font-weight: bold; }
-        .undercut { color: var(--bad); font-weight: bold; }
-        .muted { color: var(--muted); }
-        /* The shortfall sits under the floor rather than beside it --
-           run together on one line ("58,100.56 -4,100.56") the two
-           numbers read as one mangled figure. */
-        .be-gap { display: block; font-size: 0.82rem; font-weight: normal; }
-        .action-btn {
-            padding: 6px 10px;
-            border-radius: 6px;
-            border: 1px solid var(--line);
-            background: var(--panel-alt);
-            color: var(--text);
-            font-weight: 600;
-            font-size: 12px;
-            cursor: pointer;
-            white-space: nowrap;
-        }
-        .action-btn:disabled { opacity: 0.6; cursor: default; }
-        .station-link {
-            background: none;
-            border: none;
-            padding: 0;
-            color: var(--accent);
-            text-decoration: underline;
-            cursor: pointer;
-            font-size: 13px;
-            text-align: left;
-            white-space: normal;
-            word-break: break-word;
-        }
-        .station-link:disabled { opacity: 0.6; cursor: default; text-decoration: none; }
-        .sec-badge {
-            display: inline-block;
-            min-width: 26px;
-            padding: 1px 5px;
-            border-radius: 4px;
-            font-size: 11px;
-            font-weight: 700;
-            text-align: center;
-            margin-right: 6px;
-        }
-        .sec-high { background: rgba(87, 217, 139, 0.18); color: var(--good); }
-        .sec-low { background: rgba(255, 184, 92, 0.18); color: var(--warn); }
-        .sec-null { background: rgba(255, 107, 107, 0.18); color: var(--bad); }
-        .sec-unknown { background: rgba(158, 178, 209, 0.18); color: var(--muted); }
-        .cache-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 7px 14px;
-            margin: 0 0 18px;
-            border-radius: 999px;
-            font-size: 13px;
-            border: 1px solid var(--line);
-            background: var(--panel-alt);
-            color: var(--muted);
-        }
-        .cache-badge .cache-dot {
-            width: 8px;
-            height: 8px;
-            border-radius: 50%;
-            background: var(--muted);
-            flex-shrink: 0;
-        }
-        .cache-badge strong { color: var(--text); }
-        .cache-badge.fresh {
-            border-color: var(--accent);
-            background: rgba(84, 208, 255, 0.12);
-            color: var(--text);
-        }
-        .cache-badge.fresh .cache-dot { background: var(--good); box-shadow: 0 0 6px var(--good); }
-        .cache-badge.expired {
-            border-color: var(--bad);
-            background: rgba(255, 107, 107, 0.1);
-            color: var(--text);
-        }
-        .cache-badge.expired .cache-dot { background: var(--bad); }
+        /* The line of buttons, on one line. */
+        @media (max-width: 1540px) { .page-head .find { width: 118px; } #order-filter > * { padding-left: 8px; padding-right: 8px; } }
+        @media (max-width: 1190px) { .list .roomy { display: none; } .list th.name { min-width: 140px; } }
+        .list tbody tr { cursor: pointer; }
+        .list tbody tr:not(.just-opened):hover > td { background: var(--panel-alt); }
+        /* Always in reach, however many hubs are being compared. */
+        .list td:last-child, .list th:last-child { position: sticky; right: 0; background: var(--panel); }
+        .best { color: var(--good); }
+        .undercut { color: var(--bad); }
+        .state { border-radius: 9px; padding: 1px 9px; font-size: 12.5px; font-weight: 600; }
+        .state.best { background: color-mix(in srgb, var(--good) 14%, transparent); }
+        .state.undercut { background: color-mix(in srgb, var(--bad) 15%, transparent); }
+        .note-tag { flex: none; font-size: 12px; color: var(--muted); }
+        .be-gap { display: block; font-size: 12.5px; }
+        #unlisted-link, #where-link { text-decoration: none; }
+        .freshness { display: flex; flex-wrap: wrap; gap: 2px 22px; margin: -4px 0 0; font-size: 12.5px; color: var(--muted); }
+        .freshness p { margin: 0; }
+        .freshness strong { color: var(--text); font-weight: 600; }
 {% endblock %}
 {# The slow-order view: what this order earns per DAY on the capital it
    is holding, rather than what it earns per trade. The maintainer, 2026-10-30:
@@ -141,14 +47,14 @@
 <span class="muted">&mdash;</span>
 {% elif st.return_per_day is not none %}
 <span class="{{ 'bad' if st.return_per_day < 0 else 'good' }}"
-      title="Margin after fees, across the whole order, divided by the capital it ties up and the days it should take to fill. Comparable across items of any price -- which is the point, since a fat margin that sits for a month can be worth less than a thin one that turns over weekly.{% if st.reprice_drag %} Relist fees for about {{ "%.0f"|format(st.reprice_drag.expected) }} reprices ({{ "{:,.0f}".format(st.reprice_drag.total) }} ISK) are already deducted, at the rate this app has actually recorded you repricing{{ ' this item' if st.reprice_drag.source == 'item' else ' your orders overall' }}.{% else %} This EXCLUDES the cost of repricing -- there isn't enough recorded change history yet to estimate how often this order would need moving.{% endif %}">{{
+      title="Margin after fees, across the whole order, divided by the capital it ties up and the days it should take to fill. Comparable across items of any price -- which is the point, since a fat margin that sits for a month can be worth less than a thin one that turns over weekly.{% if st.reprice_drag %} Relist fees for about {{ "%.0f"|format(st.reprice_drag.expected) }} reprices ({{ "{:,.0f}".format(st.reprice_drag.total) }} ISK) are already deducted, going by how often you have repriced your other orders by the time they had been up that long.{% else %} This EXCLUDES the cost of repricing -- there isn't enough recorded change history yet to estimate how often this order would need moving.{% endif %}">{{
     "%.2f"|format(st.return_per_day * 100) }}%/day</span>
 {% if st.reprice_drag %}
-<span class="muted" title="Repricing is charged a relist fee each time, and it comes out of this trade. {{ "{:,.0f}".format(st.reprice_drag.fee_each) }} ISK a move, about {{ "%.2f"|format(st.reprice_drag.rate_per_day) }} moves a day.">&middot;
-    after ~{{ "%.0f"|format(st.reprice_drag.expected) }} reprice{{ "" if st.reprice_drag.expected|round|int == 1 else "s" }}</span>
+<span class="muted" title="Repricing is charged a relist fee each time, and it comes out of this trade. {{ "{:,.0f}".format(st.reprice_drag.fee_each) }} ISK a move, less once part of it has sold.">&middot;
+    after {% if st.fill_days and st.fill_days > 365 %}repricing{% else %}~{{ "%.0f"|format(st.reprice_drag.expected) }} reprice{{ "" if st.reprice_drag.expected|round|int == 1 else "s" }}{% endif %}</span>
 {% endif %}
-<span class="muted" title="Estimated at {{ "%.0f"|format(st.daily_volume) }} units traded a day in this region, of which a conservative share is assumed to be yours.">&middot;
-    fills in ~{{ "%.0f"|format(st.fill_days) }}d</span>
+<span class="muted" title="Estimated at {{ "%.0f"|format(st.daily_volume) }} units traded a day in this region{% if st.share_note %}: {{ st.share_note }}{% endif %}.">&middot;
+    fills in {{ st.fill_days | days("about") }}</span>
 {% if st.capital_locked %}
 <span class="muted" title="What this order is holding: for a sell order, what the stock cost you; for a buy order, the ISK committed.">&middot;
     {{ "{:,.0f}".format(st.capital_locked) }} ISK tied up</span>
@@ -156,7 +62,7 @@
 {% else %}
 <span class="muted" title="Return per day needs a margin, a capital figure and an expected fill time. This says which one is missing rather than leaving a blank you'd have to interpret.">{{ st.reason or "not enough data" }}</span>
 {% if st.fill_days is not none %}
-<span class="muted">&middot; fills in ~{{ "%.0f"|format(st.fill_days) }}d</span>
+<span class="muted">&middot; fills in {{ st.fill_days | days("about") }}</span>
 {% endif %}
 {% endif %}
 {% endmacro %}
@@ -180,8 +86,8 @@
 <span class="muted">&mdash;</span>
 {% endif %}
 {% if st.fill_days is not none %}
-<span class="muted" title="Estimated at {{ "%.0f"|format(st.daily_volume) }} units traded a day in this region, of which a conservative share is assumed to be yours.">&middot;
-    fills in ~{{ "%.0f"|format(st.fill_days) }}d</span>
+<span class="muted" title="Estimated at {{ "%.0f"|format(st.daily_volume) }} units traded a day in this region{% if st.share_note %}: {{ st.share_note }}{% endif %}.">&middot;
+    fills in {{ st.fill_days | days("about") }}</span>
 {% elif st.reason %}
 <span class="muted">&middot; {{ st.reason if "history" in st.reason else "fill time unknown" }}</span>
 {% endif %}
@@ -219,11 +125,47 @@
 {% endmacro %}
 
 {% block content %}
-        <div id="cache-countdown" class="cache-badge"
-            data-has-data="{{ 'true' if hub_cache_status.has_data else 'false' }}"
-            data-seconds-remaining="{{ hub_cache_status.seconds_remaining }}"
-            data-ttl-seconds="{{ hub_cache_status.ttl_seconds }}"><span class="cache-dot"></span><span class="cache-badge-text"></span></div>
+{% set sells = statuses | rejectattr("is_buy_order") | list %}
+{% set buys = statuses | selectattr("is_buy_order") | list %}
+{% set undercut = statuses | rejectattr("status_unknown") | rejectattr("is_best") | list %}
+{% set below = statuses | selectattr("under_breakeven", "defined") | selectattr("under_breakeven") | list %}
+        <div class="page-head">
+            <h1>My Orders</h1>
+            <div class="seg" id="order-filter">
+                <button type="button" data-show="all" class="active">All {{ statuses|length }}</button>
+                <button type="button" data-show="undercut">Undercut {{ undercut|length }}</button>
+                <button type="button" data-show="below">Below breakeven {{ below|length }}</button>
+                <button type="button" data-show="sell">Sell {{ sells|length }}</button>
+                <button type="button" data-show="buy">Buy {{ buys|length }}</button>
+            </div>
+            <input type="search" class="find" id="find-item" placeholder="Find an item" aria-label="Find an item in this list">
+            <a class="btn" id="unlisted-link" href="/orders/unlisted" title="What you built, or usually sell, that is in a hangar with no order up for it.">Not listed</a>
+            <a class="btn" id="where-link" href="/orders/where" title="What you have listed, and what you built and haven't sold: which hub it would do best at.">Where to sell</a>
+            {# Applied when the menu closes, not on each tick: every change
+               reloads the page and re-prices every order. #}
+            <details class="menu push" id="compare-menu">
+                <summary class="btn">Compare{% if compare_hubs %}: {{ compare_hubs|join(", ") }}{% else %} with a hub{% endif %} &#9662;</summary>
+                <form method="POST" action="/settings/order_compare_hubs" class="compare-hubs-form">
+                    {% for hub in all_hub_names %}
+                    <label title="Shows the best competing price for each order at {{ hub }}'s main station. Useful when you buy somewhere cheap and sell somewhere else -- an order's own location only tells you about the people standing next to it.">
+                        <input type="checkbox" name="compare_hubs" value="{{ hub }}"
+                               {% if hub in compare_hubs %}checked{% endif %}>
+                        <span>{{ hub }}</span>
+                    </label>
+                    {% endfor %}
+                    <button type="submit" class="btn">Apply</button>
+                </form>
+            </details>
+            <form method="POST" action="/refresh" onsubmit="const b = this.querySelector('button'); b.disabled = true; b.textContent = 'Refreshing...';">
+                <button type="submit" class="btn">Refresh</button>
+            </form>
+        </div>
 
+        <div class="freshness">
+            <p id="cache-countdown"
+                data-has-data="{{ 'true' if hub_cache_status.has_data else 'false' }}"
+                data-seconds-remaining="{{ hub_cache_status.seconds_remaining }}"
+                data-ttl-seconds="{{ hub_cache_status.ttl_seconds }}"><span class="cache-badge-text"></span></p>
 {# WHY A REPRICE CAN TAKE A WHILE TO SHOW (the maintainer, 2026-10-28).
    The badge above is about MARKET prices. This one is about HIS OWN
    orders, and it answers a different question: the app polls ESI every
@@ -232,7 +174,7 @@
    the response's Expires/Last-Modified rather than assumed, so the
    number is CCP's, not ours. #}
 {% if orders_cache and orders_cache.cache_window_seconds %}
-<p class="muted" id="orders-cache-note" style="margin: 0 0 12px;"
+<p id="orders-cache-note"
    data-expires-epoch="{{ orders_cache.expires_epoch or '' }}"
    data-window-minutes="{{ (orders_cache.cache_window_seconds / 60) | round | int }}"
    title="ESI serves your orders from its own cache and refreshes it on this timer. The app polls every 5 minutes, but a reprice you make in game can't appear here until CCP's cache turns over -- polling faster changes nothing.">
@@ -241,156 +183,154 @@
 </p>
 {% endif %}
 
+        </div>
+
 {#
-   One definition of the three columns both tables share, so a buy row and
-   a sell row can never drift into saying different things about the same
-   numbers -- which is how the buy side quietly went months showing a
-   price that was really just a copy of the maintainer's own (2026-10-05).
+   One definition of the columns buy and sell orders share, so the two can
+   never drift into saying different things about the same numbers --
+   which is how the buy side quietly went months showing a price that was
+   really just a copy of the maintainer's own (2026-10-05).
 #}
 {% macro price_and_status(s) %}
-                        <td class="{{ 'muted' if s.best_price is none else '' }}">{% if s.best_price is none %}&mdash;{% else %}{{ "{:,.2f}".format(s.best_price) }}{% endif %}</td>
-                        <td class="{{ 'muted' if s.status_unknown or not s.has_competition else ('best' if s.is_best else 'undercut') }}"
+                        <td class="{{ 'muted' if s.best_price is none else '' }}">{% if s.best_price is none %}&mdash;{% else %}{{ s.best_price|price }}{% endif %}</td>
+                        <td class="txt"
                             {% if not s.status_unknown and not s.has_competition %}title="Nobody else has an order of this type at this exact location, so there is nothing here to be better or worse than. That is not the same as winning -- check the hub columns for where you are actually competing."{% endif %}>
-                            {% if s.status_unknown %}Unknown
-                            {% elif not s.has_competition %}No competition here
-                            {% else %}{{ "Best" if s.is_best else "Undercut" }}{% endif %}
+                            {%- if s.status_unknown %}<span class="muted">Unknown</span>
+                            {%- elif not s.has_competition %}<span class="muted">Only you</span>
+                            {%- else %}<span class="state {{ 'best' if s.is_best else 'undercut' }}">{{ "Best" if s.is_best else "Undercut" }}</span>{% endif -%}
                         </td>
 {% endmacro %}
+{# One cell per hub COLUMN, not per result. An order whose price check
+   failed has no results, and a row short of cells slid every later column
+   over by one, putting the button under the wrong heading. #}
 {% macro hub_cells(s) %}
-                        {% for c in s.hub_comparisons %}
-                        <td class="{{ 'muted' if c.unknown or c.best_price is none else ('undercut' if c.beats_you else 'best') }}"
-                            {% if c.unknown %}title="Couldn't read that hub's order book just now."
-                            {% elif c.is_own_location %}title="This order is already here -- the Best Price column beside it IS this hub."
+                        {% for hub in compare_hubs %}
+                        {% set c = s.hub_comparisons[loop.index0] if loop.index0 < s.hub_comparisons|length else none %}
+                        <td class="{{ 'muted' if c is none or c.unknown or c.best_price is none else ('undercut' if c.beats_you else 'best') }}"
+                            {% if c is none or c.unknown %}data-sort="" title="Couldn't read that hub's order book just now."
+                            {% elif c.is_own_location %}data-sort="" title="This order is already here -- the Best price column beside it IS this hub."
                             {% elif c.best_price is none %}title="No order of this type at that hub's main station."{% endif %}>
-                            {% if c.unknown %}?
-                            {% elif c.is_own_location %}<span title="already here">&#8226;</span>
-                            {% elif c.best_price is none %}&mdash;
-                            {% else %}{{ "{:,.2f}".format(c.best_price) }}{% endif %}
+                            {%- if c is none or c.unknown %}?
+                            {%- elif c.is_own_location %}here
+                            {%- elif c.best_price is none %}&mdash;
+                            {%- else %}{{ c.best_price|price }}{% endif -%}
                         </td>
                         {% endfor %}
 {% endmacro %}
 
-            <form method="POST" action="/settings/order_compare_hubs" class="compare-hubs-form">
-                <span class="muted">Also compare against:</span>
-                {% for hub in all_hub_names %}
-                <label title="Shows the best competing price for each order at {{ hub }}'s main station. Useful when you buy somewhere cheap and sell somewhere else -- an order's own location only tells you about the people standing next to it.">
-                    <input type="checkbox" name="compare_hubs" value="{{ hub }}"
-                           {% if hub in compare_hubs %}checked{% endif %} onchange="this.form.submit()">
-                    <span>{{ hub }}</span>
-                </label>
-                {% endfor %}
-                <noscript><button type="submit" class="action-btn">Apply</button></noscript>
-            </form>
-
-        <div class="columns">
-            <div class="column">
-                <h1>My Sell Orders</h1>
-                <table>
-                    <tr><th>Item</th><th title="How long this order has been up, and how long it has left before it lapses. A lapsed order is capital sitting idle with nothing to flag it.">Age</th><th>Station</th><th>My Price</th><th title="What this has to sell above to not lose money from here forward: your cost basis for the stock you still hold, plus the buy-side broker fee already sunk into it, grossed up for the sales tax and broker fee you'll pay on the sale. A dash means there's no cost basis on record for it.">Breakeven</th><th title="The best competing price at this order's OWN station. A dash means nobody else has one there.">Best Price</th><th>Status</th><th title="What this order earns per day on the capital it ties up, with how long it should take to fill. The number to rank slow orders by: a fat margin that sits for a month can be worth less than a thin one that turns over weekly.">Return/day</th>{% for hub in compare_hubs %}<th title="Best competing price at {{ hub }}'s main station.">{{ hub }}</th>{% endfor %}<th>Building</th><th>Actions</th></tr>
-                    {% for s in statuses if not s.is_buy_order %}
-                    <tr>
-                        <td>{{ s.name }}</td>
-                        <td>{{ order_age(s) }}</td>
-                        <td class="muted">
-                            <span class="sec-badge sec-{{ s.security_label }}">{{ "%.1f"|format(s.security_status) if s.security_status is not none else "?" }}</span>
-                            {% if s.location_id %}<button type="button" class="station-link" onclick="setWaypoint({{ s.location_id }}, this)">{{ s.station_name }}</button>{% else %}{{ s.station_name }}{% endif %}
-                        </td>
-                        <td class="{{ 'bad' if s.under_breakeven else '' }}">{{ "{:,.2f}".format(s.my_price) }}</td>
-                        <td class="{{ 'bad' if s.under_breakeven else 'muted' }}">
-                            {% if s.breakeven is not none %}
-                            {{ "{:,.2f}".format(s.breakeven) }}
+        <div class="box" style="flex: 1;">
+            <div class="scroller">
+            <table class="list" data-sortable id="orders-table">
+                <thead>
+                <tr><th class="name">Item</th><th class="txt roomy">Station</th><th title="Units still to sell, or still to buy.">Left</th><th>My price</th><th title="The best competing price at this order's OWN station. A dash means nobody else has one there.">Best price</th><th class="txt">Status</th><th class="roomy" title="What this has to sell above to not lose money from here forward: your cost basis for the stock you still hold, plus the buy-side broker fee already sunk into it, grossed up for the sales tax and broker fee you'll pay on the sale. A dash means there's no cost basis on record for it.">Breakeven</th><th title="What this order earns per day on the capital it ties up, with how long it should take to fill. The number to rank slow orders by: a fat margin that sits for a month can be worth less than a thin one that turns over weekly.">Return/day</th><th class="spare" title="Days until it should have filled, going by how much of what trades here your orders usually get. Half of them go faster and half slower. Point at a row's figure to see that share.">Fills in</th>{% for hub in compare_hubs %}<th title="Best competing price at {{ hub }}'s main station.">{{ hub }}</th>{% endfor %}<th></th></tr>
+                </thead>
+                <tbody>
+                {% for s in sells + buys %}
+                {% set st = s.standing %}
+                {% set jobs = jobs_by_product_type_id[s.type_id] if s.type_id in jobs_by_product_type_id and not s.is_buy_order else [] %}
+                <tr data-side="{{ 'buy' if s.is_buy_order else 'sell' }}"{% if not s.status_unknown and not s.is_best %} data-undercut{% endif %}{% if s.under_breakeven %} data-below{% endif %}>
+                    <td class="name" title="{{ s.name }}"><div class="item-cell"><span class="item-name">{{ s.name }}</span>
+                        {%- if s.is_buy_order %}<span class="note-tag">buy</span>{% endif %}
+                        {%- if jobs %}<span class="note-tag good" title="{% for j in jobs %}{{ j.character_name }}: {{ j.runs }} run{{ 's' if j.runs != 1 else '' }}, done {{ j.end_date }}{% if not loop.last %}; {% endif %}{% endfor %}">{{ jobs|length }} job{{ 's' if jobs|length != 1 else '' }}</span>{% endif %}</div></td>
+                    <td class="txt muted roomy" title="{{ s.station_name }}"><span class="sec-badge sec-{{ s.security_label }}">{{ "%.1f"|format(s.security_status) if s.security_status is not none else "?" }}</span>{{ s.station_short or s.station_name }}</td>
+                    <td>{{ "{:,}".format(s.volume_remain) if s.volume_remain is not none else "&mdash;"|safe }}</td>
+                    <td class="{{ 'bad' if s.under_breakeven else '' }}" title="{{ "{:,.2f}".format(s.my_price) }}">{{ s.my_price|price }}</td>
+{{ price_and_status(s) }}
+                    <td class="roomy {{ 'bad' if s.under_breakeven else 'muted' }}"{% if s.breakeven is not none and not s.is_buy_order %} title="{{ "{:,.2f}".format(s.breakeven) }}">{{ s.breakeven|price }}{% else %}>&mdash;{% endif %}</td>
+                    <td class="{{ 'muted' if not st or st.return_per_day is none else ('bad' if st.return_per_day < 0 else 'good') }}">{{ "{:,.2f}%".format(st.return_per_day * 100) if st and st.return_per_day is not none and not s.is_buy_order else "&mdash;"|safe }}</td>
+                    <td class="muted spare" data-sort="{{ "%.2f"|format(st.fill_days) if st and st.fill_days is not none else '' }}"{% if st and st.fill_days is not none and st.share_note %} title="{{ "{:,.1f}".format(st.daily_volume) }} trade here in a day, and {{ st.share_note }}."{% endif %}>{% if not st or st.fill_days is none %}&mdash;{% else %}{{ st.fill_days | days("short") }}{% endif %}</td>
+{{ hub_cells(s) }}
+                    <td><button type="button" class="action-btn" onclick="openInGame({{ s.type_id }}, this)">Open in EVE</button>
+                        {# What the strip below shows when this row is picked. #}
+                        <template class="row-facts"><div class="facts">
+                            <span class="who"><strong>{{ s.name }}</strong>
+                                {% if s.location_id %}<button type="button" class="station-link" title="Set your autopilot waypoint here." onclick="setWaypoint({{ s.location_id }}, this)">{{ s.station_name }}</button>{% else %}{{ s.station_name }}{% endif %}</span>
+                            <span>{{ order_age(s) }}</span>
+                            {% if s.is_buy_order %}
+                            <span>Tied up: {{ standing_buy_view(s) }}</span>
+                            {% else %}
+                            <span>Return: {{ standing_view(s) }}</span>
                             {% if s.under_breakeven %}
-                            <span class="be-gap" title="This order is priced below what the stock cost you. Selling here loses {{ '{:,.2f}'.format(s.breakeven_gap) }} a unit.">&minus;{{ "{:,.2f}".format(s.breakeven_gap) }} a unit</span>
+                            <span class="bad" title="This order is priced below what the stock cost you.">Selling here loses {{ s.breakeven_gap|price }} a unit</span>
+                            {% elif s.breakeven is not none %}
+                            <span>{{ (s.my_price - s.breakeven)|price }} a unit above breakeven</span>
                             {% endif %}
                             {% if s.reprice_fee is not none %}
-                            <span class="be-gap{{ ' bad' if s.reprice_clears_floor is false else '' }}"
-                                  title="Undercutting to {{ '{:,.2f}'.format(s.reprice_to) }} costs {{ '{:,.2f}'.format(s.reprice_fee) }} ISK in broker fees right away, charged on this order's whole remaining value. That money is spent whether or not it sells, so it lands on this stock and lifts the floor to {{ '{:,.2f}'.format(s.reprice_breakeven) }}{% if s.reprice_clears_floor is false %} -- which the new price would be under{% endif %}.">
-                                reprice &rarr; {{ "{:,.2f}".format(s.reprice_breakeven) }}
+                            <span class="{{ 'bad' if s.reprice_clears_floor is false else 'muted' }}"
+                                  title="Undercutting to {{ '{:,.2f}'.format(s.reprice_to) }} costs {{ '{:,.2f}'.format(s.reprice_fee) }} ISK in broker fees right away, charged on this order's whole remaining value. That money is spent whether or not it sells{% if s.reprice_breakeven is not none %}, so it lands on this stock and lifts the floor to {{ '{:,.2f}'.format(s.reprice_breakeven) }}{% if s.reprice_clears_floor is false %} -- which the new price would be under{% endif %}{% endif %}.">
+                                Undercutting to {{ s.reprice_to|price }} costs {{ "{:,.0f}".format(s.reprice_fee) }}{% if s.reprice_breakeven is not none %} and lifts breakeven to {{ s.reprice_breakeven|price }}{% endif %}
                             </span>
                             {% endif %}
-                            {% else %}&mdash;{% endif %}
-                        </td>
-{{ price_and_status(s) }}
-                        <td>{{ standing_view(s) }}</td>
-{{ hub_cells(s) }}
-                        <td class="{{ 'muted' if s.type_id not in jobs_by_product_type_id else 'best' }}"
-                            {% if s.type_id in jobs_by_product_type_id %}
-                            title="{% for j in jobs_by_product_type_id[s.type_id] %}{{ j.character_name }}: {{ j.runs }} run{{ 's' if j.runs != 1 else '' }}, done {{ j.end_date }}{% if not loop.last %}; {% endif %}{% endfor %}"
-                            {% endif %}>
-                            {% if s.type_id in jobs_by_product_type_id %}
-                                {{ jobs_by_product_type_id[s.type_id] | length }} job{{ 's' if jobs_by_product_type_id[s.type_id] | length != 1 else '' }}
-                            {% else %}
-                                &mdash;
                             {% endif %}
-                        </td>
-                        <td>
-                            <button type="button" class="action-btn" onclick="openInGame({{ s.type_id }}, this)">Open in EVE</button>
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </table>
+                        </div></template></td>
+                </tr>
+                {% else %}
+                <tr><td colspan="{{ 10 + compare_hubs|length }}" class="muted">You have no open orders.</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
             </div>
-
-            <div class="column">
-                <h1>My Buy Orders</h1>
-                <table>
-                    <tr><th>Item</th><th title="How long this order has been up, and how long it has left before it lapses.">Age</th><th>Station</th><th>My Price</th><th title="The best competing price at this order's OWN station. A dash means nobody else has one there.">Best Price</th><th>Status</th><th title="ISK committed to this order and how long it should take to fill. A buy order has no return per day of its own -- it has no sell price in it -- but this is the capital it is holding meanwhile.">Tied up</th>{% for hub in compare_hubs %}<th title="Best competing price at {{ hub }}'s main station.">{{ hub }}</th>{% endfor %}<th>Actions</th></tr>
-                    {% for s in statuses if s.is_buy_order %}
-                    <tr>
-                        <td>{{ s.name }}</td>
-                        <td>{{ order_age(s) }}</td>
-                        <td class="muted">
-                            <span class="sec-badge sec-{{ s.security_label }}">{{ "%.1f"|format(s.security_status) if s.security_status is not none else "?" }}</span>
-                            {% if s.location_id %}<button type="button" class="station-link" onclick="setWaypoint({{ s.location_id }}, this)">{{ s.station_name }}</button>{% else %}{{ s.station_name }}{% endif %}
-                        </td>
-                        <td>{{ "{:,.2f}".format(s.my_price) }}</td>
-{{ price_and_status(s) }}
-                        <td>{{ standing_buy_view(s) }}</td>
-{{ hub_cells(s) }}
-                        <td>
-                            <button type="button" class="action-btn" onclick="openInGame({{ s.type_id }}, this)">Open in EVE</button>
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </table>
-            </div>
+            <div id="order-detail" class="strip muted">Click an order to see its age, station and what repricing it would cost.</div>
         </div>
 {% endblock %}
 {% block extra_scripts %}
 <script>
-    function postRemoteAction(url, btn, successText, failMessage) {
-        const originalText = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = '...';
-        fetch(url, { method: 'POST' })
-            .then((response) => response.json().then((data) => ({ ok: response.ok, data: data })))
-            .then(({ ok, data }) => {
-                if (ok && data.ok) {
-                    btn.textContent = successText;
-                } else {
-                    btn.textContent = 'Failed';
-                    alert((data && data.message) || failMessage);
-                }
-            })
-            .catch(() => {
-                btn.textContent = 'Failed';
-                alert('Request failed -- is the app server reachable?');
-            })
-            .finally(() => {
-                setTimeout(function () {
-                    btn.disabled = false;
-                    btn.textContent = originalText;
-                }, 1500);
+    wireRowStrip(document.getElementById('orders-table'), document.getElementById('order-detail'));
+
+    // Which orders are listed. In the address, so a reload keeps it and
+    // the Overview can link straight to the undercut ones.
+    (function () {
+        const buttons = Array.from(document.querySelectorAll('#order-filter button'));
+        const find = document.getElementById('find-item');
+        const rows = Array.from(document.querySelectorAll('#orders-table tbody tr[data-side]'));
+        let show = new URLSearchParams(location.search).get('show');
+        if (!buttons.some(function (b) { return b.dataset.show === show; })) { show = 'all'; }
+
+        function matches(row) {
+            return show === 'all' ? true
+                : show === 'undercut' ? 'undercut' in row.dataset
+                : show === 'below' ? 'below' in row.dataset
+                : row.dataset.side === show;
+        }
+        function render() {
+            const wanted = find.value.trim().toLowerCase();
+            buttons.forEach(function (b) { b.classList.toggle('active', b.dataset.show === show); });
+            rows.forEach(function (row) {
+                row.hidden = !matches(row)
+                    || (wanted !== '' && !row.querySelector('.item-name').textContent.toLowerCase().includes(wanted));
             });
-    }
+        }
+        buttons.forEach(function (button) {
+            button.addEventListener('click', function () {
+                show = button.dataset.show;
+                try {
+                    history.replaceState(null, '', show === 'all' ? location.pathname : '?show=' + show);
+                } catch (e) { /* opened from a saved file: nothing to update */ }
+                render();
+            });
+        });
+        find.addEventListener('input', render);
+        render();
+    })();
 
-    function openInGame(typeId, btn) {
-        postRemoteAction('/open_in_game/market/' + typeId, btn, 'Opened ✓', 'Could not open the market window in-game.');
-    }
+    // How much is sitting in a hangar. After the page, not before it.
+    fetch('/orders/unlisted/summary').then(function (r) { return r.json(); }).then(function (found) {
+        if (!found.lines) { return; }
+        const worth = found.worth >= 1e9 ? (found.worth / 1e9).toFixed(1) + 'B' : Math.round(found.worth / 1e6) + 'M';
+        const link = document.getElementById('unlisted-link');
+        link.textContent = 'Not listed: ' + worth;
+        link.title = found.lines + (found.lines === 1 ? ' thing' : ' things') + " you built, or usually sell, in a hangar with no order up. Worth " + worth + ' after fees.';
+    }).catch(function () { /* the button works without it */ });
 
-    function setWaypoint(locationId, btn) {
-        postRemoteAction('/open_in_game/waypoint/' + locationId, btn, 'Set ✓', 'Could not set the waypoint in-game.');
-    }
+    // The compare menu applies itself when it closes, if anything changed.
+    (function () {
+        const menu = document.getElementById('compare-menu');
+        const form = menu.querySelector('form');
+        const before = new URLSearchParams(new FormData(form)).toString();
+        menu.addEventListener('toggle', function () {
+            if (!menu.open && new URLSearchParams(new FormData(form)).toString() !== before) { form.submit(); }
+        });
+    })();
 
     // Countdown to when the shared hub order-book cache expires (see
     // station_trading.get_hub_cache_status). This page's undercut checks
@@ -500,4 +440,5 @@
         }
     })();
 </script>
+{% include "_sortable.html" %}
 {% endblock %}

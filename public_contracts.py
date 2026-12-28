@@ -154,11 +154,13 @@ def sync_region(region_id, limit=DEFAULT_SCAN_LIMIT, progress=None):
                 # budget, which is why the candidate set is filtered to
                 # live contracts rather than this being treated as free.
                 return contract_id, None, "gone"
-            if status == 420:
+            if status in (420, 429):
                 # Error limited. Every ESI endpoint is blocked now, so
                 # continuing can only extend the block.
                 return contract_id, None, "limited"
             return contract_id, None, "failed"
+        except esi_client.EsiRateLimited:
+            return contract_id, None, "limited"
         except requests.RequestException:
             return contract_id, None, "failed"
 

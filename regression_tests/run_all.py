@@ -54,7 +54,8 @@ def main():
 
     results = []
     for test_path in tests:
-        print(f"\n{'=' * 70}\n{test_path.name}\n{'=' * 70}")
+        # Flushed, or into a pipe (publish.py) it all comes after the tests' own.
+        print(f"\n{'=' * 70}\n{test_path.name}\n{'=' * 70}", flush=True)
         start = time.time()
         proc = subprocess.run([sys.executable, str(test_path)], cwd=str(THIS_DIR))
         elapsed = time.time() - start
@@ -71,7 +72,7 @@ def main():
             status = "FAIL"
         results.append((test_path.name, status, elapsed))
         if status == "FAIL":
-            print(f"[FAILED] {test_path.name} (exit code {proc.returncode})")
+            print(f"[FAILED] {test_path.name} (exit code {proc.returncode})", flush=True)
 
     print(f"\n{'=' * 70}\nSUMMARY\n{'=' * 70}")
     passed = [r for r in results if r[1] == "PASS"]

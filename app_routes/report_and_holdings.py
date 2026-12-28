@@ -29,15 +29,16 @@ these files (see the comment there), so `import app as _app` here always
 resolves to that one real, shared module object.
 """
 import time
+import traceback
 
 import report as report_module
 from report import get_broker_fees_by_type_id
 from report import get_holdings_with_cost_basis
-from undercut_check import get_order_statuses
+from undercut_check import known_order_statuses
 from report import get_profit_by_item
 from report import get_total_broker_fees
 from report import get_total_sell_value
-from report import get_unmatched_sales_by_item
+from report import get_found_sales
 from flask import redirect
 from flask import render_template
 from flask import request
@@ -221,7 +222,7 @@ def _spark_path(values, zero_based=True):
 
 def _build_sparklines(series):
     """
-    {metric_key: geometry-or-None} for the four cards, from
+    {metric_key: geometry-or-None} for the cards, from
     report.get_profit_timeseries' output.
     """
     if not series:
@@ -230,6 +231,7 @@ def _build_sparklines(series):
         "gross": _spark_path([b["gross"] for b in series]),
         "broker_fees": _spark_path([b["broker_fees"] for b in series]),
         "net": _spark_path([b["net"] for b in series]),
+        "found": _spark_path([b["found"] for b in series]),
         # Fitted scale, not zero-based -- see _spark_path's comment.
         "fee_rate": _spark_path([b["fee_rate"] for b in series], zero_based=False),
     }
@@ -241,7 +243,7 @@ def report():
     # (see get_or_refresh_character_data below) instead of requiring the
     # "Refresh Data" button click this used to need -- that button still
     # exists as a manual "do it now" override.
-    _app.get_or_refresh_character_data()
+    _app.refresh_in_background()
 
     # items rows are (name, qty, gross, sales_tax, broker_fee, net) --
     # net (row[5]) already has that item's attributed broker fees
@@ -251,7 +253,8 @@ def report():
     # showed before broker-fee attribution existed) so it stays "before
     # broker fees" as its label says; broker_fees (the whole-account
     # total from get_total_broker_fees, NOT the sum of items' per-item
-    # attributed fees) is what actually gets subtracted for final_total
+    # attributed fees), less the fees on stock with no purchase record,
+    # is what actually gets subtracted for final_total
     # below -- using the authoritative whole-account figure there instead
     # of summing items' broker_fee column means the "Net after fees"
     # summary stays accurate even for the fee entries that couldn't be
@@ -313,8 +316,8 @@ def report():
     # PLUS the buy-side fee prorated onto stock you're still holding (see
     # get_prorated_buy_fees -- deliberately excluded from a realized
     # item's net, it belongs to get_holdings_with_cost_basis()'s cost
-    # basis instead) PLUS any buy fee left over from a tracked order
-    # whose stock was fully consumed outside the market. Computed as a
+    # basis instead) PLUS the sell fee on stock still listed PLUS the buy
+    # fee on stock used up outside the market. Computed as a
     # plain subtraction (not summed from those pieces) so it's exact by
     # construction and the table below always foots to final_total
     # exactly, with no drift possible between this and get_profit_by_item.
@@ -323,15 +326,18 @@ def report():
     # million-ISK size of the pre-tracking/unattributed gap with nothing
     # on the page explaining why -- see the accompanying paragraph.
     items_broker_fee_total = sum(row[4] for row in items)
-    fees_not_reflected_in_items = broker_fees - items_broker_fee_total
+    #
+    # Fees on stock with NO purchase record are taken out first (the maintainer,
+    # 2026-12-22): that revenue is not in grand_total_net, so its fees are
+    # not subtracted from it either. They get their own line, so every
+    # ISK of the whole-account figure is still accounted for on the page.
+    untracked_sell_fees = report_module.get_untracked_sell_fees(since=since)
+    counted_broker_fees = broker_fees - untracked_sell_fees
+    fees_not_reflected_in_items = counted_broker_fees - items_broker_fee_total
 
-    # Stock sold that never had a tracked buy (manufactured/mined/looted/
-    # etc.) -- see report.get_unmatched_sales_by_item's docstring. This
-    # revenue is real (it's part of total_sell_value above) but has no
-    # known cost basis, so it's shown separately rather than folded into
-    # items/grand_total_net as if its profit were known (or zero).
-    unmatched_sales = get_unmatched_sales_by_item()
-    unmatched_sales_value = sum(row[3] for row in unmatched_sales)
+    # Sold with no cost on record. Real money, so it has a figure of its own
+    # next to the profit, and is in the net of neither.
+    found = get_found_sales(since=since)
 
     (
         holdings,
@@ -341,7 +347,7 @@ def report():
         personal_holdings,
         personal_holdings_value,
     ) = get_holdings_with_cost_basis()
-    order_statuses = get_order_statuses()
+    order_statuses = known_order_statuses()
     # status_unknown orders (ESI order-book fetch failed for just that one,
     # see undercut_check.get_order_statuses) default is_best=True so they
     # don't get flagged as false undercuts, but that also means they'd
@@ -355,8 +361,25 @@ def report():
         "unknown": sum(1 for s in order_statuses if s.get("status_unknown")),
     }
     order_alerts = [s for s in known_statuses if not s["is_best"]][:6]
+    below_breakeven = [s for s in order_statuses if s.get("under_breakeven")]
 
-    all_characters, selected_character_id, selected_character_name = _app._selected_character_context()
+    # The rest of the "needs attention" column. Local reads both, and
+    # best-effort like realized_rows above: None leaves the section out
+    # rather than taking the profit figures down with it.
+    try:
+        import build_plan
+        running_low = build_plan.restock_suggestions()
+    except Exception:
+        traceback.print_exc()
+        running_low = None
+    selected_character_id = _app.get_selected_character_id()
+    try:
+        from app_routes.production_routes import _get_job_slots_for_active_characters
+        job_slots = (_get_job_slots_for_active_characters(selected_character_id)
+                     if selected_character_id else [])
+    except Exception:
+        traceback.print_exc()
+        job_slots = []
 
     return render_template(
         "report.html",
@@ -366,9 +389,6 @@ def report():
         profit_range_label=dict((k, l) for k, l, _d in report_module.REPORT_RANGES)[profit_range],
         profit_series=profit_series,
         spark=_build_sparklines(profit_series),
-        all_characters=all_characters,
-        selected_character_id=selected_character_id,
-        selected_character_name=selected_character_name,
         items=items,
         # The template needs to know whether a WINDOW is in force, not
         # which one: profit and broker fees are dated differently (sale
@@ -377,19 +397,20 @@ def report():
         # than compared against the string "all" in the template, so a
         # renamed range key cannot quietly switch the explanation off.
         since=since,
-        realized_rows=realized_rows[:25],
+        realized_rows=realized_rows,
         realized_total=realized_total,
         realized_error=realized_error,
         realized_instant_hours=__import__("standing_orders").INSTANT_FLIP_HOURS,
         grand_total_net=grand_total_net,
         broker_fees=broker_fees,
+        untracked_sell_fees=untracked_sell_fees,
+        counted_broker_fees=counted_broker_fees,
         unattributed_broker_fees=unattributed_broker_fees,
         items_broker_fee_total=items_broker_fee_total,
         fees_not_reflected_in_items=fees_not_reflected_in_items,
-        unmatched_sales=unmatched_sales,
-        unmatched_sales_value=unmatched_sales_value,
+        found=found,
         effective_fee_rate=effective_fee_rate,
-        final_total=grand_total_net - broker_fees,
+        final_total=grand_total_net - counted_broker_fees,
         holdings=holdings,
         holdings_value=holdings_value,
         holdings_reconciled=holdings_reconciled,
@@ -398,7 +419,12 @@ def report():
         personal_holdings_value=personal_holdings_value,
         order_summary=order_summary,
         order_alerts=order_alerts,
-        arbitrage_alerts=_app.ALERTS[:6],
+        # False until any order has been compared with the market: a count
+        # of zero undercuts would otherwise read as good news.
+        prices_checked=bool(known_statuses) or not order_statuses,
+        below_breakeven=below_breakeven,
+        running_low=running_low,
+        job_slots=job_slots,
         character_data_status=_app.get_character_data_status(),
     )
 
@@ -479,6 +505,8 @@ def holdings_tag():
     type_id = request.form.get("type_id", type=int)
     if type_id is not None:
         tag_personal_holding(type_id)
+    if request.form.get("back") == "unlisted":
+        return redirect(url_for("orders_unlisted", hub=request.form.get("hub")))
     # Carry the Overview's selected time range back with us (2026-10-04).
     # Without this, acting on the page -- Refresh Now, the auto-refresh
     # checkbox, Mark as personal -- silently dropped you back to All time,
@@ -496,6 +524,8 @@ def holdings_untag():
     type_id = request.form.get("type_id", type=int)
     if type_id is not None:
         untag_personal_holding(type_id)
+    if request.form.get("back") == "unlisted":
+        return redirect(url_for("orders_unlisted", hub=request.form.get("hub")))
     # Carry the Overview's selected time range back with us (2026-10-04).
     # Without this, acting on the page -- Refresh Now, the auto-refresh
     # checkbox, Mark as personal -- silently dropped you back to All time,

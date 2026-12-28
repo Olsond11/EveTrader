@@ -24,6 +24,8 @@ import time
 
 import test_support
 test_support.install_stubs()
+# This one is about the check itself; its requests are faked below.
+os.environ.pop("EVE_TRADER_NO_UPDATE_CHECK", None)
 
 import db
 scratch = tempfile.NamedTemporaryFile(suffix=".db", delete=False)

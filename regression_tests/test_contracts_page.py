@@ -235,7 +235,7 @@ print("=" * 72)
 # know that will read a short span as a bug rather than as missed
 # refreshes, which is the one thing here they could still act on.
 assert "30 days" in page, page[-700:]
-assert "backfilled" in page, page[-700:]
+assert "can't be fetched later" in page, page[-700:]
 print("   the page says the window only grows and cannot be backfilled")
 
 print("=" * 72)

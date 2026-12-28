@@ -1,189 +1,140 @@
 {% extends "base.html" %}
+{% from "_macros.html" import info with context %}
+{% block title %}Contracts{% endblock %}
+{% block page_class %}fill{% endblock %}
+{% block extra_style %}
+        .stat strong small { margin-left: 5px; font-size: 13px; }
+        .filters { display: flex; gap: 12px; margin-bottom: 0; }
+        .list td { vertical-align: top; }
+        .list td.contents { width: 100%; white-space: normal; text-align: left; }
+        @media (max-width: 1200px) { .list .spare { display: none; } }
+{% endblock %}
 {% block content %}
+{# EVE's own words, "item_exchange" and "finished_issuer", for a person to read. #}
+{% macro words(name) %}{{ (name or "?") | replace("_", " ") | capitalize }}{% endmacro %}
+{% set never = summary.sync | rejectattr("synced_text") | map(attribute="name") | list if summary.sync else [] %}
+        <div class="page-head">
+            <h1>Contracts {% call info("Contracts") %}
+Every contract your characters made, took or were offered, since the app was first allowed to read them.
+            <br><br>
+            EVE only gives out the <strong>last 30 days</strong>, and whatever is still going. The app keeps what it has read, so this list grows from
+            there. A contract from a month when the app was never open can't be fetched later.
+            <br><br>
+            A <strong>free transfer</strong> is an item exchange for no ISK, usually moving things between your own characters. It isn't counted as a sale.
+            <br><br>
+            What is in a contract is read a few at a time, so a new one can say <strong>not read yet</strong> for a while. Nothing is lost by
+            waiting.{% if any_copies %} A blueprint is marked as a copy or an original, because the two are worth very different amounts.{% endif %}
+            {% endcall %}</h1>
+            {% if summary.span %}<span class="muted push">Made between {{ summary.span[0][:10] }} and {{ summary.span[1][:10] }}</span>{% endif %}
+        </div>
 
-{% include "_sortable.html" %}
-
-<div class="panel">
-    <h2>Contracts</h2>
-
-    {% if not summary.available %}
-    <p class="note"><strong>No contracts table yet.</strong> Restart the app once &mdash;
-        it is created on startup by the schema migration.</p>
-
-    {% elif not summary.total %}
-    <p class="note"><strong>No contracts stored.</strong></p>
-    <p class="note">Which of two things this means is what the sync column below answers.
-        A character that has never synced may simply not have the scope granted; one that
-        has synced and shows nothing has genuinely not traded by contract in the window.
-        Before that distinction was recorded this page would have guessed, and guessed
-        "misconfigured" &mdash; wrong, and alarming, for the ordinary case.</p>
-
-    {% else %}
-    <p class="note">{{ "{:,}".format(summary.total) }} contract(s) stored.
-        {% if summary.span %}
-        Issued between {{ summary.span[0][:10] }} and {{ summary.span[1][:10] }}.
+        {% if never %}
+        {# "Never" is the figure to act on: a character that has been read and
+           has no contracts simply hasn't used them. #}
+        <div class="warn-box">Contracts have <strong>never</strong> been read for {{ never | join(", ") }}. The app probably isn't allowed to. Log
+            {{ "it" if never | length == 1 else "them" }} in again on the <a href="/characters">Characters</a> page and say yes to contracts.</div>
         {% endif %}
-    </p>
-    <p class="note"><strong>ESI serves only the last 30 days</strong>, plus anything still
-        in progress, with no way to ask for more. So that window only grows from here and
-        can never be backfilled &mdash; a span shorter than the time since you granted the
-        scope means refreshes were missed, and those contracts are gone for good.</p>
+        {% if summary.available and summary.total and not summary.reconciled %}
+        <div class="warn-box"><strong>{{ summary.total }} stored but {{ summary.reported }} accounted for below, {{ (summary.total - summary.reported) | abs }} missing.</strong>
+            That is a bug in this page, not in your data.</div>
+        {% endif %}
 
-    {% if not summary.reconciled %}
-    <p class="note"><strong class="negative">{{ summary.total }} stored but
-        {{ summary.reported }} accounted for below &mdash;
-        {{ (summary.total - summary.reported)|abs }} missing.</strong>
-        That is a bug in this page, not in your data. Every contract should appear in
-        exactly one line.</p>
-    {% endif %}
-
-    <h3>Item exchange</h3>
-    <table>
-        <thead><tr><th></th><th class="num">Contracts</th><th class="num">ISK</th>
-            <th class="num">Volume</th></tr></thead>
-        <tbody>
-            <tr><td>Finished, sold</td>
-                <td class="num">{{ "{:,}".format(summary.item_exchange.sold.count) }}</td>
-                <td class="num">{{ "{:,.0f}".format(summary.item_exchange.sold.isk) }}</td>
-                <td class="num">{{ "{:,.0f}".format(summary.item_exchange.sold.volume) }} m&sup3;</td></tr>
-            <tr><td>Finished, free transfer</td>
-                <td class="num">{{ "{:,}".format(summary.item_exchange.free_transfer.count) }}</td>
-                <td class="num muted">&mdash;</td>
-                <td class="num">{{ "{:,.0f}".format(summary.item_exchange.free_transfer.volume) }} m&sup3;</td></tr>
-            <tr><td>Outstanding</td>
-                <td class="num">{{ "{:,}".format(summary.item_exchange.outstanding.count) }}</td>
-                <td class="num">{{ "{:,.0f}".format(summary.item_exchange.outstanding.isk) }} asked</td>
-                <td class="num muted">&mdash;</td></tr>
-            {% if summary.item_exchange.other %}
-            <tr><td>Other states</td>
-                <td class="num">{{ summary.item_exchange.other }}</td>
-                <td class="num muted">cancelled / expired</td>
-                <td class="num muted">&mdash;</td></tr>
+        {% if not summary.available or not summary.total %}
+        <div class="box" style="flex: 1"><div class="empty">
+            {% if not summary.available %}
+            <p><strong>There is nowhere to keep contracts yet.</strong></p><p>Close the app and open it again. It makes room for them when it starts.</p>
+            {% elif never %}
+            <p><strong>No contracts yet.</strong></p><p>Some of your characters have never been read, so there may be some.</p>
+            {% else %}
+            <p><strong>No contracts.</strong></p><p>All your characters have been read, and none of them has made or taken one in the last 30 days.</p>
             {% endif %}
-        </tbody>
-    </table>
-    <p class="note"><strong>A free transfer is its own line, not folded into the sold
-        total.</strong> Moving stock between your own characters is a zero-ISK item
-        exchange, and the volume moved is the whole point of it &mdash; counting those as
-        sales would invent revenue that was never earned.</p>
+        </div></div>
+        {% else %}
+        {% set ie = summary.item_exchange %}
+        <div class="stats">
+            <div class="stat"><small>Sold</small><div><strong>{{ "{:,.0f}".format(ie.sold.isk) }}<small>ISK, {{ "{:,}".format(ie.sold.count) }} contract{{ "s" if ie.sold.count != 1 else "" }}</small></strong></div></div>
+            <div class="stat"><small>Up now</small><div><strong>{{ "{:,.0f}".format(ie.outstanding.isk) }}<small>ISK asked, {{ "{:,}".format(ie.outstanding.count) }} contract{{ "s" if ie.outstanding.count != 1 else "" }}</small></strong></div></div>
+            <div class="stat"><small>Free transfers</small><div><strong>{{ "{:,.0f}".format(ie.free_transfer.volume) }}<small>m&sup3;, {{ "{:,}".format(ie.free_transfer.count) }} contract{{ "s" if ie.free_transfer.count != 1 else "" }}</small></strong></div></div>
+            {% if ie.other %}<div class="stat" title="Cancelled, expired or turned down."><small>Came to nothing</small><div><strong>{{ "{:,}".format(ie.other) }}<small>contract{{ "s" if ie.other != 1 else "" }}</small></strong></div></div>{% endif %}
+        </div>
 
-    {% if summary.courier %}
-    <h3>Courier</h3>
-    <table>
-        <thead><tr><th>Status</th><th class="num">Contracts</th><th class="num">Reward</th>
-            <th class="num">Collateral</th><th class="num">Volume</th></tr></thead>
-        <tbody>
-            {% for c in summary.courier %}
-            <tr><td>{{ c.status }}</td>
-                <td class="num">{{ "{:,}".format(c.count) }}</td>
-                <td class="num">{{ "{:,.0f}".format(c.reward) }}</td>
-                <td class="num">{{ "{:,.0f}".format(c.collateral) }}</td>
-                <td class="num">{{ "{:,.0f}".format(c.volume) }} m&sup3;</td></tr>
-            {% endfor %}
-        </tbody>
-    </table>
-    {% endif %}
+        <div class="box" style="flex: 1">
+            <div class="view-tabs" role="tablist">
+                <button type="button" role="tab" data-pane="all" aria-selected="true">All contracts <small>{{ rows | length }}{% if rows | length >= limit %} most recent{% endif %}</small></button>
+                {% if summary.courier %}<button type="button" role="tab" data-pane="courier" aria-selected="false">Couriers by state <small>{{ summary.courier | sum(attribute="count") }}</small></button>{% endif %}
+                <button type="button" role="tab" data-pane="read" aria-selected="false">When each was read</button>
+                <form method="get" class="push filters">
+                    <label class="muted">Kind
+                        <select name="kind" onchange="this.form.submit()">
+                            <option value="">all</option>
+                            {% for k in kinds %}<option value="{{ k }}" {{ "selected" if k == selected_kind else "" }}>{{ words(k) }}</option>{% endfor %}
+                        </select>
+                    </label>
+                    <label class="muted">State
+                        <select name="status" onchange="this.form.submit()">
+                            <option value="">all</option>
+                            {% for st in statuses %}<option value="{{ st }}" {{ "selected" if st == selected_status else "" }}>{{ words(st) }}</option>{% endfor %}
+                        </select>
+                    </label>
+                </form>
+            </div>
 
-    {% if summary.items_unread %}
-    <p class="note"><strong>{{ summary.items_unread }} contract(s) have not had their
-        contents read yet.</strong> Items are read a few per character per refresh, so a
-        backlog drains over the next few. Unlike the contracts themselves, items never
-        expire from ESI &mdash; a queued one is not at risk.</p>
-    {% endif %}
-    {% endif %}
-</div>
-
-{% if summary.sync %}
-<div class="panel">
-    <h2>Sync status</h2>
-    <table>
-        <thead><tr><th>Character</th><th>Contracts last synced</th></tr></thead>
-        <tbody>
-            {% for row in summary.sync %}
-            <tr>
-                <td>{{ row.name }}</td>
-                <td>{% if row.synced_text %}{{ row.synced_text }}{% else %}
-                    <span class="negative">never</span>{% endif %}</td>
-            </tr>
-            {% endfor %}
-        </tbody>
-    </table>
-    <p class="note"><strong>"Never" is the figure to act on.</strong> It means no
-        successful contracts sync for that character, which usually means the
-        <code>esi-contracts.read_character_contracts.v1</code> scope was not granted &mdash;
-        log that character in again from the Characters page. A character that has synced
-        and has no contracts simply has not used them.</p>
-</div>
-{% endif %}
-
-{% if rows %}
-<div class="panel">
-    <h2>Contracts ({{ rows|length }}{% if rows|length >= limit %} most recent{% endif %})</h2>
-    <form method="get" class="inline-form" style="margin-bottom: 12px;">
-        <label class="muted">Type:
-            <select name="kind" onchange="this.form.submit()">
-                <option value="">all</option>
-                {% for k in kinds %}
-                <option value="{{ k }}" {{ "selected" if k == selected_kind else "" }}>{{ k }}</option>
-                {% endfor %}
-            </select>
-        </label>
-        <label class="muted">Status:
-            <select name="status" onchange="this.form.submit()">
-                <option value="">all</option>
-                {% for st in statuses %}
-                <option value="{{ st }}" {{ "selected" if st == selected_status else "" }}>{{ st }}</option>
-                {% endfor %}
-            </select>
-        </label>
-    </form>
-
-    <table data-sortable>
-        <thead>
-            <tr><th>Issued</th><th>Type</th><th>Status</th><th>Seen by</th>
-                <th class="num">Price</th><th class="num">Reward</th>
-                <th class="num">Volume</th><th>Contents</th></tr>
-        </thead>
-        <tbody>
-            {% for c in rows %}
-            <tr>
-                <td>{{ (c.date_issued or "")[:10] }}</td>
-                <td>{{ c.type }}{% if c.for_corporation %} <span class="muted">(corp)</span>{% endif %}</td>
-                <td>{{ c.status }}</td>
-                <td>{{ c.character_name or "&mdash;"|safe }}</td>
-                <td class="num">{% if c.price %}{{ "{:,.0f}".format(c.price) }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
-                <td class="num">{% if c.reward %}{{ "{:,.0f}".format(c.reward) }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
-                <td class="num">{% if c.volume %}{{ "{:,.2f}".format(c.volume) }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
-                <td>
-                    {% if not c.items_read %}
-                    <span class="muted">not read yet</span>
-                    {% elif not c.items %}
-                    <span class="muted">nothing recorded</span>
-                    {% else %}
-                    {% for i in c.given %}
-                        {{ "{:,}".format(i.quantity) }} &times; {{ i.name }}{% if i.is_copy %} <span class="muted">(copy)</span>{% elif i.is_original %} <span class="muted">(original)</span>{% endif %}{% if not loop.last %}; {% endif %}
+            <div class="pane" id="pane-all" role="tabpanel">
+                {% if rows %}
+                <div class="scroller"><table class="list" data-sortable>
+                    <thead><tr><th>Made</th><th class="txt">Kind</th><th class="txt">State</th><th class="txt spare">Read from</th>
+                        <th>Price</th><th>Reward</th><th class="spare">m&sup3;</th><th class="txt">What is in it</th></tr></thead>
+                    <tbody>
+                    {% for c in rows %}
+                    <tr>
+                        <td>{{ (c.date_issued or "")[:10] }}</td>
+                        <td class="txt">{{ words(c.type) }}{% if c.for_corporation %} <span class="muted">(corp)</span>{% endif %}</td>
+                        <td class="txt">{{ words(c.status) }}</td>
+                        <td class="txt spare">{{ c.character_name or "&mdash;"|safe }}</td>
+                        <td>{% if c.price %}{{ c.price | price }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                        <td>{% if c.reward %}{{ c.reward | price }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                        <td class="spare">{% if c.volume %}{{ "{:,.2f}".format(c.volume) if c.volume < 100 else "{:,.0f}".format(c.volume) }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                        <td class="contents">
+                            {%- if not c.items_read %}<span class="muted">not read yet</span>
+                            {%- elif not c.items %}<span class="muted">nothing recorded</span>
+                            {%- else %}
+                            {%- for i in c.given %}{{ "{:,}".format(i.quantity) }} &times; {{ i.name }}{% if i.is_copy %} <span class="muted">(copy)</span>{% elif i.is_original %} <span class="muted">(original)</span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+                            {%- if c.wanted %}<br><span class="muted">For: {% for i in c.wanted %}{{ "{:,}".format(i.quantity) }} &times; {{ i.name }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+                            {%- endif -%}
+                        </td>
+                    </tr>
                     {% endfor %}
-                    {% if c.wanted %}
-                    <br><span class="muted">wants back:
-                        {% for i in c.wanted %}{{ "{:,}".format(i.quantity) }} &times; {{ i.name }}{% if not loop.last %}; {% endif %}{% endfor %}
-                    </span>
-                    {% endif %}
-                    {% endif %}
-                </td>
-            </tr>
-            {% endfor %}
-        </tbody>
-    </table>
-    <p class="note"><strong>"Not read yet" is different from "nothing recorded".</strong>
-        The first means the background pass has not fetched that contract's contents;
-        the second means it has, and the contract held nothing countable. Only the second
-        is odd.
-        {% if any_copies %}
-        A blueprint marked <em>copy</em> or <em>original</em> is flagged because the two are
-        wildly different trades at similar-looking prices.
-        {% endif %}
-    </p>
-</div>
-{% endif %}
+                    </tbody>
+                </table></div>
+                {% else %}
+                <div class="empty"><p><strong>None like that.</strong></p><p><a href="/contracts">Show them all</a></p></div>
+                {% endif %}
+            </div>
 
+            {% if summary.courier %}
+            <div class="pane" id="pane-courier" role="tabpanel" hidden>
+                <div class="scroller"><table class="list">
+                    <thead><tr><th>State</th><th>Contracts</th><th>Reward</th><th>Collateral</th><th>m&sup3;</th></tr></thead>
+                    <tbody>{% for c in summary.courier %}
+                        <tr><td>{{ words(c.status) }}</td><td>{{ "{:,}".format(c.count) }}</td><td>{{ c.reward | price }}</td><td>{{ c.collateral | price }}</td><td>{{ "{:,.0f}".format(c.volume) }}</td></tr>
+                    {% endfor %}</tbody>
+                </table></div>
+            </div>
+            {% endif %}
+
+            <div class="pane" id="pane-read" role="tabpanel" hidden>
+                {% if summary.items_unread %}<div class="pane-head"><p>What is in {{ summary.items_unread }} of them is not read yet. A few are read each time the app updates.</p></div>{% endif %}
+                <div class="scroller"><table class="list">
+                    <thead><tr><th>Character</th><th class="txt">Contracts last read</th></tr></thead>
+                    <tbody>{% for row in summary.sync or [] %}
+                        <tr><td>{{ row.name }}</td><td class="txt">{% if row.synced_text %}{{ row.synced_text }}{% else %}<span class="bad">never</span>{% endif %}</td></tr>
+                    {% endfor %}</tbody>
+                </table></div>
+            </div>
+        </div>
+        {% endif %}
+{% endblock %}
+{% block extra_scripts %}
+<script>if (document.querySelector('.view-tabs')) { wireTabs('contractsTab'); }</script>
+{% include "_sortable.html" %}
 {% endblock %}

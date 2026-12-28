@@ -454,7 +454,7 @@ def restock_funnel():
     import datetime
     import build_plan as _bp
 
-    scope = _bp.restock_scope()
+    scope = _bp.restock_scope(price_hub=db.get_build_plan_price_hub())
     funnel = scope["funnel"]
     limit, window_days = scope["limit"], scope["window_days"]
     suggestions, held_out = scope["suggestions"], scope["held_out"]
@@ -478,8 +478,9 @@ def restock_funnel():
     print("  held back, by reason:")
     LABELS = {
         "too_thin": "sells too seldom to read a rate from",
-        "not_selling": "has stopped selling",
+        "not_selling": "hasn't sold in 30 days",
         "stock_fine": "has enough stock for now",
+        "at_a_loss": "ran out, and would lose money now",
         "no_chain": "has no blueprint chain the app can follow",
     }
     if not held_out:
@@ -1082,7 +1083,7 @@ def material_buying_report(hub_name=None, window_days="30", limit="20"):
 
     print()
     print("The saving is a CEILING, not a forecast: it assumes you outbid the")
-    print("current top buy order by 0.01 and win. If you are outbid you either")
+    print("current top buy order by one step and win. If you are outbid you either")
     print("reprice (a fee each time -- see --standing) or wait longer.")
 
 
@@ -1421,11 +1422,8 @@ def profit_breakdown(range_key="24h", limit="15"):
     print()
     if page_sell and abs(broker_total) > abs(page_sell):
         print("  !! Broker fees charged to items EXCEED the window's sell value.")
-        print("     That is the known windowed-fee effect: posting a large order")
-        print("     charges its fee immediately, and a short window charges the")
-        print("     whole fee against whatever little has sold so far. Check the")
-        print("     same figure on 'All time' -- if that looks right, the data is")
-        print("     fine and the window is the distortion.")
+        print("     Each item is only charged for the units that sold (see")
+        print("     report.get_prorated_sell_fees), so this should not happen.")
         print()
 
     # Manufactured lots: where a missing corp industry-jobs sync turns
@@ -1783,15 +1781,19 @@ def standing_screen(hub_name="Jita", isk_budget=None):
     the filters. A diagnostic that reimplements what it is diagnosing
     agrees with the code exactly once, on the day it is written.
     """
+    import market_share
     import standing_orders
     import station_trading
 
     budget = (station_trading.DEFAULT_ISK_BUDGET if isk_budget is None
               else float(isk_budget))
-    share = standing_orders.get_market_share()
+    usual = market_share.measure()["typical"]
 
     print(f"Standing-order screen: {hub_name}, {budget:,.0f} ISK per item, "
-          f"assuming {share * 100:.0f}% of daily volume is yours.")
+          + (f"your orders usually winning {usual[1][0] * 100:.1f}% of daily volume "
+             f"buying and {usual[0][0] * 100:.1f}% selling." if len(usual) == 2 else
+             f"assuming {standing_orders.get_market_share() * 100:.0f}% of daily volume is "
+             "yours where your own orders can't say."))
     print("Building the hub order book -- this is the slow part, a minute or so")
     print("on a cold cache. Market history is cached for a day, so a second run")
     print("right after this one is quick.")
@@ -1926,6 +1928,18 @@ def lp_store_report(*args):
 
     if query.isdigit():
         matches = [c for c in corps if c["corporation_id"] == int(query)]
+        if not matches:
+            # AN EXPLICIT ID IS NOT A SEARCH. evaluate_offers only ever
+            # needed the id, and Fuzzwork's list does not carry event
+            # stores -- so "Nothing matches '1000513'" was this tool
+            # refusing to do something it was perfectly capable of, for a
+            # store that exists (the maintainer, 2026-12-17, trying exactly that).
+            # A name query still has to match something; there is nothing
+            # to fall back to there.
+            print(f"{query} is not in the stored list -- asking ESI for it anyway.")
+            print("  (add it to the LP tab's picker with the corporation-id box there)")
+            matches = [{"corporation_id": int(query),
+                        "name": f"corporation {query}"}]
     else:
         matches = [c for c in corps if query.lower() in c["name"].lower()]
     if not matches:
@@ -1957,17 +1971,19 @@ def lp_store_report(*args):
         print(f"  Your configured LP value: {rate:,.0f} ISK per point.")
         print(f"  An offer has to clear that to be worth spending points on.")
         print("")
-        print(f"{'item':<28}{'ISK/LP':>9}{'profit':>14}{'LP':>9}"
+        print(f"{'item':<28}{'ISK/unit':>9}{'profit':>14}{'spends':>14}"
               f"{'runs':>5}{'route':>14}{'sells?':>18}{'offer':>8}")
         for row in ranked:
             # best_profit, not profit: the figure has to match the route
             # named beside it, or the row contradicts itself.
-            print(f"  {row['name'][:26]:<28}{row['isk_per_lp']:>7,.0f}"
-                  f"{row['best_profit']:>14,.0f}{row['lp_cost']:>9,}"
+            unit = row["cost_unit"]
+            spends = f"{unit['quantity']:,} {unit['name']}"
+            print(f"  {row['name'][:26]:<28}{row['isk_per_unit']:>7,.0f}"
+                  f"{row['best_profit']:>14,.0f}{spends[:13]:>14}"
                   f"{str(row['runs_per_copy'] or '-'):>5}{row['route']:>14}"
                   f"{row.get('liquidity') or '?':>18}{row['offer_id']:>8}"
-                  + ("  BEATS YOUR LP RATE"
-                     if row["beats_lp_rate"] and row.get("liquidity") == "trades"
+                  + ("  BEATS THE BAR"
+                     if row["beats_unit_rate"] and row.get("liquidity") == "trades"
                      else ""))
         # THE LIQUIDITY CAVEAT, next to the rows it applies to. A huge
         # ISK/LP on a 5,000-unit lot of something that trades 50 a day is
@@ -2018,11 +2034,17 @@ def lp_store_report(*args):
                 print("  stored, so nobody has established they sell at all.")
             else:
                 best = ranked[0]
-                print(f"  NOTHING HERE CLEARS {rate:,.0f} ISK/LP. The best is "
-                      f"{best['isk_per_lp']:,.0f}, which is")
-                print(f"  {best['isk_per_lp'] / rate * 100:.0f}% of what you say a "
-                      "point is worth. Ranking tells you which of")
-                print("  these is least bad; it does not make any of them a good buy.")
+                unit = best["cost_unit"]["name"]
+                print(f"  NOTHING HERE CLEARS THE BAR. The best is "
+                      f"{best['isk_per_unit']:,.0f} per {unit},")
+                if best["cost_unit"]["kind"] == lp_store.COST_UNIT_LP:
+                    print(f"  which is {best['isk_per_unit'] / rate * 100:.0f}% of what "
+                          "you say a point is worth.")
+                elif best["unit_benchmark"]:
+                    print(f"  against {best['unit_benchmark']:,.0f} for just selling "
+                          f"the {unit} on.")
+                print("  Ranking tells you which of these is least bad; it does not")
+                print("  make any of them a good buy.")
         if any(r["resale_price"] is None for r in ranked):
             missing = sum(1 for r in ranked if r["resale_price"] is None)
             print("")
@@ -2043,7 +2065,13 @@ def lp_store_report(*args):
             print(f"  ... and {len(result['unrankable']) - 15} more")
         print("")
 
-    print(f"{result['skipped']} offer(s) weren't manufacturable blueprints at all.")
+    # The old line here reported result["skipped"] as "offers that weren't
+    # manufacturable blueprints", which it never was -- it counted offers
+    # that cost no LP. Those are ranked per turn-in item now (see
+    # lp_store._price_required_items), so the count is gone rather than
+    # relabelled.
+    if result.get("cost_units"):
+        print(f"Paid in: {', '.join(result['cost_units'])}.")
 
 
 def find_hub(*args):
@@ -2360,7 +2388,9 @@ def lp_store_why(*args):
     print(f"    total{'':<26}{b['total_cost']:>18,.2f}")
     print("")
     print(f"  PROFIT{'':<25}{row['profit']:>18,.2f}")
-    print(f"  per LP spent{'':<19}{row['isk_per_lp']:>18,.2f}")
+    unit = row["cost_unit"]
+    print(f"  per {unit['name'][:14]} spent{'':<{max(0, 15 - len(unit['name'][:14]))}}"
+          f"{row['isk_per_unit']:>18,.2f}")
     print("")
 
     lines = sorted(b["material_line_items"],

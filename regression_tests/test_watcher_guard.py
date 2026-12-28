@@ -14,6 +14,8 @@ sys.modules["requests_oauthlib"] = oauth_mod
 
 import test_support
 test_support.install_stubs()
+# This one is about what starts, and nothing it starts really runs.
+os.environ.pop("EVE_TRADER_NO_UPDATE_CHECK", None)
 
 # --- point db.DB_PATH at a fresh scratch db before app.py imports db and
 # runs run_schema_migrations() at module level ---
@@ -35,6 +37,8 @@ _seed_conn = db.get_connection()
 _seed_conn.execute(
     "INSERT INTO sde_blueprint_materials (blueprint_type_id, activity_id, material_type_id, quantity) VALUES (1, 1, 1, 1)"
 )
+# The same for the ore table (start_ore_import_if_needed, 2026-12-22).
+_seed_conn.execute("INSERT INTO sde_ores (type_id, name, portion_size) VALUES (1, 'x', 1)")
 _seed_conn.commit()
 _seed_conn.close()
 
@@ -66,7 +70,10 @@ def run_case(label, env_value):
     # reported as if a watcher had gone missing. The point of this test is
     # that each background job starts exactly once, and only in the process
     # that serves requests; a set of names says that, a number doesn't.
-    expected = {"alert_watcher", "character_data_watcher", "check_now"}
+    # No market scan among them: the arbitrage alert watcher scanned every
+    # hub every five minutes whether or not anyone was looking, and was
+    # removed on 2026-12-22.
+    expected = {"character_data_watcher", "check_now", "finished_jobs_watcher"}
     assert set(started_targets) == expected, (
         f"expected {sorted(expected)} started on import, got {sorted(started_targets)}")
     assert len(started_targets) == len(expected), (
@@ -142,12 +149,12 @@ targets_c = run_main_case(
     "REAL FILE: __main__, no WERKZEUG_RUN_MAIN, _DEBUG_MODE=False (production, no reloader)",
     None, REAL_APP_PATH,
 )
-# Names again, and note this case expects FOUR: running as __main__ also
+# Names again, and note this case expects two more: running as __main__ also
 # opens the browser, which the plain-import case does not. That asymmetry
 # is deliberate -- a test suite importing app.py must not launch a window
 # -- so it is worth pinning rather than counting past.
-expected_main = {"alert_watcher", "character_data_watcher", "check_now",
-                 "open_browser_when_ready"}
+expected_main = {"character_data_watcher", "check_now", "finished_jobs_watcher",
+                 "open_browser_when_ready", "watch_for_close"}
 assert set(targets_c) == expected_main, (
     f"production run (debug=False, no reloader) must start {sorted(expected_main)}, "
     f"got {sorted(targets_c)}")

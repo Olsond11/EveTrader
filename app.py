@@ -9,10 +9,10 @@ import webbrowser
 from urllib.parse import urlparse
 
 import requests
-from flask import Flask, render_template, redirect, url_for, request, jsonify
+from flask import Flask, render_template, redirect, url_for, request, jsonify, send_from_directory
 import db
 from db import get_connection, run_schema_migrations, get_setting, set_setting
-from report import get_profit_by_item, get_total_broker_fees, get_total_sell_value, get_holdings_with_cost_basis, get_broker_fees_by_type_id, get_unmatched_sales_by_item, tag_personal_holding, untag_personal_holding
+from report import get_profit_by_item, get_total_broker_fees, get_total_sell_value, get_holdings_with_cost_basis, get_broker_fees_by_type_id, tag_personal_holding, untag_personal_holding
 import auth
 from auth import get_token
 from esi_client import (
@@ -36,18 +36,24 @@ from esi_client import (
 from matching import run_matching
 from undercut_check import get_order_statuses, sync_character_orders
 from arbitrage_calculator import (
-    scan_hub_against_all, TRADE_HUBS, MIN_PROFIT_MARGIN, ALL_SECURITY_LEVELS, MIN_FILL_VALUE_ISK, get_hub_cache_status,
+    scan_hub_against_all, TRADE_HUBS, MIN_PROFIT_MARGIN, MIN_FILL_VALUE_ISK, get_hub_cache_status,
     get_default_sales_tax_rate, set_default_sales_tax_rate, get_default_broker_fee_rate, set_default_broker_fee_rate,
     EXIT_MODES, EXIT_INSTANT, EXIT_SELL_ORDER, DEFAULT_EXIT_MODE, DEFAULT_MAX_UNITS_DAYS_OF_VOLUME,
 )
 import hauler_config
 import event_calendar
+import http_pool
 import market_browser
 import app_identity
+import app_lifecycle
+import app_window
+import app_log
+import undercut_check
 import update_check
 import market_history
 import market_universe
 import market_volatility
+import my_jobs
 import station_trading
 import industry_calculator
 import manufactured_lots
@@ -94,6 +100,16 @@ app.config["TEMPLATES_AUTO_RELOAD"] = True
 # no-op on the ordinary `import app as flaskapp` path, since Python has
 # already registered this module under "app" itself in that case.
 sys.modules.setdefault("app", sys.modules[__name__])
+
+# EVERYTHING THIS APP PRINTS, INTO A FILE -- installed before any other
+# startup step so the migrations, the schema upgrade and anything that
+# fails during them are all captured (2026-12-12). A log that starts
+# after the interesting part is no log at all.
+#
+# In a dev checkout this ADDS a file copy and leaves the console exactly
+# as it was. In the packaged build, where console=False means
+# sys.stdout is None, the file is the only copy. See app_log's docstring.
+app_log.install()
 
 # One-time move of the database and saved character tokens out of the
 # project checkout into %APPDATA%\EveTrader\ (the maintainer, 2026-08-31 -- see
@@ -198,8 +214,10 @@ LAST_SCAN_PARAMS = {
     "origin_hub": DEFAULT_HUB,
     "cargo_m3": DEFAULT_CARGO_M3,
     "target_hubs": None,  # None means "not run yet" -> template defaults to all-checked
+    # From Jita to Dodixie is one way, unless he ticks "and back" (the maintainer,
+    # 2026-12-26: "it is giving me results for both ways").
+    "both_ways": False,
     "min_profit_margin_pct": DEFAULT_MIN_PROFIT_MARGIN_PCT,
-    "security_levels": None,  # None means "not run yet" -> template defaults to all-checked
     "min_order_count": DEFAULT_MIN_ORDER_COUNT,
     "min_isk_depth": DEFAULT_MIN_ISK_DEPTH,
     "min_fill_value_isk": DEFAULT_MIN_FILL_VALUE_ISK,
@@ -230,12 +248,6 @@ LAST_SCAN_PARAMS = {
     # asking the maintainer to buy a hold full of something nobody there buys.
     "max_units_days_of_volume": DEFAULT_MAX_UNITS_DAYS_OF_VOLUME,
 }
-ALERT_THRESHOLD_NET_PROFIT = 100000.0
-ALERT_THRESHOLD_PROFIT_PER_M3 = 5.0
-ALERT_COOLDOWN_SECONDS = 1800
-ALERT_CHECK_INTERVAL_SECONDS = 300
-ALERTS = []
-LAST_ALERT_SEEN = {}
 
 # Station trading has its own scan/lock/results state, separate from the
 # hub-to-hub scanner's -- they're independent scans (single-station order
@@ -273,8 +285,121 @@ DEFAULT_APP_PORT = 5000
 APP_PORT_SCAN_LIMIT = 10
 
 
-def _select_app_port(host=DEFAULT_APP_HOST, preferred_port=DEFAULT_APP_PORT):
-    """Return a free localhost port, preferring the configured default."""
+# How a second launch recognises an instance of THIS app, as opposed to
+# anything else that happens to hold the port.
+INSTANCE_PING_PATH = "/__eve_trader_instance"
+INSTANCE_PING_TIMEOUT_SECONDS = 3
+INSTANCE_SHOW_PATH = "/__eve_trader_show"
+
+
+app_lifecycle.install(app)
+
+
+@app.route(INSTANCE_PING_PATH)
+def instance_ping():
+    """
+    Identify this process to another launch of the same app.
+
+    Deliberately tiny and unauthenticated: it is bound to localhost like
+    everything else here, and it answers exactly one question -- "is the
+    thing on this port an EVE Trader, and which process is it?"
+    """
+    return jsonify({"app": app_identity.APP_NAME,
+                    "version": app_identity.APP_VERSION,
+                    "pid": os.getpid(),
+                    "window": app_window.is_open()})
+
+
+@app.route(INSTANCE_SHOW_PATH, methods=["POST"])
+def instance_show():
+    """Started again while its window was already open: bring that one to the front."""
+    return jsonify({"shown": app_window.bring_forward()})
+
+
+def find_running_instance(host=DEFAULT_APP_HOST, port=DEFAULT_APP_PORT):
+    """
+    The already-running instance's details, or None.
+
+    WHY THIS EXISTS, and it is the worst bug this app has had. The maintainer's
+    machine, 2026-12-18, listed TWELVE EveTrader processes -- six
+    instances, the oldest up since the previous morning:
+
+        EveTrader  8124 12/17/2026  6:34:22 AM
+        EveTrader 17256 12/17/2026 11:45:44 AM
+        EveTrader 26056 12/18/2026 12:17:12 AM          (and so on)
+
+    Every launch found port 5000 busy and _select_app_port helpfully
+    scanned on to 5001, 5002, 5003 -- starting a COMPLETE second
+    application each time: its own Flask server, its own character-data
+    watcher, its own alert watcher, its own update check, all sharing one
+    database, one set of tokens and one log file.
+
+    Six copies polling ESI from one IP with one application id is what
+    actually exhausted the rate limits. It also explains log lines that
+    looked like a single process looping -- "Matching complete" three
+    times in 26 seconds was three different processes, each with its own
+    in-memory cache, each certain it was the only one.
+
+    The port scan was meant kindly. On this app it turned "the user
+    double-clicked the icon again" into "another copy runs for a day".
+
+    Returns None when nothing answers, or when what answers is not us --
+    a stray service on 5000 is a different situation, and the caller
+    still falls back to scanning for that one.
+    """
+    try:
+        resp = requests.get(f"http://{host}:{port}{INSTANCE_PING_PATH}",
+                            timeout=INSTANCE_PING_TIMEOUT_SECONDS)
+        if resp.status_code != 200:
+            return None
+        payload = resp.json()
+    except Exception:
+        return None
+    if not isinstance(payload, dict) or payload.get("app") != app_identity.APP_NAME:
+        return None
+    return payload
+
+
+def find_other_copy(host=DEFAULT_APP_HOST):
+    """
+    The copy that is already running, with its port, or None.
+
+    On the first port a launch would try, and past it only for as long as
+    those are taken: a copy always has the first port that was free.
+    """
+    for port in _candidate_ports():
+        if _port_is_free(host, port):
+            return None
+        found = find_running_instance(host, port)
+        if found:
+            return {**found, "port": port}
+    return None
+
+
+def hand_over_to(running):
+    """
+    Show the copy that is already open instead of starting this one.
+    False if it is just closing, and this launch should go ahead after all.
+    """
+    url = f"http://{DEFAULT_APP_HOST}:{running['port']}"
+    print(f"EVE Trader is already running (pid {running.get('pid')}) at {url}. "
+          f"Showing that instead of starting a second copy.", flush=True)
+    if running.get("window"):
+        app_window.let_it_come_forward(running.get("pid"))
+        try:
+            return requests.post(url + INSTANCE_SHOW_PATH, timeout=20).json()["shown"]
+        except Exception:
+            return False
+    try:
+        webbrowser.open(url)
+    except Exception:
+        # The address is printed above either way; a browser that will not
+        # open is not a reason to start a second server.
+        pass
+    return True
+
+
+def _candidate_ports(preferred_port=DEFAULT_APP_PORT):
     configured_port = os.getenv("EVE_TRADER_PORT")
     if configured_port:
         try:
@@ -283,50 +408,57 @@ def _select_app_port(host=DEFAULT_APP_HOST, preferred_port=DEFAULT_APP_PORT):
             raise RuntimeError("EVE_TRADER_PORT must be a valid TCP port number") from exc
         if not 1 <= preferred_port <= 65535:
             raise RuntimeError("EVE_TRADER_PORT must be between 1 and 65535")
+        return [preferred_port]
+    return list(range(preferred_port, preferred_port + APP_PORT_SCAN_LIMIT))
 
-    candidate_ports = [preferred_port]
-    if not configured_port:
-        candidate_ports.extend(range(preferred_port + 1, preferred_port + APP_PORT_SCAN_LIMIT))
 
-    for port in candidate_ports:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            # NO SO_REUSEADDR HERE (removed 2026-12-11 -- PACKAGING_PLAN.md
-            # item 10 listed "verify the SO_REUSEADDR probe actually detects
-            # a busy port on Windows" as open, and the answer is that it
-            # does not).
-            #
-            # This probe asks one question: is anything already using this
-            # port? SO_REUSEADDR makes the answer less likely to be "yes".
-            # On Windows it permits binding to an address and port another
-            # socket is already bound to -- Microsoft's own documentation
-            # recommends SO_EXCLUSIVEADDRUSE instead for exactly this
-            # reason -- so the probe could succeed on a busy port, the app
-            # would report itself listening there, and requests would land
-            # on whichever server won. On POSIX the option only affects
-            # TIME_WAIT sockets, so dropping it costs nothing and makes the
-            # probe stricter. Either way a probe wants the DEFAULT bind
-            # semantics, which is to fail when the port is taken.
-            #
-            # SO_EXCLUSIVEADDRUSE is Windows-only, hence getattr: asking
-            # for it where it doesn't exist would raise AttributeError at
-            # startup on the machine this is developed on.
-            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-            if exclusive is not None:
-                try:
-                    probe.setsockopt(socket.SOL_SOCKET, exclusive, 1)
-                except OSError:
-                    # Refused by the platform: fall through and probe with
-                    # default semantics rather than refusing to start. A
-                    # slightly weaker check still beats no app.
-                    pass
+def _port_is_free(host, port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        # NO SO_REUSEADDR HERE (removed 2026-12-11 -- PACKAGING_PLAN.md
+        # item 10 listed "verify the SO_REUSEADDR probe actually detects
+        # a busy port on Windows" as open, and the answer is that it
+        # does not).
+        #
+        # This probe asks one question: is anything already using this
+        # port? SO_REUSEADDR makes the answer less likely to be "yes".
+        # On Windows it permits binding to an address and port another
+        # socket is already bound to -- Microsoft's own documentation
+        # recommends SO_EXCLUSIVEADDRUSE instead for exactly this
+        # reason -- so the probe could succeed on a busy port, the app
+        # would report itself listening there, and requests would land
+        # on whichever server won. On POSIX the option only affects
+        # TIME_WAIT sockets, so dropping it costs nothing and makes the
+        # probe stricter. Either way a probe wants the DEFAULT bind
+        # semantics, which is to fail when the port is taken.
+        #
+        # SO_EXCLUSIVEADDRUSE is Windows-only, hence getattr: asking
+        # for it where it doesn't exist would raise AttributeError at
+        # startup on the machine this is developed on.
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
             try:
-                probe.bind((host, port))
+                probe.setsockopt(socket.SOL_SOCKET, exclusive, 1)
             except OSError:
-                continue
+                # Refused by the platform: fall through and probe with
+                # default semantics rather than refusing to start. A
+                # slightly weaker check still beats no app.
+                pass
+        try:
+            probe.bind((host, port))
+        except OSError:
+            return False
+        return True
+
+
+def _select_app_port(host=DEFAULT_APP_HOST, preferred_port=DEFAULT_APP_PORT):
+    """Return a free localhost port, preferring the configured default."""
+    ports = _candidate_ports(preferred_port)
+    for port in ports:
+        if _port_is_free(host, port):
             return port
 
     raise RuntimeError(
-        f"EVE Trader could not find a free port on {host} starting at {preferred_port}. "
+        f"EVE Trader could not find a free port on {host} starting at {ports[0]}. "
         "Close the application using that port or set EVE_TRADER_PORT to an available port."
     )
 
@@ -344,16 +476,26 @@ BROWSER_POLL_SECONDS = 0.1
 NO_BROWSER_ENV = "EVE_TRADER_NO_BROWSER"
 
 
+def _wait_until_listening(host, port, wait_seconds=BROWSER_WAIT_SECONDS,
+                          poll_seconds=BROWSER_POLL_SECONDS):
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=poll_seconds):
+                return True
+        except OSError:
+            time.sleep(poll_seconds)
+    return False
+
+
 def open_browser_when_ready(url, host, port,
                             wait_seconds=BROWSER_WAIT_SECONDS,
                             poll_seconds=BROWSER_POLL_SECONDS):
     """
     Wait until the server is actually accepting, then open the browser.
 
-    PACKAGING_PLAN.md item 3 listed this as the one line between "prints
-    an address to a console window" and "behaves like an app". The plan's
-    two options were a pywebview window or the default browser; this is
-    the browser, which is cruder and adds no dependency.
+    What the app does when it isn't in a window of its own: see
+    app_window.why_not.
 
     POLLS RATHER THAN SLEEPING A FIXED DELAY. The obvious version is a
     timer for a second or two, and it loses a race it cannot see: a first
@@ -370,14 +512,7 @@ def open_browser_when_ready(url, host, port,
     if os.getenv(NO_BROWSER_ENV):
         return False
 
-    deadline = time.monotonic() + wait_seconds
-    while time.monotonic() < deadline:
-        try:
-            with socket.create_connection((host, port), timeout=poll_seconds):
-                break
-        except OSError:
-            time.sleep(poll_seconds)
-    else:
+    if not _wait_until_listening(host, port, wait_seconds, poll_seconds):
         print(
             f"EVE Trader is taking longer than {wait_seconds:.0f}s to start listening, so "
             f"your browser wasn't opened automatically. Once it has started, go to {url}",
@@ -609,8 +744,14 @@ PRODUCTION_ACTIVITIES = {
 # net_margin_pct for anything not named here, so an old bookmarked URL
 # carrying ?opp_sort=margin_pct quietly lands on the net ordering rather
 # than erroring.
-OPPORTUNITIES_SORT_FIELDS = ("net_margin_pct", "net_margin")
-OPPORTUNITIES_DEFAULT_LIMIT = "10"
+#
+# profit_per_day (2026-12-23) is the third: the margin on one, times how many
+# of what sells in a day are usually his. See standing_orders.earning_rate.
+OPPORTUNITIES_SORT_FIELDS = ("net_margin_pct", "net_margin", "profit_per_day")
+# "all" since 2026-12-23. Ten was for a page where the table pushed everything
+# after it down; it scrolls in its own box now, and ten rows left most of that
+# empty.
+OPPORTUNITIES_DEFAULT_LIMIT = "all"
 
 
 # Re-imports every function that used to live directly in this file, now
@@ -626,7 +767,7 @@ OPPORTUNITIES_DEFAULT_LIMIT = "10"
 # app_routes/*.py file's own `_app.<name>` references (its
 # "import app as _app" pattern -- see any of those files' own docstrings)
 # resolve to that same shared copy, patched or not; and (3) the bare calls
-# to start_alert_watcher()/start_character_data_watcher()/
+# to start_character_data_watcher()/
 # start_sde_import_if_needed() just below and in the __main__ block still
 # just work as ordinary names in this file's own namespace.
 #
@@ -644,21 +785,23 @@ OPPORTUNITIES_DEFAULT_LIMIT = "10"
 # defined sidesteps the whole class of ordering bugs without having to
 # reason about which specific constant each function's defaults happen to
 # use.
-from app_routes.alerts import _add_alert, _check_alerts, alert_watcher, start_alert_watcher
 from app_routes.scans import (
     update_scan_progress, start_background_scan, start_station_scan,
     start_opportunities_cache_warm, start_trends_item_cache_warm, start_movers_scan,
     start_weekday_scan,
 )
 from app_routes.sde_import_routes import (
-    _sde_data_present, start_sde_import_if_needed, sde_import_status, sde_import_retry,
+    _sde_data_present, start_sde_import_if_needed, start_ore_import_if_needed,
+    start_times_import_if_needed,
+    sde_import_status, sde_import_retry, sde_import_update,
 )
 from app_routes.report_and_holdings import report, holdings_tag, holdings_untag
 from app_routes.character_data import (
     _refresh_trading_data, _refresh_industry_data, is_auto_refresh_enabled,
     set_auto_refresh_enabled, is_abyssal_excluded, set_abyssal_excluded,
     get_selected_character_id, set_selected_character_id, _selected_character_context,
-    settings_character, get_or_refresh_character_data, get_character_data_status,
+    settings_character, get_or_refresh_character_data, refresh_in_background,
+    get_character_data_status,
     character_data_watcher, start_character_data_watcher, refresh,
     settings_auto_refresh, settings_exclude_abyssal_blueprints,
     _refresh_corporation_data, _refresh_character_corporation, CORP_ENDPOINTS,
@@ -694,34 +837,139 @@ from app_routes.trends_routes import (
     trends_movers_status, trends_weekday_scan, trends_weekday_status,
 )
 from app_routes.build_plan_routes import (
-    build_plan_page, build_plan_add, build_plan_update, build_plan_cover_days,
+    build_plan_page, build_plan_add, build_plan_update, build_plan_cover_days, build_plan_archive_finished,
 )
+from app_routes.jobs_routes import jobs_page, jobs_results_page, settings_tell_when_jobs_finish
 
 
-# Both watcher starts are placed together, here, rather than back at their
-# original interleaved positions among the state above -- see the big
+# The watcher start is placed here, rather than back at its original
+# interleaved position among the state above -- see the big
 # comment on the import block just above for why the app_routes import
 # itself has to happen after all of this file's own state is defined.
-# Moving these two calls down to sit right after that import (instead of
-# leaving them split apart, wherever they originally fell relative to
+# Moving this call down to sit right after that import (instead of
+# leaving it wherever it originally fell relative to
 # unrelated later constants like SELECTED_CHARACTER_SETTING_KEY/
 # PRODUCTION_ACTIVITIES/etc.) is a no-op behaviorally: starting a
 # background thread doesn't read or depend on anything defined after it,
-# and nothing between the old and new positions ever depended on either
+# and nothing between the old and new positions ever depended on the
 # watcher having already started. _START_BACKGROUND_WATCHERS itself is
 # unchanged (still decided once, up above, before any of this).
 if _START_BACKGROUND_WATCHERS:
-    start_alert_watcher()
-
-if _START_BACKGROUND_WATCHERS:
     start_character_data_watcher()
+    my_jobs.start_watching()
 
 if _START_BACKGROUND_WATCHERS:
-    # Same guard as the two watchers above: one process does this, and a
+    # Same guard as the watcher above: one process does this, and a
     # reloader parent that is about to be replaced does not. Shows the
     # cached answer immediately and only makes a request if a day has
     # passed -- see update_check.start_background_check.
     update_check.start_background_check()
+
+
+def _reusing_connections(wsgi_app):
+    """One request, a few database connections: see db.reuse_connections."""
+    def answer(environ, start_response):
+        with db.reuse_connections():
+            return wsgi_app(environ, start_response)
+    return answer
+
+
+app.wsgi_app = _reusing_connections(app.wsgi_app)
+
+
+@app.before_request
+def _refuse_impossible_numbers():
+    """
+    Turn away a form carrying "inf", "nan" or a number too long for the
+    database to hold. Python reads the first two as perfectly good floats,
+    so they pass every route's own "is it a number" check, and one of them
+    saved as a setting broke the Build Plan page every time it was opened
+    afterwards. Once, here, rather than in each of forty places. The
+    Settings page has its own check, which also says which box it was.
+    """
+    if request.path == "/settings":
+        return None
+    for value in request.form.values():
+        try:
+            number = float(value)
+        except ValueError:
+            continue
+        if not abs(number) < 2 ** 63:       # also false for nan
+            return f"{value[:40]!r} isn't a number this can use. Go back and change it.", 400
+    return None
+
+
+@app.errorhandler(500)
+def _something_went_wrong(_error):
+    """In place of Flask's bare "Internal Server Error". The log has the details."""
+    try:
+        return render_template("error.html", log_path=app_log.log_path()), 500
+    except Exception:
+        # Whatever broke the page is in something every page needs.
+        return f"Something went wrong. The details are in {app_log.log_path()}", 500
+
+
+@app.route("/favicon.ico")
+def favicon():
+    return send_from_directory(os.path.dirname(os.path.abspath(__file__)),
+                               "eve_trader.ico", max_age=86400)
+
+
+@app.template_filter("price")
+def _format_price(value):
+    """
+    An ISK price, with cents only where they mean something.
+
+    EVE keeps four significant figures in a price, so nothing at or above
+    1,000 has any cents to show and ".00" down a column of millions is
+    noise. A worked-out figure (a breakeven) can have them; at that size
+    they are rounding.
+    """
+    return f"{value:,.0f}" if abs(value) >= 1000 else f"{value:,.2f}"
+
+
+@app.template_filter("days")
+def _format_days(value, form="number"):
+    """
+    An estimate of days, for a person to read.
+
+    Past a year it only says so. These come from a share of what trades
+    (market_share.py), and "142105d" claims an accuracy the estimate does
+    not have; no EVE order stays up longer than 90 days anyway. Sort by the
+    number itself, not by this.
+    """
+    under, over = {"number": ("under 1", "over 365"),
+                   "short": ("<1d", ">1y"),
+                   "words": ("under a day", "over a year"),
+                   "about": ("under a day", "over a year")}[form]
+    if value < 1:
+        return under
+    if value > 365:
+        return over
+    whole = f"{value:.0f}"
+    return {"number": whole, "short": f"{whole}d", "about": f"~{whole}d",
+            "words": f"{whole} day{'' if whole == '1' else 's'}"}[form]
+
+
+@app.template_filter("how_long")
+def _format_how_long(seconds):
+    """
+    How long a job takes: "45 min", "4 h 10 min", "1 day 9 h". Two parts at
+    most, since nobody plans a three-day job by the minute.
+    """
+    minutes = round(seconds / 60)
+    if minutes < 60:
+        return f"{max(minutes, 1)} min"
+    if minutes < 24 * 60:
+        return f"{minutes // 60} h" + (f" {minutes % 60} min" if minutes % 60 else "")
+    days, hours = divmod(round(minutes / 60), 24)
+    return f"{days} day{'s' if days != 1 else ''}" + (f" {hours} h" if hours else "")
+
+
+@app.template_filter("short_station")
+def _short_station(name):
+    """ "Dodixie IX - Moon 20 - Federation Navy Assembly Plant" -> "Dodixie" """
+    return undercut_check.short_station_name(name)
 
 
 @app.context_processor
@@ -738,8 +986,20 @@ def _inject_app_version():
 
     update_state is read, never computed, here: the check runs in a
     background thread and a page render must never wait on the network.
+
+    The nav_* values are for the side menu, which is on every page too
+    (2026-12-22). Same rule for them: local reads only. The undercut
+    count in particular is whatever the last My Orders or Overview view
+    worked out, never a fresh check -- that is one ESI call per order.
     """
+    nav_characters, nav_selected, _name = _selected_character_context()
     return {
+        "nav_characters": nav_characters,
+        "nav_selected_character_id": nav_selected,
+        "nav_status": get_character_data_status(),
+        "nav_undercut": undercut_check.last_undercut_count(),
+        "nav_finished_jobs": my_jobs.how_many_finished(),
+        "in_app_window": app_window.is_open(),
         "app_version": app_identity.APP_VERSION,
         "update_state": update_check.state(),
         "update_download_url": update_check.RELEASES_PAGE_URL,
@@ -747,6 +1007,9 @@ def _inject_app_version():
 
 
 if __name__ == "__main__":
+    # Before anything below makes a request.
+    http_pool.install()
+
     # Reuses _START_BACKGROUND_WATCHERS (see its own big comment above) --
     # inside this `__name__ == "__main__"` block its `__name__ != "__main__"`
     # disjunct is always False, so what's left is exactly the "am I the one
@@ -756,27 +1019,66 @@ if __name__ == "__main__":
     # only if _DEBUG_MODE is ever flipped back to True for local
     # troubleshooting) would waste the first chunk of the ~4,500-request
     # budget on a process that's about to stop existing.
+    # BEFORE ANYTHING EXPENSIVE, and before any watcher starts: if this
+    # app is already running, show that window and stop. See
+    # find_running_instance for the six-instance day that earned this.
     if _START_BACKGROUND_WATCHERS:
+        _running = app_lifecycle.wait_for_turn(find_other_copy)
+        while _running:
+            if hand_over_to(_running):
+                sys.exit(0)
+            time.sleep(0.5)             # it is closing; this one takes over
+            _running = app_lifecycle.wait_for_turn(find_other_copy)
         start_sde_import_if_needed()
+        start_ore_import_if_needed()
+        start_times_import_if_needed()
     app_port = _select_app_port()
     app_url = f"http://{DEFAULT_APP_HOST}:{app_port}"
     print(f"EVE Trader listening at {app_url}", flush=True)
     # The address is printed FIRST and unconditionally, because it is the
-    # fallback for every way opening a browser can fail.
-    #
-    # In a background thread, and guarded by the same
-    # _START_BACKGROUND_WATCHERS check as everything else above:
-    # app.run() blocks for the life of the process, so this cannot run
-    # after it, and a reloader parent (only if _DEBUG_MODE is flipped back
-    # on for troubleshooting) must not open a second window of its own.
-    # daemon=True so a waiting poll can never keep the process alive after
-    # the server stops -- the same rule every other thread in this app
-    # follows, and the reason closing the window doesn't leave EveTrader
-    # sitting in Task Manager.
-    if _START_BACKGROUND_WATCHERS:
+    # fallback for every way opening a window or a browser can fail.
+
+    def _serve(**how):
+        app.run(host=DEFAULT_APP_HOST, port=app_port, debug=_DEBUG_MODE, **how)
+
+    def _use_browser():
+        # daemon=True so a waiting poll can never keep the process alive
+        # after the server stops -- the same rule every other thread in
+        # this app follows. (Closing the tab ends the process through
+        # watch_for_close; see app_lifecycle.)
         threading.Thread(
             target=open_browser_when_ready,
             args=(app_url, DEFAULT_APP_HOST, app_port),
             daemon=True,
         ).start()
-    app.run(host=DEFAULT_APP_HOST, port=app_port, debug=_DEBUG_MODE)
+        threading.Thread(
+            target=app_lifecycle.watch_for_close,
+            args=(_CHARACTER_DATA_LOCK,),
+            daemon=True,
+        ).start()
+
+    # A reloader (only if _DEBUG_MODE is flipped back on) restarts the
+    # process at will, which a window would not survive.
+    _browser_because = ("it is being debugged" if _DEBUG_MODE
+                        else f"{NO_BROWSER_ENV} is set" if os.getenv(NO_BROWSER_ENV)
+                        else app_window.why_not())
+    if _browser_because:
+        print(f"Using the browser: {_browser_because}.", flush=True)
+        if _START_BACKGROUND_WATCHERS:
+            _use_browser()
+        _serve()
+    else:
+        # The window has to have the main thread, so the server gets one of
+        # its own.
+        _server = threading.Thread(target=_serve, kwargs={"use_reloader": False},
+                                   daemon=True, name="server")
+        _server.start()
+        if not _wait_until_listening(DEFAULT_APP_HOST, app_port):
+            raise RuntimeError(f"EVE Trader couldn't start listening at {app_url}. "
+                               f"The log has the details: {app_log.log_path()}")
+        if app_window.run(app_url, _CHARACTER_DATA_LOCK):
+            print("EVE Trader is closing: its window was closed.", flush=True)
+            # Not sys.exit: see app_lifecycle.watch_for_close.
+            os._exit(0)
+        _use_browser()
+        _server.join()

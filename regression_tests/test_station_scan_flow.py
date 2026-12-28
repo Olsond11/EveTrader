@@ -13,7 +13,7 @@ Same reasoning as test_weekday_scan_flow.py for hitting the actual routes
 exactly what the browser's own JS depends on, so this exercises the same
 surface a real page load and Scan click would.
 """
-import sys, types, tempfile, time
+import os, subprocess, sys, types, tempfile, time
 
 import test_support
 test_support.install_stubs()
@@ -86,6 +86,21 @@ print("OK: GET /station-trading still renders after a completed/failed scan")
 resp4 = client.post("/station-trading/scan", data={"hub_name": "Jita"})
 assert resp4.get_json()["started"] is True
 print("OK: a second scan can be started immediately once the first reaches a terminal state")
+
+# --- 5. That second scan is still running as this file ends. It used to print
+# its error while Python was closing down, which kills the process (2026-12-28).
+# test_support waits for one now, whichever test left it.
+ends_early = """
+import test_support, threading, time
+def worker():
+    time.sleep(0.5)
+    print("got to the end", flush=True)
+threading.Thread(target=worker, daemon=True).start()
+"""
+left = subprocess.run([sys.executable, "-c", ends_early], cwd=os.path.dirname(os.path.abspath(__file__)),
+                      capture_output=True, text=True)
+assert left.returncode == 0 and "got to the end" in left.stdout, (left.returncode, left.stdout, left.stderr)
+print("OK: and a test that ends first waits for it")
 
 print()
 print("ALL STATION SCAN FLOW CASES PASSED")

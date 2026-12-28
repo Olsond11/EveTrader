@@ -33,6 +33,12 @@ import time
 
 import test_support
 test_support.install_stubs()
+# Case 6 drives the real get_order_statuses, which resolves station names
+# and system security for every order -- straight to ESI on a scratch
+# database that has neither cached. Caught by wrapping requests itself:
+# a socket-level scan sees nothing here, because the sandbox proxy
+# listens on loopback and every outbound call looks local.
+test_support.block_location_lookups()
 
 import db
 scratch = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -259,6 +265,81 @@ assert "under_breakeven" in src and ".sort(" in src, (
     "or the route leaves every other caller unsorted"
 )
 print("   get_order_statuses does the floating itself")
+
+print("=" * 72)
+print("6. ...and the list it sorts arrives in a FIXED order")
+print("=" * 72)
+
+# THE HALF CASE 5 COULD NOT SEE. A stable sort preserves the order it was
+# handed, which is a virtue only if that order is itself fixed. It was
+# not: get_order_statuses fans its lookups out across a thread pool, and
+# collecting them with as_completed returned whichever finished first, so
+# two orders that tie on under_breakeven swapped places between refreshes.
+# Case 5 asserts stability against a FIXED list and so could never notice.
+#
+# Found 2026-12-17 by a browser test that clicked the second row and got
+# the first -- on the page where the maintainer had just asked for a highlight so
+# he could keep his place. Rows that reshuffle under you are the same
+# complaint from the other end.
+#
+# Driven by making the SECOND order's lookup finish first, which is the
+# case completion order gets wrong.
+import undercut_check as uc_order
+
+conn = db.get_connection()
+# Priced WELL ABOVE its floor on purpose: an underwater order floats to
+# the top by design (case 5), so a fixture where one of the two is under
+# its breakeven would pass this case for the wrong reason -- the float,
+# not the collection order. Both rows have to TIE for the tie-break to be
+# what is under test.
+conn.execute("INSERT INTO character_orders (order_id, type_id, is_buy_order, price, "
+             "location_id, region_id, volume_remain, issued) VALUES (2, ?, 0, 5000.0, ?, "
+             "10000002, 5, '2026-10-02T00:00:00Z')", (MADE, JITA))
+conn.commit()
+conn.close()
+
+_real_book = uc_order.get_order_book_for_check
+
+
+def _slow_for_the_first_order(region_id, type_id):
+    # The order with the LOWER order_id resolves last.
+    time.sleep(0.25 if type_id == LISTED else 0.0)
+    return []
+
+
+uc_order.get_order_book_for_check = _slow_for_the_first_order
+try:
+    rows_checked = uc_order.get_order_statuses(max_workers=4)
+    ids = [s["order_id"] for s in rows_checked]
+finally:
+    uc_order.get_order_book_for_check = _real_book
+
+assert not any(s["under_breakeven"] for s in rows_checked), (
+    f"both rows must clear their floor for this case to test the tie-break, "
+    f"not the underwater float: {[(s['order_id'], s['under_breakeven']) for s in rows_checked]}"
+)
+assert ids == sorted(ids), (
+    f"rows came back as {ids}: the slower lookup has to keep its place. "
+    "Collected in completion order, this list is whatever the thread pool "
+    "happened to finish first, and the page reshuffles on every refresh."
+)
+print(f"   the slow row kept its place: {ids}")
+
+# AND THE ORDER THE POOL PRESERVES IS ITSELF GUARANTEED. A source check,
+# not a behavioural one, and deliberately so: sqlite returns rowid order
+# for this query today, so dropping the ORDER BY changes nothing that any
+# fixture here can observe -- I tried, and the revert passed. It is still
+# worth holding, because "no ORDER BY" is not an order: a different query
+# plan on that JOIN is free to hand back rows in another sequence, and
+# with the pool now preserving this one, it is what the page's row
+# stability ultimately rests on. Same reasoning as the getsource check
+# above, and the same honest limitation.
+assert "ORDER BY co.order_id" in src, (
+    "the orders query needs an explicit ORDER BY. Nothing in this file can "
+    "catch its absence today, which is exactly why it is asserted here rather "
+    "than left to a fixture that cannot see it."
+)
+print("   and the query it reads says so explicitly")
 
 print()
 print("ALL CASES PASSED")

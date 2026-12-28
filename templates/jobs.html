@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info, jobs_views with context %}
+{% block title %}Jobs{% endblock %}
+{% block page_class %}fill{% endblock %}
+{#
+   Every character's job slots, one login at a time (2026-12-24): what to
+   collect, what to start, what is running. my_jobs.by_character works it out.
+#}
+{% macro many(n, one) %}{{ "{:,}".format(n) }} {{ one }}{{ "s" if n != 1 }}{% endmacro %}
+{% block extra_style %}
+        .picker .line { display: flex; justify-content: space-between; gap: 10px; }
+        .picker .line > :last-child { flex: none; }
+        .picker .waits { color: var(--good); font-weight: 600; }
+        .login { min-height: 0; display: flex; flex-direction: column; }
+        .login[hidden] { display: none; }
+        .foot { flex: none; padding: 9px 12px; border-top: 1px solid var(--line); background: var(--panel-alt); color: var(--muted); font-size: 13px; }
+        .foot a, .list td a { color: var(--accent); }
+        .list td a:not(:hover) { text-decoration: none; }
+{% endblock %}
+{% block content %}
+        <div class="page-head">
+            <h1>Jobs {% call info("Jobs") %}
+The job slots of all your characters, one login at a time.
+            <br><br>
+            <strong>Collect</strong> is what has finished and is waiting for you in the game. A job you have just collected stays here for a few
+            minutes: EVE's list of jobs is refreshed about every five.
+            <br><br>
+            <strong>Start</strong> comes from your <a href="/plan">Build Plan</a>, spread over the slots you will have once you have collected. A job goes
+            to the best character for it who still has a slot, and the ones only some of them can do are given out first. A Tech 2 item is
+            here for whatever step it is ready for: copying, inventing, building the Tech 1 item it is made of when that is cheaper than buying
+            one, or building the thing itself.
+            <br><br>
+            <strong>To buy</strong> is what you still need for it. What you hold is shared out over the whole plan first, so two jobs never count on
+            the same materials.
+            <br><br>
+            How long a job takes is for an NPC station. A player structure can be quicker.
+            {% endcall %}</h1>
+            {{ jobs_views("now") }}
+        </div>
+
+        <div class="box" style="flex: 1">
+            <div class="stats">
+                <div class="stat"><small>To collect</small><strong{% if finished %} class="good"{% endif %}>{{ finished }}</strong></div>
+                <div class="stat"><small>Running</small><strong>{{ running }}</strong></div>
+                <div class="stat" title="Once you have collected what is finished."><small>Manufacturing slots free</small><strong>{{ characters | sum(attribute="manufacturing.free") }} <small>of {{ characters | sum(attribute="manufacturing.total") }}</small></strong></div>
+                <div class="stat" title="Once you have collected what is finished."><small>Science slots free</small><strong>{{ characters | sum(attribute="science.free") }} <small>of {{ characters | sum(attribute="science.total") }}</small></strong></div>
+                {% if next %}
+                <div class="stat"><small>Next to finish</small><strong><span data-ends="{{ next.ends.timestamp() }}">in {{ next.seconds_left | how_long }}</span> <small>{{ next.who }}, {{ next.name }}</small></strong></div>
+                {% endif %}
+            </div>
+            {% if not characters %}
+            <div class="empty"><p><strong>No characters yet.</strong></p><p>Log one in on the <a href="/characters">Characters</a> page.</p></div>
+            {% else %}
+            <div class="job">
+                <div class="picker"><div class="scroller" id="logins">
+                    {% for c in characters %}
+                    <button type="button" data-login="{{ c.id }}" data-waits="{{ 2 if c.collect else 1 if c.start else 0 }}">
+                        <span class="line"><span>{{ c.name }}</span>{% if c.collect %}<span class="waits">{{ c.collect | length }} to collect</span>{% endif %}</span>
+                        <small>
+                            {%- if c.start %}{{ c.start | sum(attribute="jobs") }} to start, {% endif %}{{ c.running | length }} running
+                            {%- if c.running and c.running[0].seconds_left > 0 %}, next <span data-ends="{{ c.running[0].ends.timestamp() }}">in {{ c.running[0].seconds_left | how_long }}</span>{% endif %}</small>
+                    </button>
+                    {% endfor %}
+                </div></div>
+                {% for c in characters %}
+                <div class="login" id="login-{{ c.id }}" hidden>
+                    <div class="scroller">
+                    {% if c.collect or c.start or c.running %}
+                    <table class="list">
+                        <thead><tr><th class="name">Item</th><th class="txt">Job</th><th>Jobs</th><th title="In each job. For research, how many levels.">Runs</th><th>Time</th><th class="txt">Where</th><th class="txt"></th></tr></thead>
+                        <tbody>
+                        {% if c.collect %}
+                        <tr class="band"><td colspan="7"><strong>Collect {{ c.collect | length }}</strong></td></tr>
+                        {% for j in c.collect | reverse %}
+                        <tr>
+                            <td class="name"><div><span title="{{ j.name }}">{{ j.name }}</span>{% if j.makes and j.makes != j.runs %} <span class="muted">&times;{{ "{:,}".format(j.makes) }}</span>{% endif %}</div></td>
+                            <td class="txt">{{ j.doing }}</td><td></td><td>{{ "{:,}".format(j.runs) }}</td>
+                            <td data-ends="{{ j.ends.timestamp() }}">{{ -j.seconds_left | how_long }} ago</td>
+                            <td class="txt muted" title="{{ j.place or "" }}">{{ (j.place | short_station) if j.place else "&mdash;" | safe }}</td><td></td>
+                        </tr>
+                        {% endfor %}
+                        {% endif %}
+                        {% if c.start %}
+                        <tr class="band"><td colspan="7"><strong>Start {{ c.start | sum(attribute="jobs") }}</strong> from your Build Plan</td></tr>
+                        {% for s in c.start %}
+                        <tr>
+                            {% set name = s.step.part.name if s.step.part else s.item.name %}
+                            <td class="name"><div><span title="{{ name }}{% if s.step.part %}, a part for {{ s.item.name }}{% endif %}"><a href="/plan?added={{ s.item.id }}">{{ name }}</a>{% if s.step.part %} <span class="muted">for {{ s.item.name }}</span>{% endif %}</span></div></td>
+                            <td class="txt">{{ s.doing }}{% if s.activity_id == 8 %} <span class="muted"{% if s.decryptor %} title="One on every attempt."{% endif %}>{{ "with " ~ s.decryptor if s.decryptor else "with no decryptor" }}</span>{% endif %}</td>
+                            <td>{{ s.jobs }}</td><td>{{ "{:,}".format(s.runs) }}</td>
+                            <td>{% if s.seconds is none %}<span class="muted" title="The app doesn't have EVE's time for this blueprint yet. It asks for it when it starts.">&mdash;</span>{% else %}{{ s.seconds | how_long }}{% endif %}</td>
+                            <td class="txt muted" title="{{ places.get(s.item.effective_location_id, "") }}">{{ places.get(s.item.effective_location_id, "") | short_station }}</td>
+                            <td class="txt">{% if s.step.to_buy_count %}{% set key = "buy-%s-%s"|format(c.id, loop.index) %}<script type="application/json" id="{{ key }}">{{ s.step.materials | tojson }}</script>
+                                <button type="button" class="action-btn" onclick="copyShoppingList('{{ key }}', this, 'plan')"
+                                        title="{% for m in s.step.materials if m.to_buy %}{{ "{:,}".format(m.to_buy) }} {{ m.name }}{% if not loop.last %}, {% endif %}{% endfor %}. Copies them, for all of its {{ s.doing | lower }} jobs, ready to paste into EVE's Multibuy.">Copy {{ many(s.step.to_buy_count, "material") }} to buy</button>
+                                {%- elif s.step.materials | length > s.step.waits_for | length %}<span class="muted">{{ "you have the rest" if s.step.waits_for else "you have it all" }}</span>{% endif %}</td>
+                        </tr>
+                        {% endfor %}
+                        {% endif %}
+                        {% if c.running %}
+                        <tr class="band"><td colspan="7"><strong>Running {{ c.running | length }}</strong></td></tr>
+                        {% for j in c.running %}
+                        <tr>
+                            <td class="name"><div><span title="{{ j.name }}">{{ j.name }}</span>{% if j.makes and j.makes != j.runs %} <span class="muted">&times;{{ "{:,}".format(j.makes) }}</span>{% endif %}</div></td>
+                            <td class="txt">{{ j.doing }}</td><td></td><td>{{ "{:,}".format(j.runs) }}</td>
+                            {% if j.seconds_left > 0 %}<td data-ends="{{ j.ends.timestamp() }}">in {{ j.seconds_left | how_long }}</td>{% else %}<td class="muted" title="EVE has it on hold: the structure it is in is offline.">paused</td>{% endif %}
+                            <td class="txt muted" title="{{ j.place or "" }}">{{ (j.place | short_station) if j.place else "&mdash;" | safe }}</td><td></td>
+                        </tr>
+                        {% endfor %}
+                        {% endif %}
+                        </tbody>
+                    </table>
+                    {% else %}
+                    <div class="empty"><p><strong>Nothing is running on {{ c.name }}.</strong></p>
+                        <p>And nothing on your Build Plan is ready to start here.</p></div>
+                    {% endif %}
+                    </div>
+                    {% set spare = c.manufacturing.spare + c.science.spare %}
+                    <div class="foot">
+                        {%- if spare %}{{ "After that " if c.collect or c.start }}{% if c.manufacturing.spare %}{{ many(c.manufacturing.spare, "manufacturing slot") }}{% endif %}
+                        {%- if c.manufacturing.spare and c.science.spare %} and {% endif %}{% if c.science.spare %}{{ many(c.science.spare, "science slot") }}{% endif %}
+                        {{ "is" if spare == 1 else "are" }} still free. What to start has ideas:
+                        {% if c.manufacturing.spare %}<a href="/production?activity=start">build</a>{{ "," if c.science.spare else " or" }} <a href="/production?activity=start&amp;side=parts" title="What your own builds use, that you could make instead of buying.">make parts</a>{% endif %}{% if c.manufacturing.spare and c.science.spare %} or {% endif %}{% if c.science.spare %}<a href="/production?activity=start&amp;side=invent">invent</a>{% endif %}.
+                        {%- else %}{{ "After that every" if c.collect or c.start else "Every" }} slot {{ c.name }} has is in use.{% endif %}
+                        {% if no_slot %}<br>{{ many(no_slot, "job") }} on your Build Plan could start too, but no character who can run {{ "them" if no_slot != 1 else "it" }} has a slot left.{% endif %}
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+            {% endif %}
+        </div>
+{% endblock %}
+{% block extra_scripts %}
+<script>
+    // The character that is open: the one he had, or the first with something
+    // to do.
+    (function () {
+        const KEY = 'jobsLogin';
+        const logins = Array.from(document.querySelectorAll('#logins button'));
+        if (!logins.length) { return; }
+        function open(one) {
+            logins.forEach(function (b) {
+                b.classList.toggle('active', b === one);
+                document.getElementById('login-' + b.dataset.login).hidden = b !== one;
+            });
+        }
+        let kept = null;
+        try { kept = sessionStorage.getItem(KEY); } catch (e) { /* not kept */ }
+        const busiest = logins.reduce((a, b) => (+b.dataset.waits > +a.dataset.waits ? b : a));
+        open(logins.find((b) => b.dataset.login === kept) || busiest);
+        logins.forEach((b) => b.addEventListener('click', function () {
+            open(b);
+            try { sessionStorage.setItem(KEY, b.dataset.login); } catch (e) { /* not kept */ }
+        }));
+    })();
+
+    // The times count on while the page is open, and point at one for the
+    // time on his own clock. When a job ends the page is shown again, with it
+    // among the ones to collect.
+    (function () {
+        const cells = Array.from(document.querySelectorAll('[data-ends]'));
+        const said = { weekday: 'short', hour: 'numeric', minute: '2-digit' };
+        cells.forEach(function (cell) {
+            const ends = new Date(cell.dataset.ends * 1000);
+            const far = Math.abs(ends - Date.now()) > 6 * 86400000;
+            cell.title = (ends > Date.now() ? 'Ends ' : 'Ended ') + ends.toLocaleString([], far ? { month: 'short', day: 'numeric', ...said } : said);
+        });
+        const running = cells.filter((cell) => cell.dataset.ends * 1000 > Date.now());
+        setInterval(function () {
+            cells.forEach(function (cell) {
+                const left = cell.dataset.ends - Date.now() / 1000;
+                cell.textContent = left > 0 ? 'in ' + howLong(left) : howLong(-left) + ' ago';
+            });
+            if (running.some((cell) => cell.dataset.ends * 1000 <= Date.now())) { window.location.reload(); }
+        }, 20000);
+    })();
+</script>
+{% endblock %}

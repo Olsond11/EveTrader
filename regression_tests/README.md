@@ -87,7 +87,7 @@ explainable:
   *margin* cell -- whose perfectly correct 10x scaling then looked like a
   Sell price that refused to hold still. **The app was right the whole
   time.** Fixed by giving the cell a `cell-sell-price` class in
-  `production.html`, alongside the `cell-build-cost`/`cell-margin`/
+  the template, alongside the `cell-build-cost`/`cell-margin`/
   `cell-margin-pct` classes already there, and locating by that. That row
   has 11 cells and five conditional blocks, so a positional index there was
   always going to drift again.

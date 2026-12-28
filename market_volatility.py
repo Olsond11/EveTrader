@@ -110,6 +110,30 @@ def resolve_candidate_items():
     return result
 
 
+# A day whose average is this many times over or under what the item usually
+# goes for was somebody giving one away, or mistyping. See _real_prices.
+NOT_A_PRICE = 10
+
+
+def _real_prices(history):
+    """
+    The history without the days that were not a price.
+
+    Half the things this screen looks at sell one or two a day, so a single
+    SKIN handed to a friend for 0.01 ISK IS that day's average, and the next
+    ordinary sale was a rise of ten million percent. On the maintainer's own database
+    the whole list was those (2026-12-23): the top row read
+    60,050,000,000%. Measured against the middle of the item's own averages,
+    which one odd day can't move.
+    """
+    prices = [h["average"] for h in history if h["average"]]
+    if not prices:
+        return []
+    usual = statistics.median(prices)
+    return [h for h in history if h["average"]
+            and usual / NOT_A_PRICE <= h["average"] <= usual * NOT_A_PRICE]
+
+
 def _max_7day_move_pct(history):
     """
     Largest absolute % change between any two average-price points 7 rows
@@ -173,24 +197,24 @@ def _score_candidate(candidate, upcoming_event_keys):
         except Exception:
             continue  # ESI hiccup for this hub -- try the next one
 
-        usable_rows = sum(1 for h in history if h["average"] is not None)
+        history = _real_prices(history)
+        usable_rows = len(history)
         if usable_rows < MIN_HISTORY_ROWS:
             continue
 
         max_move = _max_7day_move_pct(history)
         if best is None or max_move > best["max_7d_move_pct"]:
-            volumes = [h["volume"] or 0 for h in history]
-            orders = [h["order_count"] or 0 for h in history]
-            recent = history[-RECENT_VOLATILITY_WINDOW_DAYS:]
-            recent_volumes = [h["volume"] or 0 for h in recent] or volumes
+            recent = market_history.peek_history(
+                region_id, candidate["type_id"], days=RECENT_VOLATILITY_WINDOW_DAYS)
             best = {
                 "type_id": candidate["type_id"],
                 "name": candidate["name"],
                 "hub": hub_name,
                 "max_7d_move_pct": max_move,
                 "recent_volatility_pct": _recent_volatility_pct(history),
-                "avg_daily_volume": sum(recent_volumes) / len(recent_volumes) if recent_volumes else 0.0,
-                "avg_daily_orders": sum(orders[-RECENT_VOLATILITY_WINDOW_DAYS:]) / len(orders[-RECENT_VOLATILITY_WINDOW_DAYS:]) if orders else 0.0,
+                "avg_daily_volume": market_history.per_day(recent, RECENT_VOLATILITY_WINDOW_DAYS) or 0.0,
+                "avg_daily_orders": market_history.per_day(
+                    recent, RECENT_VOLATILITY_WINDOW_DAYS, "order_count") or 0.0,
                 "latest_average": history[-1]["average"],
                 "days_of_history": usable_rows,
             }

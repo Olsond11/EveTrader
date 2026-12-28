@@ -42,8 +42,13 @@ puts a script's own directory at sys.path[0]):
     import db, app, ...             # etc. -- AFTER install_stubs()
 """
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
+import threading
+import time
 import types
 
 # These scripts live one directory below the project root (in
@@ -59,6 +64,38 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+# A data folder of its own for every script, thrown away afterwards
+# (2026-12-23). new_scratch_db only moves the database. The JSON caches and
+# the log stayed in the real one, so running the suite on the maintainer's PC, which
+# publish.py does, could leave his app with a test's made-up EVE prices for
+# a day and an empty download cache. Here rather than in run_all.py, so a
+# script run by itself is covered too. db.py reads this once, when it is
+# imported, and every script imports this module before that.
+assert "db" not in sys.modules, "import test_support before anything of the app's"
+_DATA_HOME = tempfile.mkdtemp(prefix="eve_trader_test_")
+os.environ["APPDATA"] = _DATA_HOME
+# Nor may one ever make a backup among his (backups.py): a test's data would
+# push the real ones out.
+os.environ["EVE_TRADER_BACKUPS"] = os.path.join(_DATA_HOME, "backups")
+atexit.register(shutil.rmtree, _DATA_HOME, ignore_errors=True)
+
+
+def _let_it_finish():
+    """
+    Wait for a scan or a refresh the test left running. One that prints
+    while Python is closing down kills the process ("Fatal Python error:
+    _enter_buffered_busy"), so test_station_scan_flow passed every check and
+    still failed, now and then (2026-12-28). The app leaves by os._exit,
+    which skips all that.
+    """
+    deadline = time.monotonic() + 10
+    for thread in threading.enumerate():
+        if "(worker)" in thread.name or thread.name == "character-data-refresh":
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+
+atexit.register(_let_it_finish)         # after the line above, so it runs before it
+
 
 def install_stubs():
     """
@@ -69,6 +106,9 @@ def install_stubs():
     none of that runs in a test. Idempotent (checks sys.modules first) so
     it's harmless to call from multiple imports in the same process.
     """
+    # Not a stub on check_now: test_update_check would end up testing the stub.
+    os.environ.setdefault("EVE_TRADER_NO_UPDATE_CHECK", "1")
+
     if "dotenv" not in sys.modules:
         dotenv_mod = types.ModuleType("dotenv")
         dotenv_mod.load_dotenv = lambda *a, **k: None
@@ -98,7 +138,50 @@ def install_stubs():
 
         aiohttp_mod.ClientTimeout = FakeClientTimeout
         aiohttp_mod.ClientSession = FakeClientSession
+        # The family tree of the real ones, which is what catching them
+        # depends on: a bad status and a dropped connection are both a
+        # ClientError, and only one of them is worth asking again about.
+        aiohttp_mod.ClientError = type("ClientError", (Exception,), {})
+        aiohttp_mod.ClientResponseError = type("ClientResponseError", (aiohttp_mod.ClientError,), {})
+        aiohttp_mod.ClientConnectionError = type("ClientConnectionError", (aiohttp_mod.ClientError,), {})
         sys.modules["aiohttp"] = aiohttp_mod
+
+
+def block_item_names(names=None):
+    """
+    Stop ESI's /universe/names/ being asked to name items.
+
+    THE SUITE MUST NOT TOUCH THE NETWORK. Reached from anything that
+    reads about an item the local table has never held -- which, since
+    2026-12-17, includes ranking a loyalty store: a brand-new store's
+    items exist in no asset list and no order, so lp_store names the ones
+    it does not know (see _name_unnamed_items).
+
+    That change immediately put test_lp_store.py on the network. It still
+    PASSED, because a failed names call is swallowed on purpose -- names
+    are cosmetic and the ranking is not -- which is exactly how
+    test_corp_hangar_blueprints hid the same fault for weeks.
+
+    `names` is an optional {type_id: name} fixture; anything not in it
+    comes back as "item <id>", which is enough for a test that only needs
+    the call not to go out. Patches esi_client's own attribute, which is
+    what lp_store calls through.
+
+    NOT part of install_stubs, deliberately: test_item_name_batch_bisect
+    tests fetch_item_names ITSELF, and a stub applied to every test would
+    leave it asserting nothing while looking green.
+    """
+    import esi_client
+
+    fixture = dict(names or {})
+
+    def fake_fetch_item_names(type_ids):
+        return [{"id": int(t), "category": "inventory_type",
+                 "name": fixture.get(int(t), f"item {int(t)}")}
+                for t in type_ids]
+
+    esi_client.fetch_item_names = fake_fetch_item_names
+    return fake_fetch_item_names
 
 
 def block_location_lookups(name_prefix="Test Station"):

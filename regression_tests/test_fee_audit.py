@@ -247,7 +247,7 @@ assert abs(venue["rate"] - 0.008) < 1e-12, (
     f"{venue['rate']:.4%}. If this came back 0.3% the surcharge is missing; if it came back near "
     f"1.5% the skill rate is still being applied, which is the bug."
 )
-assert venue["source"] == "venue" and venue["owner_rate"] == 0.003
+assert venue["source"] == "typed" and venue["owner_rate"] == 0.003
 assert venue["rate"] < skill_rate["rate"], (
     "the whole point is that the structure is CHEAPER than his NPC rate -- if it weren't, nothing "
     "would have been hidden"
@@ -291,7 +291,7 @@ assert abs(venue_broker - 0.008) < 1e-9, (
 assert abs(npc_tax - venue_tax) < 1e-12, (
     "sales tax is the same everywhere -- only the broker half is venue-dependent"
 )
-assert venue_source == "venue"
+assert venue_source == "typed"
 assert venue_combined < npc_combined
 print(f"   listing at Jita costs {npc_combined:.3%} of revenue; at the structure "
       f"{venue_combined:.3%}, and tax is {npc_tax:.3%} either way")

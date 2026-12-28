@@ -64,7 +64,7 @@ print("get_invention_amortization -- no override (baseline)")
 print("=" * 70)
 baseline = ic.get_invention_amortization(200, "Jita", JITA_SYSTEM, hub_caches=hub_caches_dict)
 assert baseline["invention_install_cost_is_override"] is False
-expected_install = 1 * 1 * 5000.0 * (0.02 + 0.0025 + 0.04)
+expected_install = 1 * 0.02 * 10 * 1000.0 * (0.02 + 0.0025 + 0.04)   # 2% of what the T2 item is made of
 assert abs(baseline["install_cost_per_attempt"] - expected_install) < 0.01, baseline
 print("OK:", baseline["install_cost_per_attempt"], "~=", expected_install)
 

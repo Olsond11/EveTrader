@@ -1,0 +1,244 @@
+{#
+   Opportunities: every owned blueprint, ranked by what building it earns.
+
+   ONE TABLE with a heading row per group (2026-12-23). It was a table per
+   group, each with its own column widths, under a page of explanation, and
+   the margins were off the right-hand edge of the screen.
+#}
+{% from "_macros.html" import info, rates_from with context %}
+{% from "_production_macros.html" import blueprints_select, earns_a_day, earns_a_day_title, high_price_tag, hub_select, overpriced_tag, pays_back, prices_from, prices_needed, shopping_list_pane, short_tag, sold_per_day, parts_tag, parts_rule, to_get_title with context %}
+
+{# Where the blueprint is, only when that tells the rows apart. #}
+{% set many_places = (opportunities or []) | rejectattr("to_get") | map(attribute="location_names_display") | unique | list | length > 1 %}
+{# Blueprints he doesn't have, among his own or by themselves. #}
+{% set others = blueprints_shown | default("mine") != "mine" %}
+{% set only_others = blueprints_shown | default("mine") == "others" %}
+{% set columns = 11 + (1 if many_places else 0) + (1 if others else 0) - (3 if only_others else 0) %}
+{% if shopping_list %}{{ shopping_list_pane(shopping_list, "build") }}{% endif %}
+
+<div class="pane" id="view-table"{% if shopping_list %} hidden{% endif %}>
+    <div class="bar">
+        <form method="get" action="/production" id="production-form">
+            <input type="hidden" name="activity" value="opportunities">
+            <label>Rank by
+                <select name="opp_sort" id="opp_sort" onchange="this.form.submit()">
+                    <option value="net_margin_pct" {{ "selected" if opp_sort == "net_margin_pct" else "" }}>Margin %</option>
+                    <option value="net_margin" {{ "selected" if opp_sort == "net_margin" else "" }}>Margin in ISK</option>
+                    <option value="profit_per_day" {{ "selected" if opp_sort == "profit_per_day" else "" }}>Profit per day</option>
+                    {% if others %}<option value="payback" {{ "selected" if opp_sort == "payback" else "" }}>Paid back soonest</option>{% endif %}
+                </select>
+            </label>
+            <label>Show
+                <select name="opp_limit" id="opp_limit" onchange="this.form.submit()">
+                    {% for lim in ["10", "25", "50", "all"] %}
+                    <option value="{{ lim }}" {{ "selected" if opp_limit == lim else "" }}>{{ "Top " ~ lim if lim != "all" else "All" }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+            {{ blueprints_select(blueprints_shown | default("mine")) }}
+            {{ hub_select(hub_names, selected_hub) }}
+        </form>
+        <input type="search" class="find" id="find-item" placeholder="Find an item" aria-label="Find an item in this list">
+        {% if shopping_list %}<button type="button" class="btn" data-view="view-list">Shopping list &rarr;</button>{% endif %}
+        {% if not cache_cold %}<span class="push">{{ prices_from(selected_hub, hub_cache_status) }}</span>{% endif %}
+        {% call info("Opportunities") %}
+Every blueprint you own, ranked by what one run of it would earn at {{ selected_hub }}. Next to Show you can pick
+        <strong>All blueprints</strong>, to have the ones you don't have too, or <strong>Not mine</strong>, for only those.
+        {% if others %}
+        <br><br>
+        <strong>One you don't have</strong> is shown when it would make money and somebody is selling it in the region of a trade hub. It counts as an
+        original researched to ME 10; a new one isn't, and makes less until then. The materials are at today's prices, also what you have
+        already. A Tech 2 item has no original to buy: the price is that of the Tech 1 blueprint you'd invent it from, and the build cost
+        has the invention in it. What you could invent already is on Potential inventions.
+        <br><br>
+        <strong>Paid back in</strong> is how long until the blueprint and its research have earned their price, at what sells in a day and is usually
+        yours, or at what one job at a time can make if that is less. It doesn't count how long the research takes.
+        {% endif %}
+        <br><br>
+        <strong>Margin</strong> is what you keep: the sale, less {{ "%.2f"|format(sell_fees.tax * 100) }}% sales tax and
+        {{ "%.2f"|format(sell_fees.broker * 100) }}% broker fee, and what repricing your order usually costs you, less the build cost.
+        {{ rates_from(sell_fees.source) }}
+        It assumes you list the item in a sell order. Point at a margin to see it before fees.
+        <br><br>
+        <strong>Sells for</strong> is the lowest sell order at {{ selected_hub }}. When that asks over 10% more than people have paid on the
+        last few days any were sold, what they paid counts instead, and the row says <strong>overpriced</strong>. <strong>Price is high</strong> means it sells
+        for 30% or more above its normal price of the last three months. Nothing is counted differently for that.
+        <br><br>
+        <strong>What sells comes first.</strong> Rows are grouped by whether the item sells at all, and ranked inside each
+        group. Slow items are never hidden, they are lower down.
+        <br><br>
+        <strong>ISK/day</strong> is what an item would earn you in a day if you always had it up for sale: the margin on one,
+        times the part of the day's sales your own orders usually get. Rank by it to see a thin margin that sells all day above
+        a 300% one that sells twice a month. It is what the market would take, not how many you have the job slots to build.
+        <br><br>
+        <strong>Build cost</strong> is the materials at what you paid for them, or at today's price for what you'd have to buy,
+        plus the job's install cost. A blueprint you invented also carries its share of what inventing it costs.
+        Changing <strong>Runs</strong> multiplies the figures on that row as a quick guide. It doesn't change the order, and the
+        shopping list works out the exact amounts.
+        <br><br>
+        {{ parts_rule("the row") }}
+        <br><br>
+        Copies of the same blueprint at the same ME are one row, with their runs added up. A different ME is a different row,
+        because it costs a different amount.
+        <br><br>
+        A blueprint is left out only when it can't be priced: no sell orders for the item at {{ selected_hub }}, or no price for
+        one of its materials. A material nobody is selling there now counts at what people have lately paid for it, and the row
+        says <strong>short</strong>.
+        {% endcall %}
+    </div>
+
+    {% if cache_cold %}
+    {{ prices_needed("Ranking your blueprints needs to know what everything sells for.", hub_cache_status) }}
+    {% elif opportunities %}
+    <form method="post" action="/production/shopping_list" id="shopping-list-form" class="pane">
+        <input type="hidden" name="hub" value="{{ selected_hub }}">
+        <input type="hidden" name="opp_sort" value="{{ opp_sort }}">
+        <input type="hidden" name="opp_limit" value="{{ opp_limit }}">
+        <div class="scroller">
+            {# data-sell-fee-rate is read by recalcOpportunityRow, so the margins
+               follow Runs. On the table rather than each row: it is the selling
+               character's, the same for every blueprint. #}
+            <table class="list{{ " others-in" if others }}" data-sell-fee-rate="{{ sell_fees.rate }}">
+                <thead>
+                    <tr>
+                        {% if not only_others %}<th><span class="sr-only">Pick</span></th>{% endif %}
+                        <th class="txt name">Item</th>
+                        <th class="txt"{% if others %} title="For one you don't have, what it costs. T1 is what the Tech 1 blueprint costs that you'd invent it from. Click it to open it in EVE's market window."{% endif %}>Blueprint</th>
+                        {% if many_places %}<th class="txt where spare">Where</th>{% endif %}
+                        {% if not only_others %}
+                        <th title="Runs left on every copy you own of this blueprint at this ME, added up. A dash is an original, which never runs out." class="low">Runs left</th>
+                        <th title="How many runs to put on the shopping list. The figures on the row follow it.">Runs</th>
+                        {% endif %}
+                        <th title="Materials and install cost for that many runs.">Build cost</th>
+                        <th class="spare{{ " mixed" if others and not only_others }}" title="The lowest sell order at {{ selected_hub }}, for one unit, or what people have really been paying if that is a good deal less.">Sells for</th>
+                        <th title="What you keep after fees and repricing, for everything those runs make.">Margin</th>
+                        <th class="low">%</th>
+                        <th title="How many sell in a day across this hub's region, over the last 30 days. Not a promise you would get all of them.">Sold/day</th>
+                        <th title="What it would earn you in a day if you always had it up for sale: the margin on one, times how many of the day's sales are usually yours.">ISK/day</th>
+                        {% if others %}<th title="How long until the blueprint and its research have earned their price.">Paid back in</th>{% endif %}
+                    </tr>
+                </thead>
+                <tbody>
+                {# SELLABILITY BANDS (the maintainer, 2026-12-11). Rows arrive already in
+                   band-then-measure order (see _render_production_opportunities),
+                   so this walks opportunity_band_counts rather than deciding an
+                   order of its own.
+
+                   DEGRADES TO NO HEADINGS when band data is absent. Without that
+                   there would be no bands to walk and every row would vanish. #}
+                {% set _bands = opportunity_band_counts if opportunity_band_counts else [(none, opportunities | length)] %}
+                {% for band, band_total in _bands %}
+                {# band_rows, NOT opportunities: the whole list here would show every
+                   row under every heading. #}
+                {% set band_rows = (opportunities | selectattr("sellability", "equalto", band) | list) if band else opportunities %}
+                {% if band_rows %}
+                {% if band %}
+                <tr class="band">
+                    <td colspan="{{ columns }}">
+                        {# "10 of 226": Show is limiting it, and the heading says so. #}
+                        {% set how_many = band_rows | length if band_rows | length == band_total else band_rows | length ~ " of " ~ band_total %}
+                        {% if band == "sells" %}
+                        <strong>Sells <small>{{ how_many }}</small></strong> sold in this hub's region in the last 30 days
+                        {% elif band == "not checked" %}
+                        <strong>Not checked <small>{{ how_many }}</small></strong> nobody has looked up whether these sell, so they are not ruled out
+                        {# formaction, not a form of its own: this sits inside the shopping
+                           list's form and needs its hub, sort and limit, which is what the
+                           route has to be told. #}
+                        <button type="submit" class="action-btn" formaction="/production/opportunities/fetch_history" formnovalidate
+                                title="Asks EVE for 30 days of sales for the items shown here, then groups them again. It answers about 100 a minute.">Look up their sales{% if band_rows | length > 50 %} (about {{ (band_rows | length / 100) | round(0, "ceil") | int }} min){% endif %}</button>
+                        {% elif band == "no recorded sales" %}
+                        <strong>No recorded sales <small>{{ how_many }}</small></strong> nothing traded in the last 30 days, so a margin here is only on paper
+                        {% else %}
+                        {# A band this page doesn't know yet: show it rather than lose its rows. #}
+                        <strong>{{ band }} <small>{{ how_many }}</small></strong>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endif %}
+                {% for o in band_rows %}
+                {# Back from making a list: what was ticked is still ticked. #}
+                {% set picked = (shopping_list.blueprints | selectattr("item_id", "equalto", o.item_id) | first) if shopping_list else none %}
+                <tr {% if not o.to_get %}data-build-cost-per-run="{{ o.build_cost }}" data-sell-price="{{ o.sell_price }}"
+                    data-units-per-run="{{ o.units_per_run }}" data-repricing-per-run="{{ o.repricing }}"{% endif %}{% if o.all_copies_in_use %} class="muted"{% endif %}>
+                    {% if o.to_get %}{% if not only_others %}<td></td>{% endif %}
+                    {% else %}<td><input type="checkbox" name="item_id" value="{{ o.item_id }}" aria-label="Put {{ o.product_name }} on the shopping list"
+                               {{ "disabled" if o.all_copies_in_use else "" }}{{ " checked" if picked else "" }}
+                               {% if o.all_copies_in_use %}title="Every copy of this blueprint is installed in a job right now."{% endif %}></td>{% endif %}
+                    <td class="txt name" title="{{ o.blueprint_name }}"><div><span>
+                        {%- if o.to_get %}<a class="plain" title="See it on Manufacture, for any number of runs and any ME" href="/production?activity=manufacturing&amp;hub={{ selected_hub }}&amp;blueprint_item_id={{ o.item_id }}">{{ o.product_name }}</a>{% else %}{{ o.product_name }}{% endif %}
+                        {%- if o.units_per_run and o.units_per_run != 1 %} <span class="muted" title="One run makes this many. The margin is for the whole run.">&times;{{ "{:,}".format(o.units_per_run) }}</span>{% endif %}</span>
+                        {%- if o.to_get and o.to_get.copies and not o.to_get.invents %} <span class="tag" title="You have copies of it, and no original.">copies only</span>{% endif %}
+                        {%- if not o.skill_gate.meets_requirements and o.others_can %} <span class="tag" title="The character you have picked can't make this yet. {{ o.others_can | join(" and ") }} can.">{{ o.others_can[0] }} can</span>
+                        {%- elif not o.skill_gate.meets_requirements %} <span class="tag bad" title="{% for m in o.skill_gate.missing %}{{ m.name }} (need {{ m.required_level }}, have {{ m.trained_level }}){% if not loop.last %}, {% endif %}{% endfor %}">Missing skill</span>{% endif %}
+                        {# Owned but busy. The row stays, because the opportunity is real,
+                           but it can't claim to be startable right now. #}
+                        {%- if o.in_use_copies %} <span class="tag" title="A blueprint in a job is locked until that job is delivered{% if o.in_use_until %}: first free {{ o.in_use_until[:16] | replace("T", " ") }}{% endif %}.">{{ "in a job" if o.all_copies_in_use else o.in_use_copies ~ " in a job" }}</span>{% endif %}
+                        {%- if o.thin_order_book %} <span class="tag" title="Fewer than 2 orders, or under 500k ISK of them, on the better side of the market here. The price could be anybody's guess.">thin book</span>{% endif %}{{ overpriced_tag(o.asking_price, o.sell_price, selected_hub) }}{{ high_price_tag(o, o.sell_price, "a run") }}{% if not o.to_get %}{{ parts_tag(o, selected_hub) }}{% endif %}{{ short_tag(o, selected_hub) }}</div></td>
+                    {% if o.to_get %}
+                    <td class="txt"><button type="button" class="action-btn" title="{{ to_get_title(o.to_get) }}" onclick="openInGame({{ o.to_get.type_id }}, this)">{{ "T1 " if o.to_get.invents }}{{ o.to_get.price.price | price }}</button>{% if o.to_get.price.hub != selected_hub %} <span class="muted">{{ o.to_get.price.hub }}</span>{% endif %}</td>
+                    {% if many_places %}<td class="where spare"></td>{% endif %}
+                    {% if not only_others %}<td class="low"></td><td></td>{% endif %}
+                    {% else %}
+                    <td class="txt muted" title="{{ o.location_names_display }}">{{ "BPO" if o.is_bpo else "BPC" }}{% if o.combined_copies > 1 %} &times;{{ o.combined_copies }}{% endif %}, ME {{ o.material_efficiency }}</td>
+                    {% if many_places %}<td class="txt muted where spare" title="{{ o.location_names_display }}">{{ o.location_names | map("short_station") | unique | join(", ") }}</td>{% endif %}
+                    <td class="low">{{ "&mdash;"|safe if o.is_bpo else (o.runs_available if o.runs_available is not none else "Unlimited") }}</td>
+                    {# NO max= HERE, deliberately (the maintainer, 2026-10-05: "I get an error
+                       saying 'Value must be less than or equal to 100'. I will be
+                       doing builds in the thousands"). Asking for more runs than there
+                       are copies for is a fair question about buying more copies, and
+                       the list says so when it happens. #}
+                    <td><input type="number" name="runs_{{ o.item_id }}" value="{{ picked.runs if picked else 1 }}" min="1" step="1"
+                               aria-label="Runs of {{ o.product_name }}" oninput="recalcOpportunityRow(this)"></td>
+                    {% endif %}
+                    <td class="cell-build-cost"{% if o.is_invented %} title="{{ o.invention_cost | price }} of each run is its share of inventing the blueprint."{% endif %}><span class="value">{{ o.build_cost | price }}</span></td>
+                    <td class="cell-sell-price spare{{ " mixed" if others and not only_others }}">{{ o.sell_price | price }}</td>
+                    <td class="cell-margin" title="{{ o.margin | price }} before fees"><span class="value {{ 'good' if o.net_margin >= 0 else 'bad' }}">{{ o.net_margin | price }}</span></td>
+                    <td class="cell-margin-pct low" title="{{ "{:+.1f}".format(o.margin_pct) }}% before fees"><span class="value {{ 'good' if o.net_margin_pct >= 0 else 'bad' }}">{{ "{:+.1f}".format(o.net_margin_pct) }}%</span></td>
+                    <td>{{ sold_per_day(o) }}</td>
+                    <td title="{{ earns_a_day_title(o) }}">{{ earns_a_day(o) }}</td>
+                    {% if others %}<td>{% if o.to_get %}{{ pays_back(o, "short") }}{% endif %}</td>{% endif %}
+                </tr>
+                {% endfor %}
+                {% endif %}
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% if others_left_out %}{% set out = others_left_out %}
+        <p class="left-out">Not shown, of what you have no blueprint for: {{ "{:,}".format(out.loses) }} you would lose money on; {{ "{:,}".format(out.not_sold) }} <span title="Not in the regions of the trade hubs. Most of these come from LP stores, contracts or loot. The LP store tab ranks what a store has.">whose blueprint isn't for sale</span>
+            {%- if out.no_price %}; {{ "{:,}".format(out.no_price) }} with a material that has no price{% endif %}.</p>
+        {% endif %}
+        {% if not only_others %}
+        <div class="bar actions">
+            <span id="picked-count" class="muted">Tick the ones to build</span>
+            <label title="Prices the list at both hubs, so you can see which is cheaper.">Compare with
+                <select name="compare_hub" id="compare_hub">
+                    <option value="">no other hub</option>
+                    {% for h in hub_names %}
+                    {% if h != selected_hub %}
+                    <option value="{{ h }}" {{ "selected" if h == compare_hub else "" }}>{{ h }}</option>
+                    {% endif %}
+                    {% endfor %}
+                </select>
+            </label>
+            {% set saving = "%.0f"|format((substitute_min_saving | default(0.10)) * 100) %}
+            <label title="When you hold a blueprint for one of the materials at the same station, and building it beats buying it by at least {{ saving }}%, the list shows its ingredients instead and the job to run. Two levels deep. What you already hold is never swapped.">
+                <input type="checkbox" name="substitute_buildable" value="1" {{ "checked" if substitute_buildable | default(false) else "" }}>
+                Build parts that save {{ saving }}% or more
+            </label>
+            <label title="Stock your open build plans have already claimed is not counted as yours for this list.">
+                <input type="checkbox" name="subtract_committed" value="1" {{ "checked" if subtract_committed | default(false) else "" }}>
+                Leave out stock my plans have claimed
+            </label>
+            <button type="submit" class="btn primary push">Make shopping list</button>
+        </div>
+        {% endif %}
+    </form>
+    {% else %}
+    <div class="empty">
+        <p><strong>{% if only_others %}Nothing you don't have a blueprint for would make money at {{ selected_hub }} right now.{% else %}None of your blueprints can be priced at {{ selected_hub }} right now.{% endif %}</strong></p>
+        <p>One is left out when nobody is selling the item at this hub, or when one of its materials has no price. Slow sellers are
+            never left out. Try another hub above.</p>
+    </div>
+    {% endif %}
+</div>

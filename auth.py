@@ -7,6 +7,7 @@ import json
 import secrets
 import shutil
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -15,6 +16,7 @@ from dotenv import load_dotenv
 from requests_oauthlib import OAuth2Session
 import requests
 
+import app_identity
 import db
 
 load_dotenv()
@@ -521,6 +523,11 @@ auth_code_holder = {}
 
 
 class CallbackHandler(BaseHTTPRequestHandler):
+    # Browsers open spare connections they may never use. This server does
+    # one connection at a time and without this it would read from a silent
+    # one for ever, with the real redirect waiting in line behind it.
+    timeout = 5
+
     def do_GET(self):
         from urllib.parse import urlparse, parse_qs
         parsed = urlparse(self.path)
@@ -541,9 +548,16 @@ class CallbackHandler(BaseHTTPRequestHandler):
         # so login_via_browser() can verify it against the state it sent
         # in the authorization request -- see that function for why.
         auth_code_holder["state"] = query.get("state", [None])[0]
+        # EVE sends the person back here when they press Cancel, too.
+        auth_code_holder["error"] = (query.get("error_description")
+                                     or query.get("error") or [None])[0]
         self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"Login successful, you can close this tab.")
+        self.wfile.write(
+            b"Login successful. You can close this tab and go back to EVE Trader."
+            if auth_code_holder["code"] else
+            b"The login was not completed. Close this tab and try again from EVE Trader.")
 
     def log_message(self, format, *args):
         pass
@@ -571,6 +585,13 @@ def _token_path(character_id):
     return TOKENS_DIR / f"{character_id}.json"
 
 
+# How long save_token goes on trying to put the finished file in place.
+# Windows refuses while anything else has the old one open: a virus
+# scanner, a backup, the search index. They let go within a moment.
+TOKEN_SAVE_ATTEMPTS = 10
+TOKEN_SAVE_PAUSE_SECONDS = 0.2
+
+
 def save_token(character_id, token):
     """
     Writes tokens/{character_id}.json ATOMICALLY: json.dump() to a temp
@@ -582,12 +603,30 @@ def save_token(character_id, token):
     """
     TOKENS_DIR.mkdir(exist_ok=True)
     token_path = _token_path(character_id)
-    tmp_path = token_path.with_suffix(token_path.suffix + ".tmp")
-    with open(tmp_path, "w") as f:
-        json.dump(token, f)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, token_path)
+    # Named for this process and thread. With one shared name, two saves at
+    # once wrote into the same temp file, and Windows refused whichever got
+    # there second (2026-12-17 15:55:01 and 19:27:53 in the maintainer's log).
+    tmp_path = token_path.with_suffix(
+        f"{token_path.suffix}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        with open(tmp_path, "w") as f:
+            json.dump(token, f)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(1, TOKEN_SAVE_ATTEMPTS + 1):
+            try:
+                os.replace(tmp_path, token_path)
+                break
+            except PermissionError:
+                if attempt == TOKEN_SAVE_ATTEMPTS:
+                    raise
+                time.sleep(TOKEN_SAVE_PAUSE_SECONDS)
+    finally:
+        # It holds a working login, so it is never left behind.
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def load_token(character_id):
@@ -640,6 +679,7 @@ def fetch_character_name(character_id):
         resp = requests.get(
             CHARACTER_INFO_URL_TEMPLATE.format(character_id=character_id),
             timeout=OAUTH_REQUEST_TIMEOUT,
+            headers=app_identity.request_headers(),
         )
         resp.raise_for_status()
         return resp.json().get("name") or f"Character {character_id}"
@@ -673,6 +713,15 @@ def _generate_pkce_pair():
     digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
     code_challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
     return code_verifier, code_challenge
+
+
+class LoginRefused(RuntimeError):
+    """
+    EVE looked at this login and said no: it has been revoked, or it is too
+    old. Logging in again fixes it. Any other failure (their login server
+    is down, the connection dropped) is a plain error, and logging in again
+    would only fail the same way.
+    """
 
 
 def _post_token_request(data):
@@ -712,7 +761,11 @@ def _post_token_request(data):
             error_detail = error_body.get("error_description") or error_body.get("error") or resp.text
         except ValueError:
             error_detail = resp.text
-        raise RuntimeError(f"EVE SSO token endpoint returned {resp.status_code}: {error_detail}")
+        # A gateway error comes back as a whole web page. One line of it is
+        # enough for the log.
+        error_detail = " ".join(str(error_detail).split())[:200]
+        kind = LoginRefused if resp.status_code in (400, 401, 403) else RuntimeError
+        raise kind(f"EVE SSO token endpoint returned {resp.status_code}: {error_detail}")
     token = resp.json()
     # A standard OAuth2 token response (EVE's included) gives expires_in
     # -- seconds from now -- not expires_at, an absolute timestamp. Every
@@ -803,7 +856,7 @@ def login_via_browser():
             "This usually means another login attempt from this app is still "
             "running and still waiting on that port -- finish or cancel it, "
             "or wait for it to time out, then retry. If it keeps happening, "
-            "fully stop the app (not just close the browser tab) and start it again."
+            "close EVE Trader and start it again."
         ) from e
 
     print("Opening browser for login...")
@@ -824,12 +877,13 @@ def login_via_browser():
     # anything arrived, and returns early for any request that did -- so
     # this loops until the real callback shows up or the deadline passes,
     # rather than letting one stray browser request end the wait.
-    auth_code_holder.pop("code", None)
-    auth_code_holder.pop("state", None)
+    auth_code_holder.clear()
     server.timeout = 1
     deadline = time.monotonic() + LOGIN_CALLBACK_TIMEOUT
     try:
-        while auth_code_holder.get("code") is None and time.monotonic() < deadline:
+        while (auth_code_holder.get("code") is None
+               and auth_code_holder.get("error") is None
+               and time.monotonic() < deadline):
             server.handle_request()
     finally:
         # Without this the socket stayed bound after every login -- success,
@@ -839,6 +893,8 @@ def login_via_browser():
 
     code = auth_code_holder.get("code")
     returned_state = auth_code_holder.get("state")
+    if not code and auth_code_holder.get("error"):
+        raise RuntimeError(f"EVE didn't complete the login: {auth_code_holder['error']}")
     if not code:
         raise RuntimeError(
             f"No login came back within {LOGIN_CALLBACK_TIMEOUT // 60} minutes. "
@@ -867,6 +923,92 @@ def login_via_browser():
     character_id = get_character_id(token)
     save_token(character_id, token)
     return character_id, token
+
+
+# Refresh a token this many seconds BEFORE it actually expires.
+#
+# A token is handed to a caller that then makes several requests with it,
+# so "is it valid right now" is the wrong question -- "will it last as
+# long as this sync" is the real one. With no margin at all, a token with
+# five seconds left passes the check and then dies in flight.
+#
+# Not hypothetical. From the maintainer's log, 2026-12-12 -- the first run after the
+# console was replaced by a log file, which is how this was seen at all:
+#
+#   06:28:11  assets sync skipped (401 ... /assets/?page=3)
+#   06:28:12  contracts sync skipped (401 ... /contracts/?page=1)
+#   06:33:40  Token for character_id=2112000001 expired, refreshing...
+#
+# `page=3` is the tell: pages 1 and 2 went out on that same token and were
+# fine. The app only noticed at 06:33, five minutes after ESI did, because
+# the stored expiry had not passed yet at the moment the check ran.
+#
+# 60s against EVE's ~20-minute access token is a 5% haircut: it costs at
+# most one extra refresh per character per twenty minutes and buys a whole
+# sync's worth of headroom. Paying for it in 401s instead is worse than it
+# looks -- every 401 is charged against ESI's error budget, which is 100
+# per 60 SECONDS shared across every endpoint, so avoidable 401s spend the
+# one thing whose exhaustion stops the entire app.
+TOKEN_REFRESH_MARGIN_SECONDS = 60
+
+
+# One refresh at a time per character. A page, the five-minute timer and a
+# scan can all find the same token due at the same moment, and did: two
+# refreshes in the same second, each then trying to save over the other.
+# The second one in now finds a fresh token and uses it.
+_TOKEN_LOCKS = {}
+_TOKEN_LOCKS_LOCK = threading.Lock()
+
+
+def _token_lock(character_id):
+    with _TOKEN_LOCKS_LOCK:
+        return _TOKEN_LOCKS.setdefault(character_id, threading.Lock())
+
+
+def _saved_or_refreshed_token(character_id):
+    """
+    The character's token, refreshed first if it is due. None if there
+    isn't one. Raises LoginRefused if EVE will not renew it, and anything
+    else if it couldn't be asked.
+    """
+    with _token_lock(character_id):
+        token = load_token(character_id)
+        if token is None:
+            return None
+        # The margin is what makes this answer "will it last the sync"
+        # rather than "is it alive this instant" -- see
+        # TOKEN_REFRESH_MARGIN_SECONDS for the 401s that paid for it.
+        remaining = token.get("expires_at", 0) - time.time()
+        if remaining >= TOKEN_REFRESH_MARGIN_SECONDS:
+            return token
+        # SAYS WHICH SIDE OF THE EXPIRY THIS IS, because the margin
+        # made the old wording ("expired, refreshing") wrong up to 60
+        # seconds of the time -- and wrong in the one direction that
+        # matters, since a refresh happening EARLY is the entire
+        # point of the margin and the old line reported it as late.
+        #
+        # It also makes the margin self-evidencing in the log. A
+        # positive number here is proof the token was replaced before
+        # ESI would have rejected it; a negative one is proof it was
+        # not, which is the 2026-12-12 failure and the thing to watch
+        # for if 401s ever come back. Neither needs the token file
+        # cross-referenced to be read.
+        if remaining > 0:
+            print(f"Token for character_id={character_id} expires in "
+                  f"{remaining:.0f}s, refreshing early...")
+        else:
+            print(f"Token for character_id={character_id} expired "
+                  f"{abs(remaining):.0f}s ago, refreshing...")
+        new_token = _refresh_access_token(token["refresh_token"])
+        try:
+            save_token(character_id, new_token)
+        except OSError as exc:
+            # It is a good token whether or not it could be written down.
+            # Raising here threw it away and failed the whole refresh.
+            print(f"Couldn't save the renewed token for character_id="
+                  f"{character_id} ({exc}). Using it anyway; it will be "
+                  f"renewed again next time.")
+        return new_token
 
 
 def get_token(character_id, allow_interactive=True):
@@ -899,44 +1041,30 @@ def get_token(character_id, allow_interactive=True):
     naming which character actually got logged in instead, so the person
     knows to try again and pick the right one.
     """
-    token = load_token(character_id)
-
-    if token is None:
-        if not allow_interactive:
-            raise RuntimeError(
-                f"No saved token for character_id={character_id}, and "
-                "interactive login isn't allowed from this caller."
-            )
-        print(f"No saved token for character_id={character_id}, logging in...")
-        return _login_and_require_match(character_id)
-
     # The maintainer, 2026-08-29 -- PKCE migration (PACKAGING_PLAN.md item 1): this
-    # used to build an OAuth2Session configured with auto_refresh_url/
-    # auto_refresh_kwargs (which included client_secret) purely so
-    # oauth.refresh_token() below had a client_secret to send. Nothing in
-    # this app ever actually exercised that OAuth2Session's own automatic
-    # on-401 refresh path -- esi_client.py always makes plain requests
-    # calls with a manually-built Authorization header (see
-    # esi_client.auth_headers), never through an OAuth2Session -- so the
-    # session object served no purpose beyond carrying the now-retired
-    # secret into refresh_token(). Refreshing is now a direct POST via
-    # _refresh_access_token, same reasoning as _exchange_code_for_token
-    # above: no secret, no library-version-dependent PKCE kwarg handling,
-    # the exact request fully visible right here.
+    # used to go through an OAuth2Session carrying client_secret. The
+    # refresh is now a direct POST via _refresh_access_token, same
+    # reasoning as _exchange_code_for_token above.
     try:
-        # a lightweight call to force a refresh check; the actual HTTP
-        # refresh only happens if this local expiry check says it's due.
-        if token.get("expires_at", 0) < time.time():
-            print(f"Token for character_id={character_id} expired, refreshing...")
-            new_token = _refresh_access_token(token["refresh_token"])
-            save_token(character_id, new_token)
-            return new_token
-        return token
-    except Exception as e:
+        token = _saved_or_refreshed_token(character_id)
+    except LoginRefused as e:
         if not allow_interactive:
             raise
+        # ONLY a refusal opens a login page. Until 2026-12-22 every failure
+        # did, so pressing Refresh while EVE's login server was down (it
+        # answered 502 on the 20th) opened a login that could not work
+        # either, and held the page for five minutes waiting for it.
         print(f"Refresh failed for character_id={character_id} ({e}), falling back to full login...")
         return _login_and_require_match(character_id)
+    if token is not None:
+        return token
+    if not allow_interactive:
+        raise RuntimeError(
+            f"No saved token for character_id={character_id}, and "
+            "interactive login isn't allowed from this caller."
+        )
+    print(f"No saved token for character_id={character_id}, logging in...")
+    return _login_and_require_match(character_id)
 
 
 def ensure_legacy_character_migrated():

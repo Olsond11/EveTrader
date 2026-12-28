@@ -71,6 +71,10 @@
             --card-rgb: 19, 37, 61;
             --track-rgb: 255, 255, 255;
             --bg-grad-end: #101827;
+            /* Native controls (selects, number boxes, scrollbars) follow
+               the theme too. Without this they were drawn white on every
+               page that had not styled its own (2026-12-22). */
+            color-scheme: dark;
         }
         @media (prefers-color-scheme: light) {
             :root {
@@ -93,51 +97,318 @@
                 --card-rgb: 255, 255, 255;
                 --track-rgb: 0, 0, 0;
                 --bg-grad-end: #e9edf5;
+                color-scheme: light;
             }
         }
         * { box-sizing: border-box; }
         body {
-            font-family: Arial, sans-serif;
+            font-family: "Segoe UI", system-ui, sans-serif;
             margin: 0;
+            /* Without it a short page ends the gradient where its content
+               does, and the window shows the start of a second one below. */
+            min-height: 100vh;
             background: linear-gradient(180deg, var(--bg) 0%, var(--bg-grad-end) 100%);
             color: var(--text);
         }
-        /* Was a flat 1400px regardless of window size -- several of these
-           pages' tables have 6-11 columns each, so on any monitor wider
-           than ~1450px that left a large unused margin on both sides while
-           the tables themselves still had to horizontally scroll within
-           their own narrower column. Scaling up to most of the viewport
-           (capped so lines don't get absurdly long on an ultrawide) gives
-           the tables the room they actually need instead. (Formerly
-           duplicated verbatim across every page that needed it --
-           arbitrage.html, orders.html, report.html, station_trading.html --
-           now here once.) */
-        .wrap { max-width: min(96vw, 2000px); margin: 0 auto; padding: 32px 24px 64px; }
-        .topbar {
+        /* THE APP LAYOUT (2026-12-22). The maintainer, once the app could open in its
+           own window: "I would like a better layout than what we are
+           currently using" -- and picked the menu down the left side.
+
+           The menu is position: fixed with the page beside it, rather than
+           two columns that scroll separately. Several pages set overflow
+           on body, and Production pins a scrollbar with position: sticky
+           against the window; both need the WINDOW to stay the thing that
+           scrolls. Pages that fit the window instead opt in with
+           {% raw %}{% block page_class %}{% endraw %}fill -- see .page.fill. */
+        .side {
+            position: fixed;
+            inset: 0 auto 0 0;
+            width: 210px;
+            display: flex;
+            flex-direction: column;
+            padding: 16px 12px 14px;
+            overflow-y: auto;
+            background: rgba(var(--card-rgb), 0.45);
+            border-right: 1px solid var(--line);
+            font-size: 14px;
+            z-index: 40;
+        }
+        .brand { display: flex; justify-content: space-between; align-items: center; min-height: 24px;
+                 font-size: 16px; font-weight: 600; padding: 0 10px 14px; }
+        .brand button { padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px;
+                        background: none; color: var(--muted); font-size: 12px; cursor: pointer; }
+        .brand button:hover:enabled { color: var(--text); }
+        .brand button:disabled { opacity: .45; cursor: default; }
+        .side select { width: 100%; padding: 8px 8px; border-radius: 6px; border: 1px solid var(--line);
+                       background: var(--panel-alt); color: var(--text); font: inherit; }
+        /* The links share out the full height of the window (the maintainer,
+           2026-12-22: "it is all at the top of the screen instead of
+           spread out more"). They grow with the window up to a limit, and
+           the rest goes above the group names, so the groups stay apart and
+           a name stays next to its own links. The fixed sizes are what a
+           short window falls back to; below that .side scrolls. */
+        .nav { flex: 1 0 auto; display: flex; flex-direction: column; margin-top: 12px; }
+        .nav a { flex: 1 0 32px; max-height: max(32px, 5.6vh); font-size: 15.5px; }
+        .side-group { flex: 1 0 28px; display: flex; align-items: flex-end;
+                      color: var(--muted); font-size: 12.5px; padding: 0 10px 5px; }
+        @media (max-height: 590px) { .side-group { flex-basis: 20px; padding-bottom: 2px; } }
+        .nav a {
             display: flex;
             justify-content: space-between;
             align-items: center;
-            gap: 16px;
-            padding: 14px 18px;
-            margin-bottom: 24px;
-            background: rgba(var(--card-rgb), 0.9);
-            border: 1px solid var(--line);
-            border-radius: 12px;
-        }
-        .brand { font-size: 1.1rem; font-weight: bold; }
-        .nav { display: flex; gap: 10px; flex-wrap: wrap; }
-        .nav a {
-            display: inline-block;
-            padding: 10px 14px;
-            border-radius: 8px;
-            border: 1px solid var(--line);
-            background: var(--panel-alt);
+            padding: 0 10px;
+            border-radius: 6px;
             color: var(--text);
             text-decoration: none;
-            font-weight: 600;
         }
-        .nav a.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+        .nav a:hover { background: var(--panel-alt); }
+        .nav a.active { background: color-mix(in srgb, var(--accent) 15%, transparent);
+                        box-shadow: inset 3px 0 0 var(--accent); font-weight: 600; }
+        .nav-count { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad);
+                     border-radius: 9px; padding: 0 7px; font-size: 12px; font-weight: 600; }
+        .nav-count.good { background: color-mix(in srgb, var(--good) 18%, transparent); color: var(--good); }
+        .side-foot { padding: 14px 10px 0; font-size: 12.5px; color: var(--muted); }
+        .side-foot > * + * { margin-top: 8px; }
+        .side-dot { display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%;
+                    background: var(--muted); }
+        .side-dot.fresh { background: var(--good); }
+        .side-new { width: 100%; font-size: 12.5px; padding: 6px 8px; }
+        .nav-quit { margin: 0; }
+        .nav-quit button { padding: 0; border: 0; background: none; color: var(--muted); font: inherit;
+                           text-decoration: underline; cursor: pointer; }
+        .nav-quit button:hover { color: var(--text); }
+        /* A browser tab spins while it waits for a page. The app's own
+           window has nothing of the kind, and a slow page would look stuck. */
+        html.waiting::before {
+            content: ""; position: fixed; z-index: 1000; top: 0; left: 0; width: 35%; height: 3px;
+            background: var(--accent); animation: waiting 1.3s ease-in-out infinite;
+        }
+        @keyframes waiting { from { transform: translateX(-100%); } to { transform: translateX(290%); } }
+        @media (prefers-reduced-motion: reduce) {
+            html.waiting::before { width: 100%; animation: none; opacity: .6; }
+        }
+        .page { margin-left: 210px; padding: 20px 24px 40px; }
+        /* A window too narrow for a side menu gets it across the top. */
+        @media (max-width: 860px) {
+            .side { position: static; width: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+            .side .nav { flex-direction: row; flex-wrap: wrap; }
+            .nav a { flex: 0 0 auto; padding: 7px 10px; font-size: 14px; }
+            .side-group { display: none; }
+            .page { margin-left: 0; }
+        }
 
+        /* Plain form controls, for pages that never styled their own.
+           :where() carries no weight, so any page rule still wins. */
+        :where(button, input, select, textarea) { font-family: inherit; }
+        :where(input:not([type="checkbox"], [type="radio"]), select, textarea) {
+            padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px;
+            background: var(--panel-alt); color: var(--text); font-size: 13.5px; }
+
+        /* A page that fits the window: the head and figures stay put and
+           only the list scrolls. */
+        .page.fill { height: 100vh; min-height: 560px; padding: 12px 16px 14px; display: flex;
+                     flex-direction: column; gap: 12px; font-size: 14px; font-variant-numeric: tabular-nums; }
+        .page.fill .app-version { display: none; }
+        .page-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+        .page-head h1 { font-size: 20px; font-weight: 600; margin: 0; }
+        .page-head form { margin: 0; }
+        .page .push { margin-left: auto; }
+        .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden;
+               background: var(--panel); }
+        .seg > * { padding: 5px 11px; border: 0; border-right: 1px solid var(--line); background: none;
+                   color: var(--muted); font: inherit; text-decoration: none; cursor: pointer; }
+        .seg > *:last-child { border-right: 0; }
+        .seg > *:hover { color: var(--text); }
+        .seg > .active { background: var(--panel-alt); color: var(--text); font-weight: 600; }
+        .btn { padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-alt);
+               color: var(--text); font: inherit; cursor: pointer; white-space: nowrap; }
+        .btn:hover { border-color: var(--accent); }
+        .btn:disabled { opacity: 0.6; cursor: default; }
+        .find { padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
+                color: var(--text); font: inherit; width: 180px; }
+        .box { min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden;
+               background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+        .scroller { flex: 1; min-height: 0; overflow: auto; }
+        /* The dense table these pages use. Scoped to .list so the older
+           pages' own table rules are untouched. */
+        .list { border-collapse: collapse; width: 100%; margin: 0; background: none; }
+        .list th { position: sticky; top: 0; z-index: 2; background: var(--panel); color: var(--muted);
+                   font-weight: 500; font-size: 12.5px; white-space: nowrap; padding: 7px 9px; text-align: right;
+                   border: 0; box-shadow: inset 0 -1px 0 var(--line); }
+        .list td { padding: 6px 9px; text-align: right; white-space: nowrap; vertical-align: middle;
+                   border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
+        .list th:first-child, .list td:first-child, .list .txt { text-align: left; }
+        .list td:first-child { max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
+        /* Takes whatever width is left, and truncates rather than pushing
+           the last column out of view. For the one long-text column. */
+        .list td.stretch { width: 100%; max-width: 0; overflow: hidden; text-overflow: ellipsis; }
+        .list .good, .list .bad { font-weight: normal; }
+        /* What the one-screen pages share. Written for the Overview and My
+           Orders (2026-12-22) and moved here when Production became the
+           third to need them. :where() keeps them as weak as a plain class,
+           so a page's own rule still wins, and confines them to .fill:
+           older pages use some of the same names for other things. */
+        :where(.fill) .stats { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); flex: none;
+                               background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+        :where(.fill) .stat { padding: 10px 14px; border-right: 1px solid var(--line); min-width: 0; }
+        :where(.fill) .stat:last-child { border-right: 0; }
+        :where(.fill) .stat small { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+        :where(.fill) .stat strong { font-size: 19px; font-weight: 600; }
+        :where(.fill) .cols { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 310px; gap: 12px; }
+        :where(.fill) .view-tabs { flex: none; display: flex; align-items: center; flex-wrap: wrap; padding: 0 10px;
+                                   border-bottom: 1px solid var(--line); }
+        :where(.fill) .view-tabs :is(button, a) { padding: 11px 10px; border: 0; background: none; color: var(--muted);
+                                                  font: inherit; text-decoration: none; white-space: nowrap; cursor: pointer; }
+        :where(.fill) .view-tabs :is(button, a):hover { color: var(--text); }
+        :where(.fill) .view-tabs :is([aria-selected="true"], [aria-current]) { color: var(--text); font-weight: 600;
+                                                  box-shadow: inset 0 -2px 0 var(--accent); }
+        :where(.fill) .view-tabs small { font-weight: normal; opacity: 0.8; }
+        :where(.fill) .view-tabs .find { margin-top: 5px; margin-bottom: 5px; }
+        :where(.fill) .pane { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+        :where(.fill) .pane[hidden] { display: none; }
+        :where(.fill) .pane-head { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 4px 22px;
+                                   padding: 8px 12px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+        :where(.fill) .pane-head strong { color: var(--text); margin-left: 5px; }
+        :where(.fill) .pane-head p { margin: 0; flex: 1; min-width: 300px; }
+        :where(.fill) .pane-head p strong { margin: 0; }
+        :where(.fill) .pane-head .info-wrap { margin-left: auto; }
+        :where(.fill) .muted { color: var(--muted); }
+        :where(.fill) .action-btn { padding: 1px 9px; border-radius: 5px; border: 1px solid var(--line); background: none;
+                      color: var(--accent); font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; }
+        :where(.fill) .action-btn:hover { border-color: var(--accent); }
+        :where(.fill) .action-btn:disabled { opacity: 0.6; cursor: default; }
+        /* From Production, once Station Trading became the second to need them
+           (2026-12-23). */
+        /* A gap between groups of tabs. */
+        :where(.fill) .view-tabs .gap { width: 1px; height: 18px; margin: 0 9px; background: var(--line); }
+        /* A line of controls. */
+        :where(.fill) .bar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 7px 12px;
+               border-bottom: 1px solid var(--line); font-size: 13px; }
+        :where(.fill) .bar form { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; margin: 0; }
+        :where(.fill) .bar label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); white-space: nowrap; }
+        :where(.fill) .bar h2 { margin: 0; min-width: 0; font-size: 15px; font-weight: 600; }
+        :where(.fill) .bar h2 small { margin-left: 6px; font-size: 13px; font-weight: normal; color: var(--muted); }
+        :where(.fill) .bar .push { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+        :where(.fill) .bar select { max-width: 330px; }
+        :where(.fill) .bar .total { color: var(--text); font-size: 15px; }
+        :where(.fill) .bar .info-wrap { margin-left: -6px; }
+        :where(.fill) .bar.actions { border-top: 1px solid var(--line); border-bottom: 0; background: var(--panel-alt); }
+        :where(.fill) .prices { display: inline-flex; align-items: center; gap: 8px; }
+        :where(.fill) .primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 600; }
+        :where(.fill) .primary:disabled { background: var(--panel-alt); border-color: var(--line); color: var(--muted); font-weight: normal; }
+        /* Said by the page. In a box when it needs attention, alone in the
+           middle when there is nothing else to show. */
+        :where(.fill) .warn-box, :where(.fill) .note-box { flex: none; margin: 8px 12px; padding: 8px 12px; border-radius: 6px; font-size: 13px;
+                               border: 1px solid var(--line); background: var(--panel-alt); }
+        :where(.fill) .warn-box { border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+                    background: color-mix(in srgb, var(--warn) 10%, transparent); }
+        :where(.page.fill) > .warn-box, :where(.page.fill) > .note-box { margin: 0; }
+        :where(.fill) .empty { margin: auto; padding: 24px; max-width: 560px; text-align: center; color: var(--muted); }
+        :where(.fill) .empty strong { color: var(--text); }
+        :where(.fill) .answer { margin: 0; padding: 9px 12px; font-size: 13.5px; }
+        :where(.fill) .warn { color: var(--warn); }
+        :where(.fill) .tag { padding: 0 6px; border: 1px solid currentColor; border-radius: 8px; font-size: 11.5px; color: var(--muted); }
+        :where(.fill) .tag.bad { color: var(--bad); }
+        :where(.fill) .tag.good { color: var(--good); }
+        :where(.fill) .tag.warn { color: var(--warn); }
+        :where(.fill) .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+        /* The name takes what is left and is cut short before a figure is. */
+        :where(.fill) .list th.name { min-width: 170px; }
+        :where(.fill) .list td.name { width: 100%; max-width: 0; }
+        :where(.fill) .name > div { display: flex; align-items: center; gap: 6px; }
+        :where(.fill) .name > div > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+        :where(.fill) .name .tag { flex: none; }
+        /* As weak as it can be: a row marked for any other reason stays marked. */
+        :where(.fill) .list tr:where(:not(.band, .totals):hover) > td { background: var(--panel-alt); }
+        :where(.fill) .list tbody tr:has(input[type="checkbox"]:checked) > td { background: color-mix(in srgb, var(--accent) 9%, var(--panel)); }
+        :where(.fill) .list .band td { max-width: none; padding: 8px 12px; background: var(--panel-alt); color: var(--muted); font-size: 13px;
+                         text-align: left; white-space: normal; }
+        :where(.fill) .list .band strong { margin-right: 6px; color: var(--text); }
+        :where(.fill) .list .totals td { position: sticky; bottom: 0; background: var(--panel); font-weight: 600; box-shadow: inset 0 1px 0 var(--line); }
+        /* From My Orders, for Arbitrage (2026-12-23): a row that is picked, the
+           strip that says the rest about it, and a station with its security. */
+        /* THE ROW YOU LAST OPENED IN GAME (the maintainer, 2026-12-17: "I want it
+           to highlight that row so it is easier to keep track of where I
+           left off"). Working down forty orders, opening each in game and
+           coming back to the page, the thing you lose is your place.
+
+           It behaves like a selection and nothing more: one row at a
+           time, cleared by the next click, gone on reload. The maintainer was
+           offered a remembered version and said no -- "It doesn't need to
+           stay there past clicking the next row or a refresh" -- so
+           there is no storage here, nothing to expire and nothing to
+           clear.
+
+           The class goes on the <tr> rather than being tracked by row
+           index, because the table sorts: a mark keyed to position would
+           silently move onto somebody else's order, on the one page where
+           that reads as "I already dealt with this". Row state belongs on
+           the row.
+
+           A left bar plus a background tint rather than a text colour,
+           because the cells already use colour to mean under-breakeven /
+           best / undercut, and a second meaning on the same channel
+           would muddle both. */
+        /* TINTED WITH THE ACCENT, not with --panel-alt (2026-12-19).
+           The maintainer: "I don't see the highlight feature for my orders."
+
+           --panel-alt against this page's panel is a luminance difference
+           of 0.008 in the DARK theme -- #16263d on #101b2d, which is
+           technically a different colour and practically invisible. In
+           light mode the same pair differs by 0.115, fourteen times as
+           much, and the browser test ran in light mode only: it asserted
+           "differs from an unmarked row", which a one-bit difference
+           satisfies. I checked it was distinguishable to a computer, not
+           to a person.
+
+           A 20% accent tint composites to a 0.034 delta in dark and 0.263
+           in light -- visible in both, and it reads as "selected" rather
+           than as another status colour. The --panel-alt line stays first
+           as a fallback for anything that does not know color-mix. */
+        :where(.fill) .list tbody tr.just-opened > td {
+            background: var(--panel-alt);
+            background: color-mix(in srgb, var(--accent) 20%, var(--panel));
+        }
+        :where(.fill) .list tbody tr.just-opened > td:first-child {
+            box-shadow: inset 4px 0 0 var(--accent);
+        }
+        :where(.fill) .strip { flex: none; padding: 10px 14px; border-top: 1px solid var(--line); background: var(--panel-alt); }
+        :where(.fill) .facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 28px; }
+        :where(.fill) .facts > .who strong { font-size: 15px; margin-right: 10px; }
+        :where(.fill) .facts > .who { flex-basis: 100%; }
+        :where(.fill) .station-link { background: none; border: none; padding: 0; color: var(--accent); text-decoration: underline;
+                        cursor: pointer; font: inherit; text-align: left; }
+        :where(.fill) .station-link:disabled { opacity: 0.6; cursor: default; text-decoration: none; }
+        :where(.fill) .sec-badge { display: inline-block; min-width: 26px; padding: 0 4px; border-radius: 4px; font-size: 11px;
+                     font-weight: 700; text-align: center; margin-right: 5px; }
+        :where(.fill) .sec-high { background: rgba(87, 217, 139, 0.18); color: var(--good); }
+        :where(.fill) .sec-low { background: rgba(255, 184, 92, 0.18); color: var(--warn); }
+        :where(.fill) .sec-null { background: rgba(255, 107, 107, 0.18); color: var(--bad); }
+        :where(.fill) .sec-unknown { background: rgba(158, 178, 209, 0.18); color: var(--muted); }
+        /* A list to pick from on the left, and the one picked beside it: a
+           blueprint's job on Production, a line of the Build Plan. */
+        :where(.fill) .job { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px minmax(0, 1fr); }
+        :where(.fill) .picker { min-height: 0; display: flex; flex-direction: column; border-right: 1px solid var(--line); }
+        :where(.fill) .picker .find { width: auto; margin: 8px 10px; }
+        :where(.fill) .picker button { display: block; width: 100%; padding: 7px 12px; border: 0; background: none; color: var(--text); font: inherit;
+                         text-align: left; cursor: pointer;
+                         border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent); }
+        :where(.fill) .picker button[hidden] { display: none; }
+        :where(.fill) .picker button:hover { background: var(--panel-alt); }
+        :where(.fill) .picker button.active { background: color-mix(in srgb, var(--accent) 15%, transparent); box-shadow: inset 3px 0 0 var(--accent); }
+        :where(.fill) .picker small { display: block; overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+        :where(.fill) .box .stats { display: flex; flex-wrap: wrap; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+        :where(.fill) .box .stat { flex: 1 0 auto; display: flex; flex-direction: column; padding: 8px 12px; }
+        :where(.fill) .box .stat strong { font-size: 16px; white-space: nowrap; }
+        :where(.fill) .box .stat strong small { margin-left: 4px; font-size: 13px; font-weight: normal; color: inherit; }
+        /* A button that opens a small panel of choices. */
+        :where(.fill) .menu { position: relative; }
+        :where(.fill) .menu summary { list-style: none; }
+        :where(.fill) .menu summary::-webkit-details-marker { display: none; }
+        :where(.fill) .menu[open] > :not(summary) { position: absolute; right: 0; top: calc(100% + 6px); z-index: 30;
+                     min-width: 190px; padding: 10px 14px; background: var(--card); border: 1px solid var(--line);
+                     border-radius: 8px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35); }
+        :where(.fill) .menu label { display: flex; align-items: center; gap: 8px; padding: 4px 0; cursor: pointer; }
         /* ------------------------------------------------------------------
            Hover-explainer icon (the maintainer, 2026-10-07). See the `info` macro in
            _macros.html for what it replaces and why it takes a call block.
@@ -212,6 +483,19 @@
         .info-panel[hidden] { display: none; }
         .info-panel p { margin: 0 0 8px; }
         .info-panel p:last-child { margin-bottom: 0; }
+        /* Something the app has to say about a button you just pressed. */
+        #said { position: fixed; z-index: 70; left: 50%; bottom: 26px; transform: translateX(-50%); max-width: min(560px, 90vw);
+                padding: 10px 16px; border: 1px solid var(--line); border-left: 3px solid var(--bad); border-radius: 8px;
+                background: var(--card); color: var(--text); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35); font-size: 14px; }
+        #said[hidden] { display: none; }
+        /* A question before something that can't be taken back. */
+        #ask { max-width: 460px; padding: 20px 22px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--text);
+               box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45); font-size: 14px; line-height: 1.5; }
+        #ask::backdrop { background: rgba(0, 0, 0, 0.45); }
+        #ask h2 { margin: 0 0 8px; font-size: 17px; }
+        #ask p { margin: 0 0 18px; color: var(--muted); }
+        #ask form { display: flex; justify-content: flex-end; gap: 8px; }
+        #ask .yes { border-color: var(--bad); color: var(--bad); }
         /* Shared good/bad utilities (2026-10-21). These lived only in the
            four pages that happened to define them, so a `class="bad"`
            written on any OTHER page rendered as ordinary body text -- the
@@ -226,27 +510,65 @@
     {% block extra_head %}{% endblock %}
 </head>
 <body>
-    <div class="wrap">
-        <div class="topbar">
-            <div class="brand">EVE Trade Dashboard</div>
+    {% macro nav_link(href, label, key) %}
+                <a href="{{ href }}"{% if active_page == key %} class="active"{% endif %}><span>{{ label }}</span>
+                {%- if key == 'orders' and nav_undercut %}<span class="nav-count" title="Orders someone had undercut when prices were last checked, {{ nav_undercut.ago }}.">{{ nav_undercut.count }}</span>{% endif %}
+                {%- if key == 'jobs' and nav_finished_jobs %}<span class="nav-count good" title="Finished, and waiting for you to collect them.">{{ nav_finished_jobs }}</span>{% endif %}</a>
+    {%- endmacro %}
+    <aside class="side">
+            <div class="brand">EVE Trader
+                {%- if in_app_window %}<button type="button" id="go-back" title="Back to the page before this one (Alt+Left)">&larr; Back</button>{% endif %}</div>
+            {# One picker for the whole app. It used to be repeated at the
+               top of three pages, a full row each time. #}
+            {% if nav_characters %}
+            <form method="post" action="/settings/character">
+                <select name="character_id" id="selected_character_id" aria-label="Character" onchange="this.form.submit()"
+                        title="Which character Production, job slots and Arbitrage's ship sizes are worked out for. The Overview's profit and My Orders don't change with it: trading stays on your primary character, and profit is pooled across all of them because moving stock between characters would otherwise look like a loss.">
+                    {% for c in nav_characters %}
+                    <option value="{{ c.character_id }}" {{ "selected" if c.character_id == nav_selected_character_id else "" }}>{{ c.name }}{% if c.is_primary %} (primary){% endif %}</option>
+                    {% endfor %}
+                </select>
+            </form>
+            {% endif %}
             <nav class="nav">
-                {% for href, label, key in [
-                    ('/', 'Overview', 'overview'),
-                    ('/orders', 'My Orders', 'orders'),
-                    ('/arbitrage', 'Arbitrage', 'arbitrage'),
-                    ('/station-trading', 'Station Trading', 'station_trading'),
-                    ('/production', 'Production', 'production'),
-                    ('/plan', 'Build Plan', 'plan'),
-                    ('/trends', 'Trends', 'trends'),
-                    ('/contracts', 'Contracts', 'contracts'),
-                    ('/characters', 'Characters', 'characters'),
-                    ('/settings', 'Settings', 'settings'),
-                ] %}
-                <a href="{{ href }}"{% if active_page == key %} class="active"{% endif %}>{{ label }}</a>
-                {% endfor %}
+                {{ nav_link('/', 'Overview', 'overview') }}
+                {{ nav_link('/orders', 'My Orders', 'orders') }}
+                <div class="side-group">Trade</div>
+                {{ nav_link('/station-trading', 'Station Trading', 'station_trading') }}
+                {{ nav_link('/arbitrage', 'Arbitrage', 'arbitrage') }}
+                {{ nav_link('/trends', 'Trends', 'trends') }}
+                <div class="side-group">Industry</div>
+                {{ nav_link('/jobs', 'Jobs', 'jobs') }}
+                {{ nav_link('/production', 'Production', 'production') }}
+                {{ nav_link('/plan', 'Build Plan', 'plan') }}
+                {{ nav_link('/contracts', 'Contracts', 'contracts') }}
+                <div class="side-group">App</div>
+                {{ nav_link('/characters', 'Characters', 'characters') }}
+                {{ nav_link('/settings', 'Settings', 'settings') }}
             </nav>
-        </div>
-
+            <div class="side-foot">
+                {% if nav_status %}
+                <div id="wallet-status"
+                     data-running="{{ 'true' if nav_status.running else 'false' }}"
+                     data-completed="{{ nav_status.completed }}"
+                     data-seconds-since-sync="{{ nav_status.seconds_since_sync if nav_status.seconds_since_sync is not none else '' }}"
+                     data-problems="{{ nav_status.problems | join(',') }}"
+                     data-ttl-seconds="{{ nav_status.ttl_seconds }}"
+                     data-auto-refresh-enabled="{{ 'true' if nav_status.auto_refresh_enabled else 'false' }}"
+                     data-shows-wallet="{{ 'true' if active_page in ('overview', 'orders') else 'false' }}"><span class="side-dot"></span><span class="side-status"></span></div>
+                <button type="button" id="wallet-new" class="side-new" hidden>New figures. Show them</button>
+                {% endif %}
+                {# In its own window the window's X does this. In a browser,
+                   closing the last tab quits too; the button is for when
+                   the browser never got to say so. See app_lifecycle.py. #}
+                {% if not in_app_window %}
+                <form method="POST" action="/quit" class="nav-quit">
+                    <button type="submit" title="Shut EVE Trader down completely">Quit</button>
+                </form>
+                {% endif %}
+            </div>
+    </aside>
+    <main class="page {% block page_class %}{% endblock %}">
         {# UPDATE BANNER. Lives here rather than on a page because the
            variables come from app.py's context processor, so it appears
            on every screen without each route having to remember it.
@@ -270,13 +592,135 @@
 
         {% block content %}{% endblock %}
 
-        <div class="muted" style="margin-top: 28px; font-size: 12px; text-align: right;">
+        <div class="muted app-version" style="margin-top: 28px; font-size: 12px; text-align: right;">
             {# So "which build are you on?" has an answer that doesn't
                require opening a file. #}
-            EVE Trade Dashboard {{ app_version }}
+            EVE Trader {{ app_version }}
         </div>
-    </div>
+    </main>
+    <div id="said" role="status" hidden></div>
+    <dialog id="ask"><h2></h2><p></p><form method="dialog"><button class="btn" value="no" autofocus>Cancel</button><button class="btn yes" value="yes"></button></form></dialog>
     <script>
+    // How old the wallet and order data is, and new figures when they come.
+    //
+    // Pages open on what is stored and the refresh runs behind them, so a
+    // page has to be told when it is showing old figures. If nothing on it
+    // has been touched since it opened, it just reloads: that is the start
+    // of the day, looking at the window while it updates. Once it has been
+    // used, a reload would lose the place, the tab and the marked row, so
+    // it offers instead. Going back to EVE to change a price and returning
+    // to a different page is exactly what must not happen.
+    //
+    // The age counts from a fixed moment rather than ticking a number:
+    // timers are throttled while the window is hidden and stop while the
+    // machine sleeps.
+    (function () {
+        const el = document.getElementById('wallet-status');
+        if (!el) { return; }
+        const dot = el.querySelector('.side-dot');
+        const text = el.querySelector('.side-status');
+        const button = document.getElementById('wallet-new');
+        const ttl = Number(el.dataset.ttlSeconds) * 1000;
+        const showsWallet = el.dataset.showsWallet === 'true';
+        const openedDuringRefresh = el.dataset.running === 'true';
+        const drawnWith = Number(el.dataset.completed);
+        let running = openedDuringRefresh;
+        let problems = el.dataset.problems ? el.dataset.problems.split(',') : [];
+        let syncedAt = el.dataset.secondsSinceSync === '' ? null
+            : Date.now() - Number(el.dataset.secondsSinceSync) * 1000;
+        let touched = false;
+        ['pointerdown', 'keydown', 'wheel'].forEach(function (kind) {
+            addEventListener(kind, function () { touched = true; }, {capture: true, passive: true});
+        });
+
+        function ago(ms) {
+            const minutes = Math.floor(ms / 60000);
+            if (minutes < 1) { return 'just now'; }
+            if (minutes < 60) { return minutes + ' min ago'; }
+            const hours = Math.floor(minutes / 60);
+            if (hours < 48) { return hours + (hours === 1 ? ' hour ago' : ' hours ago'); }
+            return Math.floor(hours / 24) + ' days ago';
+        }
+
+        function render() {
+            const age = syncedAt === null ? null : Date.now() - syncedAt;
+            const current = age !== null && age < ttl * 1.5;
+            dot.classList.toggle('fresh', current && !problems.length);
+            const when = age === null ? 'Not updated yet' : 'Updated ' + ago(age);
+            el.title = '';
+            if (running) {
+                text.textContent = age === null || current ? 'Updating\u2026'
+                    : 'Updating\u2026 (last ' + ago(age) + ')';
+            } else if (problems.indexOf('login') !== -1) {
+                text.textContent = 'Couldn\u2019t log in to EVE';
+                el.title = when + '. If this stays, log the primary character in again on the Characters page.';
+            } else if (problems.length) {
+                text.textContent = 'Couldn\u2019t update ' + problems.join(', ');
+                el.title = when + '. EVE\u2019s servers didn\u2019t answer; it is tried again automatically.';
+            } else if (el.dataset.autoRefreshEnabled !== 'true') {
+                text.textContent = when;
+                el.title = 'Auto-refresh is off. Use Refresh on the Overview.';
+            } else {
+                text.textContent = when;
+            }
+        }
+
+        async function check() {
+            let status;
+            try {
+                const answer = await fetch('/refresh/status', {cache: 'no-store'});
+                if (!answer.ok) { return; }
+                status = await answer.json();
+            } catch (e) { return; }     // the app is closing, or has closed
+            running = status.running;
+            problems = status.problems;
+            syncedAt = status.seconds_since_sync === null ? null
+                : Date.now() - status.seconds_since_sync * 1000;
+            const news = !running && status.completed !== drawnWith;
+            if (news && showsWallet) {
+                if (openedDuringRefresh && !touched) { location.reload(); return; }
+                button.hidden = false;
+            }
+            render();
+        }
+
+        button.addEventListener('click', function () { location.reload(); });
+        render();
+        // Every second and a half while something is happening, otherwise
+        // every half minute, and not at all while out of sight.
+        (function next() {
+            setTimeout(async function () {
+                if (!document.hidden) { await check(); }
+                next();
+            }, running ? 1500 : 30000);
+        })();
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden) { check(); }
+        });
+    })();
+
+    {% if in_app_window %}
+    // The app's own window has no toolbar. These work whether or not its
+    // engine let app_window.py switch its own shortcuts on.
+    (function () {
+        const back = document.getElementById('go-back');
+        back.disabled = window.navigation ? !navigation.canGoBack : history.length < 2;
+        back.addEventListener('click', function () { history.back(); });
+        // Leaving for another page: this one stays up until that arrives.
+        addEventListener('beforeunload', function () { document.documentElement.classList.add('waiting'); });
+        addEventListener('pageshow', function () { document.documentElement.classList.remove('waiting'); });
+    })();
+    document.addEventListener('keydown', function (event) {
+        if (event.key === 'F5' || (event.ctrlKey && event.key.toLowerCase() === 'r')) {
+            event.preventDefault();
+            location.reload();
+        } else if (event.altKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+            event.preventDefault();
+            history.go(event.key === 'ArrowLeft' ? -1 : 1);
+        }
+    });
+    {% endif %}
+
     // Hover-explainer icons (the maintainer, 2026-10-07). See the .info-panel CSS
     // above for why the panel is position:fixed and therefore has to be
     // placed from here.
@@ -349,7 +793,8 @@
             pinned = false;
         }
 
-        document.querySelectorAll('.info-wrap').forEach(function (wrap) {
+        // By name, for a page that puts new ones in after it has loaded.
+        window.wireInfoIcons = (within) => within.querySelectorAll('.info-wrap').forEach(function (wrap) {
             const dot = dotOf(wrap);
 
             wrap.addEventListener('mouseenter', function () {
@@ -379,6 +824,7 @@
             // link) must not count as "clicked away".
             panelOf(wrap).addEventListener('click', function (event) { event.stopPropagation(); });
         });
+        wireInfoIcons(document);
 
         document.addEventListener('click', function () { if (pinned) hide(); });
         document.addEventListener('keydown', function (event) {
@@ -390,6 +836,193 @@
         // since reading one often means scrolling the page behind it.
         window.addEventListener('scroll', function () { if (open) place(open); }, true);
         window.addEventListener('resize', function () { if (open) place(open); });
+    })();
+
+    // Something to tell him that isn't on the page. The browser's own box
+    // stops everything until it is answered, and in the app's window it is
+    // headed "127.0.0.1:5000 says".
+    let sayTimer = null;
+    function say(text) {
+        const box = document.getElementById('said');
+        box.textContent = text;
+        box.hidden = false;
+        clearTimeout(sayTimer);
+        sayTimer = setTimeout(function () { box.hidden = true; }, 9000);
+    }
+
+    // For a form's onsubmit: asks, and sends the form only if he says yes.
+    // The browser's own box for this is headed "127.0.0.1:5000 says".
+    function askFirst(form, title, text, yes) {
+        const box = document.getElementById('ask');
+        box.querySelector('h2').textContent = title;
+        box.querySelector('p').textContent = text;
+        box.querySelector('.yes').textContent = yes;
+        box.returnValue = 'no';
+        box.onclose = function () { if (box.returnValue === 'yes') { form.submit(); } };
+        box.showModal();
+        return false;
+    }
+
+    // The buttons that do something in the EVE client. Four pages each had a
+    // copy of these until 2026-12-23.
+    function postRemoteAction(url, btn, successText, failMessage) {
+        const label = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '...';
+        function failed(why) { btn.textContent = 'Failed'; say(why); }
+        fetch(url, { method: 'POST' })
+            .then((response) => response.json().then((data) => ({ ok: response.ok, data: data })))
+            .then(({ ok, data }) => {
+                if (ok && data.ok) { btn.textContent = successText; } else { failed((data && data.message) || failMessage); }
+            })
+            .catch(() => failed("The app didn't answer. Is it still running?"))
+            .finally(() => {
+                setTimeout(function () { btn.disabled = false; btn.textContent = label; }, 1500);
+            });
+    }
+    function openInGame(typeId, btn) {
+        postRemoteAction('/open_in_game/market/' + typeId, btn, 'Opened', "Couldn't open the market window in EVE.");
+    }
+    function setWaypoint(locationId, btn) {
+        postRemoteAction('/open_in_game/waypoint/' + locationId, btn, 'Set', "Couldn't set the waypoint in EVE.");
+    }
+
+    // THE SELECTED ROW: by clicking it, or by opening it in game (the maintainer,
+    // 2026-12-17: "I want it to act like I just clicked that row to
+    // highlight it"). One mark either way, and what the row's
+    // template.row-facts holds shows in the strip under the table.
+    //
+    // Marked BEFORE the request goes out, not after it succeeds. This is
+    // a record of where YOU are on the page, which is true the moment you
+    // click -- and if ESI is down, that is exactly when you most need to
+    // remember which row you had reached.
+    //
+    // factsOf(row), if given, makes what goes in the strip instead, for a
+    // table too long to carry it on every row.
+    function wireRowStrip(table, strip, factsOf) {
+        function markRow(row) {
+            const kept = row && row.querySelector('template.row-facts');
+            const facts = kept ? kept.content.cloneNode(true) : row && factsOf && factsOf(row);
+            if (!facts) { return; }
+            table.querySelectorAll('tr.just-opened').forEach(function (other) {
+                if (other !== row) { other.classList.remove('just-opened'); }
+            });
+            row.classList.add('just-opened');
+            strip.classList.remove('muted');
+            strip.replaceChildren(facts);
+        }
+        // On the way down, so the mark is made before the button's own click.
+        table.addEventListener('click', function (event) {
+            const button = event.target.closest('button');
+            if (!button || button.classList.contains('action-btn')) { markRow(event.target.closest('tbody tr')); }
+        }, true);
+    }
+
+    // A button with data-sure asks once more, on itself: the first click
+    // changes what it says, the second one means it.
+    document.addEventListener('click', function (event) {
+        const btn = event.target.closest('button[data-sure]');
+        if (!btn || btn.dataset.asked) { return; }
+        event.preventDefault();
+        const label = btn.textContent;
+        btn.dataset.asked = '1';
+        btn.textContent = btn.dataset.sure;
+        btn.classList.add('bad');
+        setTimeout(function () { btn.textContent = label; btn.classList.remove('bad'); delete btn.dataset.asked; }, 4000);
+    }, true);
+
+    // The tabs of a one-screen page, and the box that finds an item in them.
+    // Every list is already in the page, so all of it is show and hide:
+    // instant, and a sort survives it.
+    //
+    // key is where the open tab is remembered. sessionStorage, because a
+    // button on a row or a new scan loads the page again, and being thrown
+    // back to the first tab each time would make working down a list
+    // impossible. leaveOut(row, table) can hide a row for a reason of the
+    // page's own.
+    function wireTabs(key, leaveOut) {
+        const tabs = Array.from(document.querySelectorAll('.view-tabs [role="tab"]'));
+        const find = document.getElementById('find-item');
+        function remember(name) { try { sessionStorage.setItem(key, name); } catch (e) { /* not kept */ } }
+        function remembered() { try { return sessionStorage.getItem(key); } catch (e) { return null; } }
+
+        function narrow() {
+            const wanted = find ? find.value.trim().toLowerCase() : '';
+            document.querySelectorAll('.pane .list').forEach(function (table) {
+                Array.from(table.rows).slice(1).forEach(function (row) {
+                    row.hidden = (wanted !== '' && !row.cells[0].textContent.toLowerCase().includes(wanted))
+                        || Boolean(leaveOut && leaveOut(row, table));
+                });
+            });
+        }
+        function open(name) {
+            const tab = tabs.find(function (t) { return t.dataset.pane === name; }) || tabs[0];
+            tabs.forEach(function (t) {
+                const on = t === tab;
+                t.setAttribute('aria-selected', String(on));
+                t.tabIndex = on ? 0 : -1;
+                document.getElementById('pane-' + t.dataset.pane).hidden = !on;
+            });
+            remember(tab.dataset.pane);
+        }
+        tabs.forEach(function (tab, i) {
+            tab.addEventListener('click', function () { open(tab.dataset.pane); });
+            tab.addEventListener('keydown', function (event) {
+                const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+                if (!step) { return; }
+                const next = tabs[(i + step + tabs.length) % tabs.length];
+                open(next.dataset.pane);
+                next.focus();
+            });
+        });
+        if (find) { find.addEventListener('input', narrow); }
+        if (tabs.length) { open(remembered()); }
+        narrow();      // the browser may have kept what was typed
+        return { open: open, narrow: narrow };
+    }
+
+    // A big round number, said in words next to the box it is typed in.
+    function iskInWords(box, words, atZero) {
+        function tell() {
+            const n = Number(box.value);
+            const unit = [[1e12, 'trillion'], [1e9, 'billion'], [1e6, 'million'], [1e3, 'thousand']].find((u) => n >= u[0]);
+            words.textContent = unit ? Number((n / unit[0]).toFixed(2)) + ' ' + unit[1] : (n ? '' : atZero || '');
+        }
+        box.addEventListener('input', tell);
+        tell();
+    }
+
+    // How old something is, counted from a fixed moment: a timer is slowed
+    // down while the window is hidden, and this has to be right when he comes
+    // back to it. data-seconds is its age when the page was made, data-new
+    // what to say in the first minute, data-old what to say after, with {}
+    // for the number.
+    (function () {
+        const all = Array.from(document.querySelectorAll('[data-seconds][data-old]')).map(function (el) {
+            return { el: el, since: Date.now() - el.dataset.seconds * 1000 };
+        });
+        if (!all.length) { return; }
+        function tell() {
+            all.forEach(function (it) {
+                const minutes = Math.floor((Date.now() - it.since) / 60000);
+                it.el.textContent = minutes < 1 ? it.el.dataset.new
+                    : it.el.dataset.old.replace('{}', minutes < 120 ? minutes + ' min' : Math.floor(minutes / 60) + ' hours');
+            });
+        }
+        tell();
+        setInterval(tell, 15000);
+        document.addEventListener('visibilitychange', tell);
+    })();
+
+    // A .menu closes when you click somewhere else, or press Escape.
+    (function () {
+        function closeMenus(except) {
+            document.querySelectorAll('.menu[open]').forEach(function (menu) {
+                if (!except || !menu.contains(except)) { menu.open = false; }
+            });
+        }
+        document.addEventListener('click', function (event) { closeMenus(event.target); });
+        document.addEventListener('keydown', function (event) { if (event.key === 'Escape') { closeMenus(null); } });
     })();
 
     // ------------------------------------------------------------------
@@ -437,6 +1070,15 @@
                 document.body.removeChild(ta);
             }
         });
+    }
+
+    // The same as app.py's how_long, for a figure the page works out itself.
+    function howLong(seconds) {
+        const minutes = Math.round(seconds / 60);
+        if (minutes < 60) { return Math.max(minutes, 1) + ' min'; }
+        if (minutes < 24 * 60) { return Math.floor(minutes / 60) + ' h' + (minutes % 60 ? ' ' + minutes % 60 + ' min' : ''); }
+        const hours = Math.round(minutes / 60), days = Math.floor(hours / 24);
+        return days + (days === 1 ? ' day' : ' days') + (hours % 24 ? ' ' + hours % 24 + ' h' : '');
     }
 
     function copyShoppingList(dataElementId, btn, mode) {

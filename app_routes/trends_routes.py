@@ -28,7 +28,10 @@ app.py registers itself in `sys.modules["app"]` before importing any of
 these files (see the comment there), so `import app as _app` here always
 resolves to that one real, shared module object.
 """
+from datetime import date
+
 from arbitrage_calculator import TRADE_HUBS
+import db
 import event_calendar
 from flask import jsonify
 import market_browser
@@ -89,17 +92,32 @@ def trends():
             highs = [h["highest"] for h in history if h["highest"] is not None]
             lows = [h["lowest"] for h in history if h["lowest"] is not None]
             orders = [h["order_count"] or 0 for h in history]
+            # Per day of the period, not per day it traded: ESI leaves out
+            # the days with no sales (see market_history).
+            asked = date.today()
+            covered = max(1, (asked - date.fromisoformat(history[0]["date"])).days)
             stats = {
-                "days_covered": len(history),
-                "avg_daily_volume": sum(volumes) / len(volumes),
-                "avg_daily_orders": sum(orders) / len(orders),
+                "days_covered": covered,
+                "days_traded": len(history),
+                "avg_daily_volume": sum(volumes) / covered,
+                "avg_daily_orders": sum(orders) / covered,
                 "period_high": max(highs) if highs else None,
                 "period_low": min(lows) if lows else None,
                 "latest_average": history[-1]["average"],
                 "latest_date": history[-1]["date"],
             }
         elif not error:
-            error = f"No trade history found for this item at {hub} -- it may not trade there."
+            error = f"Nobody has traded this at {hub} in the time EVE keeps."
+
+    # Somewhere to start from, on a page that is otherwise empty until
+    # something has been typed.
+    traded_most = []
+    if view == "chart" and type_id is None:
+        conn = db.get_connection()
+        traded_most = [{"type_id": row[0], "name": row[1]} for row in conn.execute(
+            "SELECT t.type_id, i.name FROM transactions t JOIN items i ON i.type_id = t.type_id "
+            "GROUP BY t.type_id ORDER BY COUNT(*) DESC, i.name LIMIT 14")]
+        conn.close()
 
     warm_status = _app.TRENDS_WARM_JOB.status_only()
     movers_status, movers_results = _app.MOVERS_JOB.snapshot()
@@ -122,6 +140,7 @@ def trends():
         item_name=item_name,
         history=history,
         stats=stats,
+        traded_most=traded_most,
         error=error,
         catalog_warmed=market_browser.is_full_catalog_warmed(),
         trends_warm_status=warm_status,

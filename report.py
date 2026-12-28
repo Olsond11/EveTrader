@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import bisect
 from urllib.parse import parse_qs, urlparse
 
+import db
 from db import get_connection, is_corp_assets_enabled, CORP_SYNC_FAILURE_LIMIT
 from arbitrage_calculator import get_effective_fee_components
 import market_universe
@@ -94,6 +95,23 @@ def profit_range_from_referrer(referrer):
     return {}
 
 
+# The filters on My Orders. "all" is the default and has no address of its own.
+ORDER_FILTERS = ("undercut", "below", "sell", "buy")
+
+
+def order_filter_from_referrer(referrer):
+    """
+    {"show": key} from a My Orders URL, or {}: profit_range_from_referrer
+    for the other page, so Refresh and the hub picker come back to the
+    orders that were being looked at. Validated the same way.
+    """
+    try:
+        values = parse_qs(urlparse(referrer or "").query).get("show") or []
+    except ValueError:
+        return {}
+    return {"show": values[0]} if values and values[0] in ORDER_FILTERS else {}
+
+
 def _since_clause(column, since, first=True):
     """
     ("AND col >= ?", [since]) or ("", []) -- so each query below can splice
@@ -107,9 +125,17 @@ def _since_clause(column, since, first=True):
     return f"{keyword} {column} >= ?", [since]
 
 
+# What placing or repricing an order costs. In a player structure that is
+# two journal entries: the owner's share as brokers_fee and the SCC's as
+# market_provider_tax. Until 2026-12-23 the second was thrown away when the
+# journal was read, so ESI's 30 days are as far back as there are any.
+# Negative only: a structure's owner is PAID one.
+BROKER_FEES_SQL = "(ref_type = 'brokers_fee' OR (ref_type = 'market_provider_tax' AND amount < 0))"
+
+
 def get_broker_fees_by_type_id(since=None):
     """
-    Attributes each brokers_fee journal entry to the item (type_id) of
+    Attributes each broker fee in the journal to the item (type_id) of
     the order that caused it, via an EXACT match between the fee's
     journal timestamp and an order's ESI "issued" value at that instant.
 
@@ -164,6 +190,27 @@ def get_broker_fees_by_type_id(since=None):
     subsets of fees_by_type_id, and together with the side-ambiguous
     portion folded into unattributed_total, they account for all of it).
     """
+    fees_by_type_id = {}
+    buy_fees_by_type_id = {}
+    sell_fees_by_type_id = {}
+    unattributed_total = 0.0
+    for _date, fee, type_id, is_buy in _attributed_broker_fees(since):
+        if type_id is None:
+            unattributed_total += fee
+            continue
+        side = buy_fees_by_type_id if is_buy else sell_fees_by_type_id
+        for totals in (fees_by_type_id, side):
+            totals[type_id] = totals.get(type_id, 0.0) + fee
+    return fees_by_type_id, unattributed_total, buy_fees_by_type_id, sell_fees_by_type_id
+
+
+def _attributed_broker_fees(since=None):
+    """
+    [(date, fee, type_id, is_buy)] for every broker fee charged, with
+    type_id and is_buy None where it can't be tied to one item and side.
+    The matching itself; get_broker_fees_by_type_id explains the method
+    and totals it, and get_profit_timeseries needs the dates.
+    """
     conn = get_connection()
     cur = conn.cursor()
 
@@ -188,14 +235,14 @@ def get_broker_fees_by_type_id(since=None):
 
     since_sql, since_params = _since_clause("date", since, first=False)
     cur.execute(
-        f"SELECT date, amount FROM journal_entries WHERE ref_type = 'brokers_fee' {since_sql}",
+        f"SELECT date, amount FROM journal_entries WHERE {BROKER_FEES_SQL} {since_sql}",
         since_params,
     )
-    fees_by_type_id = {}
-    buy_fees_by_type_id = {}
-    sell_fees_by_type_id = {}
-    unattributed_total = 0.0
-    for date, amount in cur.fetchall():
+    fee_rows = cur.fetchall()
+    conn.close()
+
+    attributed = []
+    for date, amount in fee_rows:
         fee = abs(amount)
         candidates = candidates_by_issued.get(date)
         # Ambiguity check is on type_id alone, same as before an
@@ -207,27 +254,23 @@ def get_broker_fees_by_type_id(since=None):
         # separately below.
         type_ids = {c[0] for c in candidates} if candidates else set()
         if len(type_ids) != 1:
-            unattributed_total += fee
+            attributed.append((date, fee, None, None))
             continue
 
         type_id = next(iter(type_ids))
 
         is_buy_values = {c[1] for c in candidates if c[0] == type_id}
         if is_buy_values == {1}:
-            fees_by_type_id[type_id] = fees_by_type_id.get(type_id, 0.0) + fee
-            buy_fees_by_type_id[type_id] = buy_fees_by_type_id.get(type_id, 0.0) + fee
+            attributed.append((date, fee, type_id, True))
         elif is_buy_values == {0}:
-            fees_by_type_id[type_id] = fees_by_type_id.get(type_id, 0.0) + fee
-            sell_fees_by_type_id[type_id] = sell_fees_by_type_id.get(type_id, 0.0) + fee
+            attributed.append((date, fee, type_id, False))
         else:
             # The item is known but the side isn't (is_buy_order is NULL
             # on every candidate, or -- shouldn't happen -- candidates
             # disagree). Don't guess which side to charge it against;
             # treat it the same as a fee that couldn't be matched at all.
-            unattributed_total += fee
-
-    conn.close()
-    return fees_by_type_id, unattributed_total, buy_fees_by_type_id, sell_fees_by_type_id
+            attributed.append((date, fee, None, None))
+    return attributed
 
 
 def _get_reconciled_holdings_by_type(character_id=None, usable_at_location_id=None,
@@ -475,6 +518,38 @@ def resolve_corp_asset_locations(cur, corp_ids):
             depth += 1
         resolved[item_id] = (current_id, in_safety)
     return resolved
+
+
+def station_of(location_id):
+    """
+    The station or structure a blueprint is really at, from the
+    location_id it is stored with.
+
+    USE THIS BEFORE COMPARING, NAMING OR PRICING BY A BLUEPRINT'S LOCATION.
+    A corp blueprint's is its Office's item_id (see
+    resolve_corp_asset_locations). Everything that forgot has been wrong
+    without saying so, and it was forgotten again and again:
+
+      * 2026-10-03 and -04, the shopping list and Buildable now;
+      * 2026-12-24, the job page and Potential inventions. They took the
+        install cost of the system he SELLS in, where the index was 7.76%
+        and not 3.49%, so his came out about twice what EVE charged;
+      * also 2026-12-24, "build parts that save 10%". It looked for a
+        blueprint at the station and never found a corp one, so for those
+        it had never once suggested anything.
+
+    An Office that can't be placed keeps its own id, which is no station.
+    """
+    conn = get_connection()
+    cur = conn.cursor()
+    owner = cur.execute("SELECT corporation_id FROM corporation_assets WHERE item_id = ?",
+                        (location_id,)).fetchone()
+    if owner is not None:
+        places = db.remembered(("corp asset places", owner[0]),
+                               lambda: resolve_corp_asset_locations(cur, [owner[0]]))
+        location_id = places[location_id][0]
+    conn.close()
+    return location_id
 
 
 def resolve_character_asset_locations(cur, character_id=None):
@@ -1270,16 +1345,10 @@ def listing_fee_components():
     journal, not a fee still waiting ahead of the sale. Only the sales
     tax is still ahead. See get_breakeven_by_type.
     """
-    sales_tax_rate, broker_fee_rate, source = get_effective_fee_components()
-    import arbitrage_calculator
     import station_trading
     import app as _app_module
-    listing_location_id = station_trading.HUB_STATIONS.get(_app_module.get_default_hub())
-    venue = arbitrage_calculator.get_broker_fee_rate_for(
-        listing_location_id, skill_broker_rate=broker_fee_rate)
-    if venue["source"] == "venue":
-        source = "venue"
-    return sales_tax_rate, venue["rate"], source
+    return get_effective_fee_components(
+        station_trading.HUB_STATIONS.get(_app_module.get_default_hub()))
 
 
 def breakeven_price(avg_cost, sunk_buy_fee, qty, fee_fraction, sunk_sell_fee=0.0):
@@ -1365,23 +1434,34 @@ def get_breakeven_by_type(listed_only=False):
 
     out = {}
     for type_id, (_name, qty, avg_cost, _value) in holdings_by_type.items():
+        sunk_sell_fee = sell_fee_for_held.get(type_id, 0.0)
+        listed = min(listed_qty_by_type.get(type_id, 0), qty)
         if listed_only:
             fee_fraction = sales_tax_rate
+            # The floor of a unit that IS listed. sell_fee_for_held is
+            # the bill for the listed units only (see
+            # get_prorated_sell_fees), and breakeven_price spreads what
+            # it is given over all `qty` held -- right for a Holdings row
+            # that averages listed and unlisted together, but here it
+            # would let stock in a hangar pay part of a listed unit's
+            # fee and set the floor too low.
+            if listed:
+                sunk_sell_fee *= qty / listed
         else:
-            listed = min(listed_qty_by_type.get(type_id, 0), qty)
             unlisted_fraction = (qty - listed) / qty if qty else 1.0
             fee_fraction = sales_tax_rate + broker_rate * unlisted_fraction
         price = breakeven_price(
             avg_cost, buy_fee_for_held.get(type_id, 0.0), qty, fee_fraction,
-            sunk_sell_fee=sell_fee_for_held.get(type_id, 0.0))
+            sunk_sell_fee=sunk_sell_fee)
         if price is not None:
             out[type_id] = price
     return out
 
 
-def get_listed_qty_by_type():
+def get_listed_qty_by_type(issued_since=None):
     """
     How many units of each type are sitting in an open SELL order.
+    issued_since keeps only orders posted or repriced on or after it.
 
     Holdings counts this stock as held (it is his, and it is capital tied
     up), so the Location column has to be able to say where it is --
@@ -1389,10 +1469,11 @@ def get_listed_qty_by_type():
     reads like missing data rather than "it's on the market".
     """
     conn = get_connection()
-    rows = conn.execute("""
+    since_sql, since_params = _since_clause("issued", issued_since, first=False)
+    rows = conn.execute(f"""
         SELECT type_id, SUM(volume_remain) FROM character_orders
-        WHERE is_buy_order = 0 GROUP BY type_id
-    """).fetchall()
+        WHERE is_buy_order = 0 {since_sql} GROUP BY type_id
+    """, since_params).fetchall()
     conn.close()
     return {row[0]: row[1] or 0 for row in rows if row[1]}
 
@@ -1423,99 +1504,120 @@ def get_produced_type_ids():
 def get_prorated_buy_fees(buy_fees_by_type_id=None, holdings_by_type=None):
     """
     Splits each type_id's sunk buy-side broker fee (from
-    get_broker_fees_by_type_id()'s buy_fees_by_type_id) between the
-    portion that's already realized -- units sold via flips -- and the
-    portion still sitting in inventory, by quantity:
-    sold_fraction = qty_sold / (qty_sold + qty_held).
+    get_broker_fees_by_type_id()'s buy_fees_by_type_id) between the units
+    already sold via flips and the units still in inventory.
 
     Why prorate instead of an all-or-nothing split: a buy order's broker
     fee is a ONE-TIME cost for the whole order, not a per-unit cost paid
     again for each unit. Buy 100 units in one order (one 1,000 ISK fee),
     sell 60, still hold 40: the true fee-load is 10 ISK/unit, spread
     evenly, so 600 ISK belongs against the realized 60 and 400 ISK
-    belongs against the still-held 40. Charging the full 1,000 ISK
-    against the realized side (what get_profit_by_item() did before this
-    existed) overstates realized cost; charging none of it against the
-    held side (what get_holdings_with_cost_basis() did before this,
-    behind a zero-flips-only guard) understates it. This generalizes
-    both: when qty_sold is 0, sold_fraction is 0 and the whole fee lands
-    on holdings -- the old zero-flips special case falls out of the
-    formula on its own instead of needing a separate branch.
+    belongs against the still-held 40.
 
-    qty_sold comes straight from the flips table; qty_held comes from
-    the same character_assets-reconciled figure
-    get_holdings_with_cost_basis() shows (via
-    _get_reconciled_holdings_by_type(), passed in as holdings_by_type
+    "Spread evenly" means over every unit BOUGHT (2026-12-22), not over
+    sold + held. Those differ whenever some of a purchase was used up
+    outside the market -- built with, fitted, plugged in, lost -- and
+    dividing by sold + held made whatever was left carry the fee for the
+    units that were gone: buy a stockpile of a mineral, build with all but
+    two units, sell those two, and the two were charged the whole
+    stockpile's fee. The used-up units' share is in neither returned dict; it
+    still counts in get_total_broker_fees()'s account-wide total and
+    shows on the Overview's "other broker fees" line.
+
+    qty_held comes from the same character_assets-reconciled figure
+    get_holdings_with_cost_basis() shows (passed in as holdings_by_type
     when the caller already has it, to avoid computing it twice on the
     same page load).
 
-    A type_id can have an attributed buy fee but end up with neither a
-    sold nor a held quantity here (e.g. everything from a tracked buy
-    order was later consumed outside the market entirely -- an industry
-    job, a loss, a contract). There's nothing to prorate against there,
-    so that fee is left out of both returned dicts rather than guessed
-    at; it still counts in get_total_broker_fees()'s account-wide total,
-    just not broken out per item.
-
     Returns (buy_fee_for_sold_by_type_id, buy_fee_for_held_by_type_id),
-    each {type_id: isk}, both subsets of buy_fees_by_type_id.
+    each {type_id: isk}, together never more than buy_fees_by_type_id.
     """
     if buy_fees_by_type_id is None:
         _, _, buy_fees_by_type_id, _ = get_broker_fees_by_type_id()
-    return _prorate_fees_by_quantity(buy_fees_by_type_id, holdings_by_type,
-                                     include_listed=False)
 
-
-def _prorate_fees_by_quantity(fees_by_type_id, holdings_by_type=None,
-                              include_listed=True):
-    """
-    The shared core of get_prorated_buy_fees / get_prorated_sell_fees:
-    split each type's one-time order fee between units already sold and
-    units still held, by quantity. See get_prorated_buy_fees' docstring
-    for why proration rather than an all-or-nothing split.
-
-    include_listed decides what "still held" means when this has to look
-    holdings up itself. The sell side says True: stock sitting in the
-    very order that was charged the fee is exactly the stock the fee
-    rides on, and leaving it out would push the whole fee onto the sold
-    units again. The buy side keeps the original False so nothing about
-    the existing buy-fee numbers moves.
-    """
+    # include_listed=False: unchanged from before the sell side existed.
+    held = _held_qty_by_type(holdings_by_type, include_listed=False)
+    matched, _unmatched = _sold_units_by_type()
     conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT type_id, SUM(quantity) FROM flips GROUP BY type_id")
-    qty_sold_by_type = dict(cur.fetchall())
+    # Negative transaction_ids are delivered manufacturing jobs, not
+    # purchases (see manufactured_lots.py) -- no buy order, no fee.
+    bought = dict(conn.execute("""
+        SELECT type_id, SUM(quantity) FROM transactions
+        WHERE is_buy = 1 AND transaction_id > 0 GROUP BY type_id
+    """).fetchall())
     conn.close()
 
+    # max(): a purchase older than ESI's wallet history leaves stock
+    # behind with no transaction to count, and the shares must never add
+    # up to more than the fee.
+    covered = {type_id: max(bought.get(type_id, 0),
+                            matched.get(type_id, 0) + held.get(type_id, 0))
+               for type_id in buy_fees_by_type_id}
+    return _share_fees(buy_fees_by_type_id, covered, matched, held)
+
+
+def _held_qty_by_type(holdings_by_type, include_listed):
+    """{type_id: units held}, from holdings the caller already has or
+    looked up here."""
     if holdings_by_type is None:
         holdings_by_type, _ = _get_reconciled_holdings_by_type(
             include_listed=include_listed)
-    qty_held_by_type = {type_id: row[1] for type_id, row in holdings_by_type.items()}
+    return {type_id: row[1] for type_id, row in holdings_by_type.items()}
 
+
+def _sold_units_by_type(since=None):
+    """
+    (matched, unmatched) units sold per type_id: matched to a purchase
+    (flips), and sold with no purchase on record (unmatched_sales).
+
+    Two dicts because every caller needs both, for different things: only
+    MATCHED units have a row in Profit by Item, but BOTH kinds went
+    through a sell order and share its broker fee.
+    """
+    conn = get_connection()
+    since_sql, since_params = _since_clause("closed_date", since)
+    matched = dict(conn.execute(
+        f"SELECT type_id, SUM(quantity) FROM flips {since_sql} GROUP BY type_id",
+        since_params).fetchall())
+    since_sql, since_params = _since_clause("date", since)
+    unmatched = dict(conn.execute(
+        f"SELECT type_id, SUM(quantity) FROM unmatched_sales {since_sql} GROUP BY type_id",
+        since_params).fetchall())
+    conn.close()
+    return matched, unmatched
+
+
+def _share_fees(fees_by_type_id, covered, sold, held):
+    """
+    Give `sold` and `held` units their per-unit share of each fee, where
+    `covered` is every unit the fee was paid for. The one place fee
+    division happens, for both sides and every time range.
+
+    Units in `covered` that are in neither group keep their share, so it
+    comes back in neither dict. That is the point: before 2026-12-22 the
+    divisor was sold + held, and any unit missing from both silently
+    pushed its fee onto the ones that were there.
+    """
     fee_for_sold = {}
     fee_for_held = {}
     for type_id, fee in fees_by_type_id.items():
-        qty_sold = qty_sold_by_type.get(type_id, 0)
-        qty_held = qty_held_by_type.get(type_id, 0)
-        total_qty = qty_sold + qty_held
-        if total_qty <= 0:
+        units = covered.get(type_id, 0)
+        if units <= 0:
             continue
-
-        sold_fraction = qty_sold / total_qty
-        if qty_sold:
-            fee_for_sold[type_id] = fee * sold_fraction
-        if qty_held:
-            fee_for_held[type_id] = fee * (1 - sold_fraction)
-
+        if sold.get(type_id):
+            fee_for_sold[type_id] = fee * sold[type_id] / units
+        if held.get(type_id):
+            fee_for_held[type_id] = fee * held[type_id] / units
     return fee_for_sold, fee_for_held
 
 
-def get_prorated_sell_fees(sell_fees_by_type_id=None, holdings_by_type=None):
+def get_prorated_sell_fees(sell_fees_by_type_id=None, holdings_by_type=None,
+                           since=None):
     """
-    The SELL side of exactly the same split (the maintainer, 2026-10-21: "Is there
-    a way for the breakeven point to adjust if I modify the order and pay
-    those fees after it has already been placed. This is something that
-    is done quite frequently").
+    The SELL side of the same split (the maintainer, 2026-10-21: "Is there a way
+    for the breakeven point to adjust if I modify the order and pay those
+    fees after it has already been placed. This is something that is done
+    quite frequently").
 
     Every reprice charges another broker fee -- CCP's formula is
     max(0, BR x (P2 - P1)) + (1 - RD) x BR x P2 on the order's total
@@ -1525,18 +1627,100 @@ def get_prorated_sell_fees(sell_fees_by_type_id=None, holdings_by_type=None):
     however many times an order has been modified, what it actually cost
     is what shows up here.
 
-    Prorated for the same reason the buy side is: posting 100 units costs
-    one fee for the whole order, so if 60 have sold and 40 are still up,
-    60% of that fee belongs against the realized profit and 40% rides on
-    the stock still sitting there. get_profit_by_item() used to charge
-    100% of it against the sold units; now the two sides split it and the
-    same ISK is never counted twice.
+    WHICH UNITS SHARE IT (2026-12-22). Every unit that was put on the
+    market: sold with a known purchase, sold WITHOUT one (loot, mined,
+    built, moved in), and still sitting in an open sell order.
+
+    The maintainer reported an item showing a large loss "and that isn't true". He
+    had bought about a hundred of it and sold them at a profit; he had
+    also looted and sold fifty times as many. The fees for listing ALL of
+    them were charged to the hundred that had a purchase on record,
+    because the old divisor was flips + holdings and looted sales are in
+    neither. The real share was a fiftieth of what the page said.
+
+    Stock in a hangar is NOT in the divisor. It was before, which was
+    wrong the other way: it paid no listing fee, so counting it moved
+    fees off real sales and onto the breakeven of units that will pay
+    their own fee later. Checked against the fee and volume of each
+    individual order in order_change_log, summed over every item on a
+    real account: the old split was off by seven times as much as this.
+
+    since: the same split for one time range, where the fees passed in
+    must be that range's. Units sold inside it, plus units in open orders
+    that were posted or repriced inside it -- `issued` is reset by a
+    reprice, so that is exactly the set of open orders with a fee in the
+    range. Before this, a range charged the whole fee to whatever had
+    sold: list 1,300, sell 3, and those 3 paid for all 1,300.
 
     Returns (sell_fee_for_sold_by_type_id, sell_fee_for_held_by_type_id).
+    The second covers held units that are LISTED, so it is the bill for
+    those units, not an average over everything held.
     """
     if sell_fees_by_type_id is None:
-        _, _, _, sell_fees_by_type_id = get_broker_fees_by_type_id()
-    return _prorate_fees_by_quantity(sell_fees_by_type_id, holdings_by_type)
+        _, _, _, sell_fees_by_type_id = get_broker_fees_by_type_id(since=since)
+    covered, matched, listed_and_held = _sell_fee_units(
+        sell_fees_by_type_id, holdings_by_type, since)
+    return _share_fees(sell_fees_by_type_id, covered, matched, listed_and_held)
+
+
+def get_untracked_sell_fee_shares(since=None):
+    """
+    {type_id: fraction of its sell fees paid for stock with no purchase
+    on record} -- loot, mined or built stock, sold or still listed.
+
+    It is what is LEFT of each fee after the sold and held units above
+    have taken their share, not a second way of counting the same units.
+    """
+    _, _, _, sell_fees = get_broker_fees_by_type_id(since=since)
+    covered, matched, listed_and_held = _sell_fee_units(sell_fees, None, since)
+    return {type_id: 1 - (matched.get(type_id, 0) + listed_and_held[type_id]) / units
+            for type_id, units in covered.items()
+            if units > matched.get(type_id, 0) + listed_and_held[type_id]}
+
+
+def get_untracked_sell_fees(since=None):
+    """
+    Broker fees paid to sell stock with no purchase on record.
+
+    Left out of the Overview's "Net after fees" (the maintainer, 2026-12-22). The
+    revenue from those sales is not in that figure, because the profit on
+    them is unknown; taking the fee off anyway made the net read low by a
+    cost whose income was nowhere on the card.
+
+    Only fees matched to an order can be recognised, so any for loot
+    among the unattributed ones are still subtracted.
+    """
+    _, _, _, sell_fees = get_broker_fees_by_type_id(since=since)
+    return sum(sell_fees[type_id] * share
+               for type_id, share in get_untracked_sell_fee_shares(since).items())
+
+
+def _sell_fee_units(type_ids, holdings_by_type, since):
+    """
+    (covered, matched, listed_and_held) units per type_id, as
+    get_prorated_sell_fees describes them.
+    """
+    matched, unmatched = _sold_units_by_type(since)
+    listed = get_listed_qty_by_type(issued_since=since)
+    held = _held_qty_by_type(holdings_by_type, include_listed=True)
+
+    covered = {}
+    listed_and_held = {}
+    for type_id in type_ids:
+        sold_units = matched.get(type_id, 0) + unmatched.get(type_id, 0)
+        listed_units = listed.get(type_id, 0)
+        held_units = held.get(type_id, 0)
+        if sold_units + listed_units:
+            covered[type_id] = sold_units + listed_units
+            # Listed loot has no lot, so it isn't "held" here; its share
+            # stays out of both dicts, the same as loot already sold.
+            listed_and_held[type_id] = min(listed_units, held_units)
+        else:
+            # Posted, then cancelled with nothing sold: the fee is spent
+            # and the stock it was spent on is back in the hangar.
+            covered[type_id] = held_units
+            listed_and_held[type_id] = held_units
+    return covered, matched, listed_and_held
 
 
 def get_net_profit_by_type_id(since=None):
@@ -1647,8 +1831,8 @@ def _profit_rows_with_type(since=None):
     # the fraction of it corresponding to units that actually sold
     # belongs against realized profit; the rest belongs to whatever's
     # still held, and shows up in get_holdings_with_cost_basis() instead.
-    # The sell-side portion isn't prorated -- it's charged here in full,
-    # same as before.
+    # The sell-side portion is split the same way, over every unit that was
+    # put on the market (see get_prorated_sell_fees).
     # Same window as the flips above, so the Broker Fees column and the
     # cards can't disagree about which period they describe.
     _, _, buy_fees_by_type_id, sell_fees_by_type_id = get_broker_fees_by_type_id(since=since)
@@ -1672,78 +1856,69 @@ def _profit_rows_with_type(since=None):
     # entire window's buy fee onto whatever trickle sold inside it, while a
     # large stockpile charges almost none of it.
     #
-    # So on a windowed view each item carries only its SELL-side fees,
-    # which are directly attributable to sales that actually happened in
-    # the window and need no proration. The buy-side portion still counts
-    # in the whole-account `broker_fees` card and lands in the page's
-    # existing "fees not reflected in items" line, which exists precisely
-    # to carry fees the per-item rows can't claim -- so the page still
-    # foots exactly, and nothing is hidden.
+    # So on a windowed view each item carries only its SELL-side fees. The
+    # buy-side portion still counts in the whole-account `broker_fees` card
+    # and lands in the page's existing line for fees the per-item rows
+    # can't claim -- so the page still foots exactly, and nothing is hidden.
     #
-    # All-time (since=None) keeps the full proration unchanged: there the
-    # ratio and the fees describe the same population, which is the case
-    # it was designed for.
+    # The sell side CAN be split in a window, and since 2026-12-22 it is:
+    # units sold inside the window and orders posted inside it are both
+    # dated, so the fees and the units describe the same population. Until
+    # then this branch charged the whole window's fee to the units that
+    # happened to have sold, which turned profitable sales negative.
+    buy_fee_for_sold = {}
     if since is None:
         buy_fee_for_sold, _ = get_prorated_buy_fees(buy_fees_by_type_id)
-        # The sell side splits the same way as of 2026-10-21. Posting an
-        # order charges one fee for the whole order (and another on every
-        # reprice), so when part of it has sold and part is still up, the
-        # fee belongs to both. Charging all of it here -- which is what
-        # this did before -- overstated the cost of the units that sold
-        # AND left the stock still listed looking fee-free, which is
-        # exactly the stock whose floor has to carry it.
-        sell_fee_for_sold, _ = get_prorated_sell_fees(sell_fees_by_type_id)
-    else:
-        buy_fee_for_sold = {}
-        # Windowed: same reasoning as the buy side just above -- the
-        # ratio and the fees would describe different populations, so
-        # don't prorate, fall back to the whole fee.
-        sell_fee_for_sold = sell_fees_by_type_id
+    sell_fee_for_sold, _ = get_prorated_sell_fees(sell_fees_by_type_id, since=since)
 
     result = []
     for name, type_id, qty, gross, tax, net in rows:
         sell_fee = sell_fee_for_sold.get(type_id, 0.0)
         broker_fee = sell_fee + buy_fee_for_sold.get(type_id, 0.0)
         result.append((name, type_id, qty, gross, tax, broker_fee, net - broker_fee))
+    # Highest net first, by the net that is SHOWN. The query sorts before
+    # broker fees are taken off, so an item with heavy fees sat above ones
+    # that had earned more (found 2026-12-22).
+    result.sort(key=lambda row: -row[6])
     return result
 
 
-def get_unmatched_sales_by_item():
+def get_found_sales(since=None):
     """
-    Items sold on the market that matching.run_matching() couldn't match
-    to any bought lot -- stock that entered your inventory some way other
-    than a market buy (manufactured from a blueprint, mined and
-    reprocessed, looted, salvaged, moved in via contract or corp hangar,
-    an inheritance from before this tool existed, etc.) and then got sold
-    on the market. See Schema.sql's unmatched_sales comment for why this
-    can never become a flips row: there's no purchase price on record to
-    net against the sale price, so "profit" for these is genuinely
-    unknown, not zero -- these rows deliberately carry gross revenue only
-    and are kept OUT of get_profit_by_item()/grand_total_net so nothing
-    here gets counted as if it were free money. On an account that
-    manufactures or mines for market sale, this can be the majority of
-    total sell revenue -- worth checking against get_total_sell_value()
-    if the two numbers look far apart.
+    What he sold that was never bought and never built, as far as anybody
+    knows: loot, event items, what he mined, was given or got by contract.
+    See Schema.sql's unmatched_sales: with no cost on record the profit on
+    them is unknown, not zero and not all of it, so none of this is in the
+    profit figures. In December 2026 it was more than all the rest, and the
+    Overview only had it as a list of gross sales for all time.
 
-    Returns a list of (name, type_id, total_quantity, total_gross_value)
-    sorted by value descending.
+    {"rows": [(name, type_id, units, sold_for, fees, kept)], "sold_for",
+    "fees", "kept"}, the one that brought in the most first. Exact in total:
+    the fees are the sales tax and broker fees that are not on a sale with a
+    cost, so the two halves of the Overview come to everything he paid. An
+    item's share of the tax is by value.
     """
     conn = get_connection()
-    cur = conn.cursor()
-    # Same type_id-not-name grouping reasoning as get_profit_by_item().
-    cur.execute("""
-        SELECT items.name,
-               unmatched_sales.type_id,
-               SUM(unmatched_sales.quantity) AS total_quantity,
-               SUM(unmatched_sales.quantity * unmatched_sales.unit_price) AS total_value
-        FROM unmatched_sales
-        JOIN items ON unmatched_sales.type_id = items.type_id
-        GROUP BY unmatched_sales.type_id
-        ORDER BY total_value DESC
-    """)
-    rows = cur.fetchall()
+    since_sql, since_params = _since_clause("date", since)
+    sales = conn.execute(f"""
+        SELECT items.name, type_id, SUM(quantity), SUM(quantity * unit_price)
+        FROM unmatched_sales JOIN items USING (type_id) {since_sql}
+        GROUP BY type_id""", since_params).fetchall()
+    since_sql, since_params = _since_clause("closed_date", since)
+    tax_elsewhere = conn.execute(f"SELECT SUM(fees_total) FROM flips {since_sql}", since_params).fetchone()[0] or 0.0
     conn.close()
-    return rows
+    sold_for = sum(row[3] for row in sales)
+    tax = max(0.0, get_total_sales_tax(since) - tax_elsewhere) / sold_for if sold_for else 0.0
+    _, _, _, sell_fees = get_broker_fees_by_type_id(since=since)
+    broker = {type_id: sell_fees[type_id] * share for type_id, share in get_untracked_sell_fee_shares(since).items()}
+    rows = []
+    for name, type_id, units, value in sales:
+        fees = value * tax + broker.pop(type_id, 0.0)
+        rows.append((name, type_id, units, value, fees, value - fees))
+    rows.sort(key=lambda row: -row[3])
+    # Listed, and none of it sold yet.
+    fees = sum(row[4] for row in rows) + sum(broker.values())
+    return {"rows": rows, "sold_for": sold_for, "fees": fees, "kept": sold_for - fees}
 
 
 def get_total_broker_fees(since=None):
@@ -1773,7 +1948,7 @@ def get_total_broker_fees(since=None):
     cur.execute(f"""
         SELECT SUM(ABS(amount))
         FROM journal_entries
-        WHERE ref_type = 'brokers_fee' {since_sql}
+        WHERE {BROKER_FEES_SQL} {since_sql}
     """, since_params)
     row = cur.fetchone()
     conn.close()
@@ -1850,9 +2025,12 @@ def get_total_sell_value(since=None):
 
 def get_profit_timeseries(since=None, buckets=12):
     """
-    The four Overview figures bucketed across the selected range, for the
+    The Overview's figures bucketed across the selected range, for the
     sparkline on each card. Returns a list of `buckets` dicts, oldest
-    first: {start, end, gross, broker_fees, net, fee_rate, sell_value}.
+    first: {start, end, gross, broker_fees, untracked_fees, net, found,
+    fee_rate, sell_value}. net is gross - (broker_fees - untracked_fees), the
+    same sum as the card (see get_untracked_sell_fees), and found what is kept
+    of the sales with no cost on record, the same as get_found_sales.
 
     Twelve buckets regardless of range length, because that's the stat-tile
     sparkline contract -- the bucket WIDTH changes with the range (two hours
@@ -1884,7 +2062,7 @@ def get_profit_timeseries(since=None, buckets=12):
         earliest = []
         for sql in (
             "SELECT MIN(closed_date) FROM flips",
-            "SELECT MIN(date) FROM journal_entries WHERE ref_type = 'brokers_fee'",
+            f"SELECT MIN(date) FROM journal_entries WHERE {BROKER_FEES_SQL}",
             "SELECT MIN(date) FROM transactions WHERE is_buy = 0",
         ):
             value = cur.execute(sql).fetchone()[0]
@@ -1930,7 +2108,7 @@ def get_profit_timeseries(since=None, buckets=12):
         b_end = start + width * (i + 1)
         series.append({
             "start": b_start, "end": b_end,
-            "gross": 0.0, "broker_fees": 0.0, "sales_tax": 0.0, "net": 0.0,
+            "gross": 0.0, "broker_fees": 0.0, "untracked_fees": 0.0, "sales_tax": 0.0, "net": 0.0, "found": 0.0,
             "sell_value": 0.0, "fee_rate": None,
         })
 
@@ -1962,14 +2140,16 @@ def get_profit_timeseries(since=None, buckets=12):
         i = bucket_index(closed_date)
         if i is not None:
             series[i]["gross"] += (gross_profit or 0.0) - (fees_total or 0.0)
+            series[i]["found"] += fees_total or 0.0     # tax that is not on the found ones
+
+    untracked_shares = get_untracked_sell_fee_shares(since)
+    for date, fee, type_id, is_buy in _attributed_broker_fees(since):
+        i = bucket_index(date)
+        series[i]["broker_fees"] += fee
+        if type_id is not None and not is_buy:
+            series[i]["untracked_fees"] += fee * untracked_shares.get(type_id, 0.0)
 
     since_sql, since_params = _since_clause("date", since, first=False)
-    for date, amount in cur.execute(
-            f"SELECT date, ABS(amount) FROM journal_entries "
-            f"WHERE ref_type = 'brokers_fee' {since_sql}", since_params):
-        i = bucket_index(date)
-        if i is not None:
-            series[i]["broker_fees"] += amount or 0.0
 
     # Sales tax, so the sparkline measures the same thing as the card
     # above it. Kept in its own bucket key rather than folded into
@@ -1983,6 +2163,10 @@ def get_profit_timeseries(since=None, buckets=12):
             series[i]["sales_tax"] += amount or 0.0
 
     for date, value in cur.execute(
+            f"SELECT date, quantity * unit_price FROM unmatched_sales WHERE 1 {since_sql}", since_params):
+        series[bucket_index(date)]["found"] += value or 0.0
+
+    for date, value in cur.execute(
             f"SELECT date, quantity * unit_price FROM transactions "
             f"WHERE is_buy = 0 {since_sql}", since_params):
         i = bucket_index(date)
@@ -1991,7 +2175,8 @@ def get_profit_timeseries(since=None, buckets=12):
     conn.close()
 
     for b in series:
-        b["net"] = b["gross"] - b["broker_fees"]
+        b["net"] = b["gross"] - (b["broker_fees"] - b["untracked_fees"])
+        b["found"] -= b["sales_tax"] + b["untracked_fees"]
         if b["sell_value"]:
             b["fee_rate"] = (b["broker_fees"] + b["sales_tax"]) / b["sell_value"] * 100
     return series
@@ -2211,7 +2396,10 @@ def print_report():
     effective_fee_rate = (broker_fees / total_sell_value * 100) if total_sell_value else 0.0
 
     print(f"{'Total broker fees paid':<48}{-broker_fees:>20,.2f}")
-    print(f"{'TOTAL (after broker fees)':<48}{grand_total_net - broker_fees:>20,.2f}")
+    untracked_fees = get_untracked_sell_fees()
+    print(f"{'  of which on stock with no purchase record':<48}{-untracked_fees:>20,.2f}")
+    print(f"{'TOTAL (after the other broker fees)':<48}"
+          f"{grand_total_net - (broker_fees - untracked_fees):>20,.2f}")
     print(f"{'Effective broker fee rate (of sell volume)':<48}{effective_fee_rate:>19.2f}%")
 
     print()

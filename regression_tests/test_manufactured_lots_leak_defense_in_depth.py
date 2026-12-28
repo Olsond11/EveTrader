@@ -35,6 +35,7 @@ conn.commit()
 conn.close()
 
 import industry_calculator as ic
+test_support.block_market_prices()
 ic.get_material_requirements = lambda blueprint_type_id, runs, me: [{"type_id": 400, "quantity": 10}]
 # **kwargs so this stub survives price_materials gaining arguments -- it did
 # on 2026-10-03 (location_id/owned_breakdown/include_corp). A stub pinned to

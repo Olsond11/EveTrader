@@ -70,7 +70,7 @@ open(os.path.join(_TMP, "trends_script_populated.js"), "w", encoding="utf-8").wr
 print("script length:", len(script))
 
 # Button should NOT be disabled (status is "done", not "running")
-btn_section = re.search(r'<button type="button" class="action-btn" id="movers-scan-btn"[^>]*>', html)
+btn_section = re.search(r'<button type="button" class="btn primary" id="movers-scan-btn"[^>]*>', html)
 print("button tag:", btn_section.group(0) if btn_section else "NOT FOUND")
 assert btn_section and "disabled" not in btn_section.group(0), "button unexpectedly disabled after a completed scan"
 print("OK: button not disabled in 'done' state")

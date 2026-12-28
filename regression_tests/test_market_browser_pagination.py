@@ -18,8 +18,9 @@ PAGES = {
 }
 
 calls = []
+mb._ORDER_BOOK_CACHE.clear()
 
-def fake_get(url, params=None, timeout=None):
+def fake_get(url, params=None, timeout=None, **kwargs):
     calls.append(dict(params))
     page = params["page"]
     resp = MagicMock()
@@ -45,8 +46,19 @@ assert prices == [4.0, 9.0, 10.0], f"expected prices [4.0, 9.0, 10.0] present, g
 print("OK: the best price (4.0, on page 3) is present in the merged result -- not silently dropped")
 
 # Single-page case (X-Pages absent/1) must still work with exactly 1 request.
+#
+# CLEARING THE ORDER-BOOK CACHE FIRST (2026-12-17). fetch_region_order_book
+# keeps a 60s cache per (region, type_id) -- added because ranking a
+# loyalty store re-fetched the same turn-in item once per offer, against
+# the one endpoint ESI rate-limits. This case asks for the same
+# (10000002, 34) the pagination case above just fetched, so without this
+# it is served from cache and makes ZERO requests: the assertion below
+# failed with "got 0", which is the cache working rather than pagination
+# breaking. A test about pagination should not depend on cache state in
+# either direction.
+mb._ORDER_BOOK_CACHE.clear()
 calls.clear()
-def fake_get_single_page(url, params=None, timeout=None):
+def fake_get_single_page(url, params=None, timeout=None, **kwargs):
     calls.append(dict(params))
     resp = MagicMock()
     resp.raise_for_status = lambda: None

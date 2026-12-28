@@ -788,13 +788,70 @@ review)
       test parses that section to keep it that way -- uninstalling must
       not destroy the database, the saved logins and months of market
       history.
-    * **Console stays on.** It is where a startup failure, a port clash
-      and the fallback address appear, and the browser opening by itself
-      means nobody has to read it to use the app. Revisit with pywebview,
-      or `console=False` plus a log file, once failures are rare.
+    * **Console removed, log file added. DECIDED 2026-12-12**, the maintainer,
+      reversing the previous day's call: "if pushing to get rid of the
+      console and create logs makes it easier for testing and bugs, go
+      ahead with the next step." The reason is the one this plan had
+      already flagged as worth revisiting: a console is a poor way to
+      RECEIVE a bug report, because it scrolls away, it gets
+      screenshotted partially, and closing the window destroys the
+      evidence.
 
-    Still open here: **rebuild the exe** (the one in `dist/` is from
-    2026-09-16 and predates months of work), and **code signing**.
+      What the earlier bullet checked still stands and is worth keeping,
+      because it is the usual blocker and turns out not to apply:
+      PyInstaller sets `sys.stdout` and `sys.stderr` to None in windowed
+      mode, which normally makes every `print()` raise. CPython's
+      `print()` returns silently when stdout is None (tested), and
+      nothing outside the CLI tools writes to those streams directly --
+      so dropping the console discards output rather than crashing on
+      it. The log file is what makes that output recoverable.
+
+      `console=False` in the spec (verified by reading the built exe's PE
+      subsystem byte: 2 = WINDOWS_GUI), and `app_log.install()` is now
+      the FIRST thing `app.py` does. It replaces `sys.stdout` and
+      `sys.stderr` with a tee that writes to
+      `%APPDATA%\EveTrader\eve_trader.log`, rotating at 1 MB keeping two
+      older files. In a checkout stdout still exists, so output goes to
+      both the terminal and the file and nothing about working on the app
+      changes; only the FILE copy is timestamped.
+
+      Streams were redirected rather than ~127 print() calls rewritten
+      onto `logging` -- the redirect catches every one of them, including
+      the ones in libraries, and needs no call site to change.
+
+      WHAT THE FIRST REAL FROZEN RUN TAUGHT, and the reason that run
+      mattered: Flask's startup banner goes through Click, which on
+      Windows writes **bytes** to the stream. `_Tee.write()` did
+      `str(text)`, which on a bytes object yields its REPR -- so the log
+      contained literal `b" * Serving Flask app 'app'\r\n"` text, and
+      because a repr escapes the newline instead of containing one, the
+      line buffer never flushed and three unrelated messages ran together
+      on one line. Fixed by decoding bytes, stripping the trailing CR,
+      and exposing a `.buffer` so a caller wanting the binary stream
+      finds one instead of falling back to pushing bytes at `write()`.
+
+      None of that is reachable from a checkout, where stdout is an
+      ordinary text stream and nothing writes bytes at it -- which is
+      exactly why the packaged build has to be RUN, not just built. The
+      suite now covers all three behaviours and all three reverts fail
+      it.
+
+    * **Its own window, DONE 2026-12-22** (the maintainer: "work on making it a full
+      contained app"). `app_window.py`: pywebview, showing the same pages
+      in WebView2, the Edge engine that comes with Windows. The browser is
+      still there for a machine without it, for a window that won't open,
+      and for whoever prefers it (Settings -> Window).
+    * **A folder instead of one exe, 2026-12-22.** `dist\EveTrader\`, with
+      `EveTrader.exe` in it. One file unpacked itself into a temp folder on
+      every start. Build with `-y`, or PyInstaller stops to ask about the
+      folder from last time:
+
+          .\.venv\Scripts\python.exe -m PyInstaller -y eve_trader.spec
+
+      then compile `installer.iss`. The installer asks for a running copy
+      to be closed first (`AppMutex`).
+
+    Still open here: **code signing** (declined, see step 5).
 11. ~~Clean up the credential-hygiene items (`Test_auth.py`,
     `ESI_CLIENT_ID.env`).~~ **Both deleted 2026-09-16**, along with
     `test_quick_scan.py` and the `diagnose_*.py` scripts. What's left is
@@ -811,10 +868,8 @@ tried a fresh install.
 
 What is actually left, in order:
 
-1. **Rebuild the exe.** The one in `dist/` is from 2026-09-16 and predates
-   the LP store, public contracts, the Contracts page, two trade hubs, the
-   WAL fix, the sellability work and both items above it here.
-   `pyinstaller eve_trader.spec`, then `iscc installer.iss`.
+1. ~~**Rebuild the exe.**~~ Done many times since; see step 10 for the
+   command.
 2. **Decide the application ID question** (step 7). No longer a blocker in
    either direction: Settings can supply one, so the only decision is
    whether a zero-setup first run is wanted enough to bake a default in.

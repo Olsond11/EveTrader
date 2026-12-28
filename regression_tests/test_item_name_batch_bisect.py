@@ -143,11 +143,12 @@ except AssertionError as exc:
 else:
     raised = False
 assert raised, "a 5xx has to propagate, the way it always did"
-assert len(calls) == 1, ("and must not be bisected", len(calls))
+assert [len(batch) for batch in calls] == [len(REAL)] * 2, (
+    "asked once more, whole, and not bisected", [len(batch) for batch in calls])
 assert not esi_client._UNRESOLVABLE_TYPE_IDS, (
     "nor may an outage mark good ids dead for the rest of the process",
     esi_client._UNRESOLVABLE_TYPE_IDS)
-print("   503 -> raised after 1 request, nothing cached as unresolvable")
+print("   503 -> asked twice, raised, nothing cached as unresolvable")
 
 print()
 print("ALL CASES PASSED")

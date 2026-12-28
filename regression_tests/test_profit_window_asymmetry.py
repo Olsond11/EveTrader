@@ -100,6 +100,7 @@ import app as flaskapp
 import app_routes.report_and_holdings  # noqa: F401
 import app_routes.character_data as cd
 flaskapp.get_or_refresh_character_data = lambda *a, **k: None
+cd.top_up_sales_figures = lambda: None      # asks EVE, in the background
 cd.get_or_refresh_character_data = lambda *a, **k: None
 flaskapp.app.config["TESTING"] = True
 client = flaskapp.app.test_client()

@@ -295,11 +295,11 @@ assert "Running low among your top earners" in flat, (
     "`{% if suggestions %}` it vanished, and an absent panel cannot be told apart "
     "from one that never ran")
 assert "Nothing to start" in flat, flat[flat.find("Running low"):][:600]
-assert "Held back from this list" in flat
+assert "Not on this list, " in flat
 assert "Dominix Navy Issue" in flat, (
     "the held-back item has to be NAMED. 'Nothing to start' on its own is the same "
     "silence in a different font")
-assert "too seldom to read a rate from" in flat
+assert "too seldom to tell how fast" in flat
 assert "1 sale in 30 days" in flat, (
     "and the evidence travels with it, in the title text")
 print("   empty panel renders, states its scope, and names the Dominix")
@@ -308,10 +308,10 @@ print("   empty panel renders, states its scope, and names the Dominix")
 # the question this panel provokes whether or not it has rows in it.
 db.set_top_earners_limit(10)
 flat = " ".join(client.get("/plan").get_data(as_text=True).split())
-assert "Steady Runner" in flat and "Held back from this list" in flat
+assert "Steady Runner" in flat and "Not on this list, " in flat
 assert "Well Stocked Module" in flat and "Recipeless Thing" in flat
 assert "has enough stock for now" in flat
-assert "no blueprint chain the app can follow" in flat
+assert "no blueprint the app can follow" in flat
 print("   with rows, the held-back list and its reasons are still shown")
 
 db.set_top_earners_limit(15)
@@ -340,11 +340,28 @@ db.set_top_earners_limit(1)
 db.set_top_earners_window_days(365)
 flat = " ".join(client.get("/plan").get_data(as_text=True).split())
 assert "Retired Earner" in flat, flat[flat.find("Running low"):][:600]
-assert "has stopped selling" in flat, (
+assert "1 without a sale in the last 30 days" in flat, (
     "the page needs this branch too -- a reason the code can produce and the "
     "template has no words for is a blank line where an explanation should be",
     flat[flat.find("Held back"):][:600])
-print("   the page says it has stopped selling")
+print("   the page says it hasn't sold")
+
+# Sold out is not sold seldom (2026-12-26). His two best sellers were "too
+# seldom to tell how fast" with 256 and 333 sales in ninety days, the last of
+# them five weeks ago: he had run out of both.
+conn = db.get_connection()
+conn.executemany("INSERT INTO transactions (transaction_id, date, type_id, quantity, unit_price, is_buy, location_id) "
+                 "VALUES (?, ?, ?, 2, 5000.0, 0, ?)", [(81000 + day, days_ago(day), STALE, STATION) for day in range(35, 47)])
+conn.commit()
+ran_out, = build_plan.restock_scope(limit=1, window_days=365)["suggestions"]
+assert ran_out["name"] == "Retired Earner" and ran_out["ran_out"] == days_ago(35)[:10], ran_out
+conn.execute("INSERT INTO character_orders (order_id, type_id, is_buy_order, price, location_id, region_id, volume_remain, issued) "
+             "VALUES (77, ?, 0, 1000.0, ?, 10000002, 12, ?)", (STALE, STATION, days_ago(3)))
+conn.commit()
+held = build_plan.restock_scope(limit=1, window_days=365)["held_out"][0]
+assert held["reason"] == "not_selling" and held["detail"] == f"12 sales in 90 days, the last on {days_ago(35)[:10]}. 12 up for sale now", held
+conn.close()
+print("   twelve sales and then none is not selling seldom")
 db.set_top_earners_limit(15)
 db.set_top_earners_window_days(90)
 

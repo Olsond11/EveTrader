@@ -40,7 +40,7 @@ conn.close()
 # Stub out everything downstream of the install-cost logic so this test
 # isolates exactly the None-collapsing bug this task is about, without
 # needing a live market/ESI/skills stack.
-ic.price_materials = lambda requirements, hub_name, hub_caches=None, character_id=None: ([], 500.0)
+ic.price_materials = lambda requirements, hub_name, **kw: ([], 500.0)
 ic.get_material_requirements = lambda blueprint_type_id, runs, me: []
 ic._get_blueprint_system_id = lambda location_id: 30000142
 ic.check_activity_skills = lambda *a, **k: {"has_all_skills": True, "skills": []}
@@ -75,7 +75,7 @@ print("get_build_vs_buy OK: install_cost_is_unknown=False when overridden")
 # --- get_research_job ---
 research = ic.get_research_job(1, 5, ic.MATERIAL_EFFICIENCY_ACTIVITY_ID, "Jita")
 assert research is not None
-assert research["cost_per_job"] == 0.0
+assert research["total_cost"] == 0.0
 assert research["job_cost_is_unknown"] is True
 print("get_research_job OK: job_cost_is_unknown=True when estimate is unavailable")
 
@@ -91,7 +91,7 @@ print("get_invention_job OK: install_cost_is_unknown=True when estimate is unava
 # --- scan_manufacturing_opportunities: must SKIP the blueprint entirely
 # when install cost is unknown, rather than ranking it at a fake 0 cost. ---
 station_trading_stub = types.ModuleType("station_trading")
-station_trading_stub.peek_full_hub_caches = lambda: {
+station_trading_stub.peek_recent_hub_caches = lambda: {
     "Jita": {200: {"liquid": True, "sell": [{"price": 1000.0}], "buy": []}}
 }
 sys.modules["station_trading"] = station_trading_stub

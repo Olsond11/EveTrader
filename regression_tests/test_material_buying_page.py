@@ -66,7 +66,8 @@ conn.close()
 import station_trading
 station_trading._verify_hub_station = lambda hub_name: None
 station_trading.HUB_STATIONS = dict(station_trading.HUB_STATIONS, Jita=JITA)
-station_trading.get_or_build_full_hub_caches = lambda force_refresh=False: {"Jita": None}
+market_scans = []
+station_trading.get_or_build_full_hub_caches = lambda force_refresh=False: market_scans.append(1) or {"Jita": None}
 station_trading._station_orders = lambda hub_cache, location_id: {
     RAILGUN: {"buy": [{"price": 11250.0, "location_id": JITA}],
               "sell": [{"price": 160112.0, "location_id": JITA}]}}
@@ -114,10 +115,33 @@ print("=" * 72)
 page = client.get("/production?activity=opportunities")
 assert page.status_code == 200, page.status_code
 flat = " ".join(page.get_data(as_text=True).split())
-assert 'value="material_buying"' in flat, (
+assert 'href="/production?activity=material_buying' in flat, (
     "the tab has to be on every Production view, or it cannot be found -- "
     "which is the whole reason it moved off the command line", flat[:300])
-print("   the Material Buying radio renders on the Production page")
+print("   the Material buying tab is on the Production page")
+
+print("=" * 72)
+print("1b. Opening it doesn't load the whole market while he waits (2026-12-22)")
+print("=" * 72)
+
+page = client.get("/production?activity=material_buying&hub=Jita")
+flat = " ".join(page.get_data(as_text=True).split())
+assert not market_scans, "a link should not take a minute to show anything"
+assert "Load market prices" in flat and "Nothing bought in the last" not in flat, (
+    "'not loaded' and 'nothing to report' are different answers", flat[-600:])
+print("   it says prices aren't loaded and offers to load them")
+station_trading.peek_full_hub_caches = lambda: {"Jita": None}
+
+# One he BUILT, stored as a purchase at cost. Not something he bought.
+conn = db.get_connection()
+conn.execute("INSERT INTO transactions (transaction_id, date, type_id, quantity, unit_price, is_buy, "
+             "location_id) VALUES (-77, ?, ?, 5000, 9000000.0, 1, ?)",
+             ((now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ"), RAILGUN, JITA))
+conn.commit()
+conn.close()
+for days in (30, None):
+    bought = material_buying.purchases_by_type(window_days=days)[0][RAILGUN]
+    assert (bought["quantity"], bought["buys"], bought["avg_unit_price"]) == (200, 2, 160112.0), bought
 
 print("=" * 72)
 print("2. It shows what a buy order would save")
@@ -127,7 +151,7 @@ page = client.get("/production?activity=material_buying&hub=Jita"
                   "&material_window_days=30")
 assert page.status_code == 200, page.status_code
 flat = " ".join(page.get_data(as_text=True).split())
-assert "Material Buying &mdash; Jita" in flat or "Material Buying — Jita" in flat, flat[:400]
+assert "Buy orders could save up to" in flat and '<option value="Jita" selected>' in flat, flat[:400]
 assert "250mm Railgun I" in flat, flat[:600]
 assert "11,250" in flat, ("the bid has to be visible beside what he paid",
                           flat[flat.find("250mm"):][:400])
@@ -137,14 +161,14 @@ print("=" * 72)
 print("3. ...and the panel the shopping list could never produce")
 print("=" * 72)
 
-assert "Cheaper to build than to buy" in flat, (
+assert 'data-part="cheaper-built"' in flat and 'id="cheaper-built"' in flat, (
     "substitution only fires for blueprints he OWNS, so 'buy the blueprint, "
     "it repays in days' was unsayable anywhere in the app", flat[:400])
 assert "250mm Railgun I Blueprint" in flat or "2,000,000" in flat, (
     "the blueprint's price is what makes the payback readable",
-    flat[flat.find("Cheaper to build"):][:600])
+    flat[flat.find('id="cheaper-built"'):][:600])
 # 200 units x (160,112 - 12,000) saved over 30 days repays 2,000,000 fast.
-assert "Pays back" in flat, flat[flat.find("Cheaper to build"):][:600]
+assert "Pays back" in flat, flat[flat.find('id="cheaper-built"'):][:600]
 print("   build-instead panel renders with its payback column")
 
 print("=" * 72)

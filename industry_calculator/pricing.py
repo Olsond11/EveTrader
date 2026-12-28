@@ -22,18 +22,25 @@ import json
 import math
 import os
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import requests
 
 import db
 from db import get_connection
 import esi_client
 import hauler_config
 import market_browser
+import market_history
+import market_universe
 import report
 
 import industry_calculator as _ic
 from .constants import (
     MANUFACTURING_ACTIVITY_ID,
+    COPYING_ACTIVITY_ID,
+    INVENTION_ACTIVITY_ID,
     ACTIVITY_COST_INDEX_NAMES,
     DEFAULT_FACILITY_TAX_RATE,
     DEFAULT_SCC_SURCHARGE_RATE,
@@ -48,17 +55,28 @@ from .constants import (
 # market_universe's category_cache.json (bulk, slow-changing reference data)
 # ---------------------------------------------------------------------------
 
+# What was last read from the file, and which file that was. Each job's install
+# cost asks for all 17,000 of them, and one Opportunities list prices some 800
+# jobs: reading them anew every time was five and a half of its six seconds
+# (2026-12-28).
+_ADJUSTED = {"file": None, "built_at": 0, "prices": None}
+
+
 def _load_adjusted_prices_cache():
-    if not os.path.exists(_ic.MARKET_PRICES_CACHE_PATH):
-        return None
+    path = _ic.MARKET_PRICES_CACHE_PATH
     try:
-        with open(_ic.MARKET_PRICES_CACHE_PATH, "r") as f:
-            cached = json.load(f)
+        stat = os.stat(path)
+        file = (str(path), stat.st_mtime_ns, stat.st_size)
+        if _ADJUSTED["file"] != file:
+            with open(path, "r") as f:
+                cached = json.load(f)
+            _ADJUSTED.update(file=file, built_at=cached.get("built_at", 0),
+                             prices={int(k): v for k, v in cached["adjusted_price_by_type_id"].items()})
     except (json.JSONDecodeError, OSError):
         return None
-    if time.time() - cached.get("built_at", 0) > MARKET_PRICES_CACHE_TTL_SECONDS:
+    if time.time() - _ADJUSTED["built_at"] > MARKET_PRICES_CACHE_TTL_SECONDS:
         return None
-    return {int(k): v for k, v in cached["adjusted_price_by_type_id"].items()}
+    return _ADJUSTED["prices"]
 
 
 def _save_adjusted_prices_cache(adjusted_price_by_type_id):
@@ -169,7 +187,10 @@ def _get_blueprint_system_id(location_id):
     or if it never resolves, this is NULL. Caller falls back to the
     selected hub's own system as an approximation when this is None --
     see get_build_vs_buy.
+
+    A corp blueprint's location is its Office, so it is placed first.
     """
+    location_id = report.station_of(location_id)
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("SELECT system_id FROM stations WHERE location_id = ?", (location_id,))
@@ -181,6 +202,24 @@ def _get_blueprint_system_id(location_id):
 # ---------------------------------------------------------------------------
 # Material pricing -- cost-basis-first, market-fallback-second
 # ---------------------------------------------------------------------------
+
+def sale_price(sell_orders, hub_name, type_id):
+    """
+    (price, asking) -- what one unit he makes would sell for at this hub.
+
+    The lowest sell order at the hub's own station, unless people have lately
+    been paying a good deal less than that: see market_history.price_to_expect.
+    `asking` is then that lowest order, for the page to say so, and otherwise
+    None. (None, None) when nobody is selling any.
+
+    EVERY PAGE THAT PRICES SOMETHING TO SELL AFTER BUILDING IT ASKS HERE.
+    Buying is another matter: what a material costs is what they ask for it.
+    """
+    orders = _sell_orders_at_hub_station(sell_orders or [], hub_name)
+    lowest = min((o["price"] for o in orders), default=None)
+    return market_history.price_to_expect(
+        market_universe.HUBS.get(hub_name), type_id, lowest)
+
 
 def _sell_orders_at_hub_station(sell_orders, hub_name):
     """
@@ -234,13 +273,18 @@ def _fill_sell_orders(sell_orders, qty_needed):
     _sell_orders_at_hub_station above) rather than its whole region.
 
     Returns (total_cost, qty_filled, tiers, qty_short):
+      - total_cost: for ALL of qty_needed. What the book can't fill is
+        counted at the dearest order there is, and qty_short says how many
+        that was, for the page to say so too. 0.0 with nothing on sale.
       - tiers: [{"qty": ..., "price": ...}, ...], cheapest first, in the
         exact order those units would actually be bought.
       - qty_short: how many of qty_needed units had no order left to
         price at all once the book ran dry. 0 means fully covered.
-    Never invents a price for unfilled units -- same "flag it, don't
-    guess" policy as market_unavailable elsewhere in this file. The
-    caller decides how to present a partial fill.
+
+    Until 2026-12-24 the missing ones were left out of total_cost, so they
+    were free. Ten 425mm Railgun I with one on sale at 2,800,000 came to
+    2,800,000, and the ten 425mm Railgun II made from them showed a profit
+    of 8.9 million where there was a loss of 16.3.
     """
     tiers = []
     total_cost = 0.0
@@ -254,7 +298,41 @@ def _fill_sell_orders(sell_orders, qty_needed):
         tiers.append({"qty": take, "price": order["price"]})
         total_cost += take * order["price"]
         qty_filled += take
-    return total_cost, qty_filled, tiers, qty_needed - qty_filled
+    qty_short = qty_needed - qty_filled
+    if tiers:
+        total_cost += qty_short * tiers[-1]["price"]
+    return total_cost, qty_filled, tiers, qty_short
+
+
+def _holdings(character_id, location_id, restrict_to_usable):
+    """Tracked stock by type, worked out once per page however many blueprints it prices."""
+    return db.remembered(
+        ("holdings", character_id, location_id, restrict_to_usable),
+        lambda: report._get_reconciled_holdings_by_type(
+            character_id=character_id, usable_at_location_id=location_id,
+            restrict_to_usable=restrict_to_usable))[0]
+
+
+def _report_failed_lookups(failures, asked, hub_name):
+    """
+    Say in the log why some prices could not be looked up.
+
+    ESI being down, busy or out of budget is one line however many
+    materials it hit. ANYTHING ELSE IS A BUG IN THIS APP and gets its
+    traceback: a NameError in here once showed on the page as "no sell
+    orders", and cost a session to find.
+    """
+    by_kind = {}
+    for type_id, exc in failures.items():
+        by_kind.setdefault(type(exc), []).append((type_id, exc))
+    for kind, hits in by_kind.items():
+        type_id, exc = hits[0]
+        print(f"Prices: couldn't look up {len(hits)} of {asked} material(s) at "
+              f"{hub_name}: {kind.__name__}: {exc}")
+        if not issubclass(kind, (requests.exceptions.RequestException,
+                                 market_browser.RateLimited)):
+            print(f"Prices: that is a fault in the app, not in ESI (type_id {type_id}):\n"
+                  + "".join(traceback.format_exception(kind, exc, exc.__traceback__)))
 
 
 def price_materials(requirements, hub_name, hub_caches=None, character_id=None,
@@ -322,22 +400,29 @@ def price_materials(requirements, hub_name, hub_caches=None, character_id=None,
     qty_from_untracked_assets, untracked_unit_cost,
     untracked_price_unavailable, qty_from_market, market_unit_cost,
     market_price_tiers, market_depth_short, line_cost,
-    market_unavailable}. qty_from_market is the REAL remaining amount to
+    market_unavailable, usual_unit_cost}. qty_from_market is the REAL remaining amount to
     go buy (already net of both cost-basis and untracked-asset stock).
-    market_unit_cost, when set, is the WEIGHTED AVERAGE price actually
-    paid across market_price_tiers (not just the best order's price) --
+    market_unit_cost, when set, is the WEIGHTED AVERAGE price over all of
+    qty_from_market (not just the best order's price) --
     existing callers that only ever read market_unit_cost/line_cost
     (e.g. price_materials_at_hubs) keep working unchanged, now with a
     more accurate number. market_unavailable is True only when NOT ONE
-    unit of qty_from_market could be priced; market_depth_short (0
+    unit of qty_from_market is for sale. usual_unit_cost is then what each
+    of them counts at in line_cost: what people have lately paid for it there
+    (market_history.usual_price), or None when that isn't known either and
+    they aren't in the cost (unpriced()). market_depth_short (0
     normally) is how many units the station's book didn't have enough
-    depth to cover even though SOME were priced -- a distinct, less
-    severe case the caller can show separately (see production.html's
-    "+N short" treatment). untracked_price_unavailable mirrors
+    depth to cover even though SOME were priced. Those are in the cost, at
+    the dearest order there is (see _fill_sell_orders), and every page
+    marks them (the "N short" tag). market_lookup_failed says WHICH KIND of
+    market_unavailable it is: True when the order book could not be
+    fetched, so "no sell orders" would be a claim nobody checked. Only
+    the live path can set it. untracked_price_unavailable mirrors
     market_unavailable for the untracked-asset portion: True when there
     was untracked stock to value but no live sell order to value it
-    against (still doesn't need buying either way -- just can't be
-    priced for the cost total).
+    against, nor anybody who bought one there in the last month (still
+    doesn't need buying either way -- just can't be priced for the cost
+    total, so a list that ranks by cost has to leave it out: unpriced()).
 
     character_id, if given, restricts "already have it" (both cost-basis
     and untracked-asset stock) to just that one character instead of every
@@ -374,9 +459,7 @@ def price_materials(requirements, hub_name, hub_caches=None, character_id=None,
     # market_unavailable reporting -- and a parallel copy would drift.
     holdings_by_type = {}
     if not ignore_holdings:
-        holdings_by_type, _ = report._get_reconciled_holdings_by_type(
-            character_id=character_id, usable_at_location_id=location_id,
-            restrict_to_usable=build_location_stock_only)
+        holdings_by_type = _holdings(character_id, location_id, build_location_stock_only)
     # location_id (2026-10-03), when given, restricts CORP stock to what's
     # actually at that station, and drops anything in asset safety. The maintainer:
     # "It says 1,263,708 already owned of tritanium and I can't find it" --
@@ -396,9 +479,11 @@ def price_materials(requirements, hub_name, hub_caches=None, character_id=None,
     # on the shelf is not a price.
     untracked_qty_by_type = {}
     if not ignore_holdings:
-        untracked_qty_by_type, _owned_detail = report._get_untracked_asset_qty_by_type(
-            character_id=character_id, location_id=location_id, return_breakdown=True,
-            include_corp=include_corp, restrict_to_usable=build_location_stock_only)
+        untracked_qty_by_type, _owned_detail = db.remembered(
+            ("untracked", character_id, location_id, include_corp, build_location_stock_only),
+            lambda: report._get_untracked_asset_qty_by_type(
+                character_id=character_id, location_id=location_id, return_breakdown=True,
+                include_corp=include_corp, restrict_to_usable=build_location_stock_only))
         if owned_breakdown is not None:
             owned_breakdown.update(_owned_detail)
 
@@ -415,6 +500,7 @@ def price_materials(requirements, hub_name, hub_caches=None, character_id=None,
     ]
 
     market_books = {}
+    failed_lookups = {}
     if need_market_price and hub_caches is not None:
         hub_book = hub_caches.get(hub_name, {})
         for r in need_market_price:
@@ -432,8 +518,22 @@ def price_materials(requirements, hub_name, hub_caches=None, character_id=None,
                 try:
                     book = future.result()
                     market_books[type_id] = _sell_orders_at_hub_station(book["sell_orders"], hub_name)
-                except Exception:
+                except Exception as exc:
+                    # One material must not take the page down, but a
+                    # failed lookup is not an empty order book either.
                     market_books[type_id] = []
+                    failed_lookups[type_id] = exc
+        if failed_lookups:
+            _report_failed_lookups(failed_lookups, len(need_market_price), hub_name)
+
+    # What people have lately paid, for what nobody is selling (2026-12-27).
+    # Quantum Microprocessor was sold out at Dodixie one morning, 4,347 of
+    # them having gone two days before, and "can't price this" was all the app
+    # had to say about every Tech 2 item with one in it. Not for one that
+    # couldn't be looked up, nor at a hub whose prices aren't loaded: nobody
+    # knows that there are none.
+    looked = hub_caches is None or bool(hub_caches.get(hub_name))
+    usual = lambda type_id: None if type_id in failed_lookups or not looked else _lately_paid(hub_name, type_id)
 
     # reserved_by_type (the maintainer, 2026-10-25, step 2): quantities another
     # build has already laid claim to, treated as if they weren't in the
@@ -472,24 +572,32 @@ def price_materials(requirements, hub_name, hub_caches=None, character_id=None,
         untracked_unit_cost = None
         untracked_price_unavailable = False
         if qty_from_untracked_assets > 0:
-            best_ask = min((o["price"] for o in sell_orders), default=None)
-            if best_ask is None:
+            worth = min((o["price"] for o in sell_orders), default=None)
+            if worth is None:
+                # It counted as free: with 1,065 Phenolic Composites in the
+                # hangar and none for sale at Dodixie, a component made of them
+                # looked like a 68% profit.
+                worth = usual(type_id)
+            if worth is None:
                 untracked_price_unavailable = True
             else:
-                untracked_unit_cost = best_ask
-                line_cost += qty_from_untracked_assets * best_ask
+                untracked_unit_cost = worth
+                line_cost += qty_from_untracked_assets * worth
 
         market_unit_cost = None
         market_price_tiers = []
         market_depth_short = 0
         market_unavailable = False
+        usual_unit_cost = None
 
         if qty_from_market > 0:
             tier_cost, qty_priced, tiers, qty_short = _fill_sell_orders(sell_orders, qty_from_market)
             if qty_priced == 0:
                 market_unavailable = True
+                usual_unit_cost = usual(type_id)
+                line_cost += qty_from_market * (usual_unit_cost or 0.0)
             else:
-                market_unit_cost = tier_cost / qty_priced
+                market_unit_cost = tier_cost / qty_from_market
                 market_price_tiers = tiers
                 market_depth_short = qty_short
                 line_cost += tier_cost
@@ -504,10 +612,57 @@ def price_materials(requirements, hub_name, hub_caches=None, character_id=None,
             "qty_from_market": qty_from_market, "market_unit_cost": market_unit_cost,
             "market_price_tiers": market_price_tiers, "market_depth_short": market_depth_short,
             "line_cost": line_cost, "market_unavailable": market_unavailable,
+            "usual_unit_cost": usual_unit_cost,
+            "market_lookup_failed": type_id in failed_lookups,
         })
         total_cost += line_cost
 
     return line_items, total_cost
+
+
+def _lately_paid(hub_name, type_id):
+    """What people have lately paid for one at this hub, or None."""
+    return market_history.usual_price(
+        market_history.peek_history(market_universe.HUBS.get(hub_name), type_id, days=30))
+
+
+def cheapest_original(blueprint_type_id, hub_name, hub_caches):
+    """
+    {"price", "hub", "at_hub"} of the cheapest one for sale in the hubs' regions,
+    this one's if it is as cheap there. None when no hub's region has one. The
+    market only sells originals, and most of these from EVE's own stations.
+    """
+    orders = [(order["price"], name != hub_name, order["location_id"] != market_universe.HUB_STATIONS.get(name), name)
+              for name, book in hub_caches.items() for order in (book.get(blueprint_type_id) or {}).get("sell") or ()]
+    if not orders:
+        return None
+    price, _another, elsewhere, name = min(orders)
+    return {"price": price, "hub": name, "at_hub": not elsewhere}
+
+
+def as_orders(prices, hub_name):
+    """{type_id: price} in the shape the market is kept in, one endless order of each, for the days that aren't today."""
+    station = market_universe.HUB_STATIONS.get(hub_name)
+    return {hub_name: {type_id: {"liquid": True, "buy": [], "sell": [
+        {"price": price, "volume_remain": 10 ** 12, "location_id": station}]}
+        for type_id, price in prices.items()}}
+
+
+def unpriced(line_items):
+    """The names of what has no price, bought or in the hangar: the cost is without it."""
+    return [li["name"] for li in line_items
+            if (li.get("market_unavailable") and li.get("usual_unit_cost") is None) or li.get("untracked_price_unavailable")]
+
+
+def short_parts(line_items):
+    """[{"name", "short", "price", "none"}] for what there isn't enough of on
+    sale, or with "none" nothing at all. The missing ones are in the cost at
+    `price` each, the dearest there is or what people have lately paid; a list
+    that shows only the total has to say so (the "short" tag)."""
+    return [{"name": li["name"], "short": li["qty_from_market"] if li["market_unavailable"] else li["market_depth_short"],
+             "price": li["usual_unit_cost"] if li["market_unavailable"] else li["market_price_tiers"][-1]["price"],
+             "none": li["market_unavailable"]}
+            for li in line_items if li["market_depth_short"] or li.get("usual_unit_cost") is not None]
 
 
 def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None,
@@ -597,9 +752,7 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
     # assume more stock on hand than the main one.
     if build_location_stock_only is None:
         build_location_stock_only = db.is_build_location_stock_only()
-    holdings_by_type, _ = report._get_reconciled_holdings_by_type(
-        character_id=character_id, usable_at_location_id=location_id,
-        restrict_to_usable=build_location_stock_only)
+    holdings_by_type = _holdings(character_id, location_id, build_location_stock_only)
     untracked_qty_by_type = report._get_untracked_asset_qty_by_type(
         character_id=character_id, location_id=location_id,
         restrict_to_usable=build_location_stock_only)
@@ -639,11 +792,14 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
         market_price_tiers = []
         market_depth_short = 0
         market_unavailable = False
+        usual_unit_cost = None
 
         untracked_unit_cost = None
         untracked_price_unavailable = False
         if qty_from_untracked_assets > 0:
             _, cheapest_price, _ = _cheapest_hub_and_orders(type_id)
+            if cheapest_price is None:
+                cheapest_price = _lately_paid(build_hub_name, type_id)
             if cheapest_price is None:
                 untracked_price_unavailable = True
             else:
@@ -653,11 +809,15 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
         if qty_from_market > 0:
             best_hub, best_price, sell_orders = _cheapest_hub_and_orders(type_id)
             if best_price is None:
+                # As price_materials has it, or this total would be the lower
+                # one for leaving it out.
                 market_unavailable = True
+                usual_unit_cost = _lately_paid(build_hub_name, type_id)
+                line_cost += qty_from_market * (usual_unit_cost or 0.0)
             else:
                 source_hub = best_hub
                 tier_cost, qty_priced, tiers, qty_short = _fill_sell_orders(sell_orders, qty_from_market)
-                market_unit_cost = tier_cost / qty_priced if qty_priced else None
+                market_unit_cost = tier_cost / qty_from_market if qty_priced else None
                 market_price_tiers = tiers
                 market_depth_short = qty_short
                 line_cost += tier_cost
@@ -673,6 +833,7 @@ def price_materials_cheapest_hub(requirements, build_hub_name, character_id=None
             "market_price_tiers": market_price_tiers, "market_depth_short": market_depth_short,
             "source_hub": source_hub,
             "line_cost": line_cost, "market_unavailable": market_unavailable,
+            "usual_unit_cost": usual_unit_cost,
         })
         total_material_cost += line_cost
 
@@ -766,8 +927,11 @@ def price_materials_at_hubs(requirements, hub_a, hub_b, character_id=None,
             continue
 
         nothing_to_compare = (li_a["qty_from_market"] + li_a["qty_from_untracked_assets"]) == 0
-        a_unpriced = li_a["market_unavailable"] and li_a["untracked_price_unavailable"]
-        b_unpriced = li_b["market_unavailable"] and li_b["untracked_price_unavailable"]
+        # Where nobody is selling any is never the place to buy them, whatever
+        # they usually go for there. Until 2026-12-27 this said "and", so a hub
+        # with none for sale came out cheaper, at nothing.
+        a_unpriced = li_a["market_unavailable"] or li_a["untracked_price_unavailable"]
+        b_unpriced = li_b["market_unavailable"] or li_b["untracked_price_unavailable"]
         if nothing_to_compare:
             cheaper_hub = None
         elif a_unpriced and b_unpriced:
@@ -795,10 +959,14 @@ def price_materials_at_hubs(requirements, hub_a, hub_b, character_id=None,
             "untracked_unit_cost_a": li_a["untracked_unit_cost"],
             "line_cost_a": li_a["line_cost"],
             "market_unavailable_a": li_a["market_unavailable"],
+            "usual_unit_cost_a": li_a["usual_unit_cost"],
+            "market_lookup_failed_a": li_a.get("market_lookup_failed", False),
             "unit_cost_b": li_b["market_unit_cost"],
             "untracked_unit_cost_b": li_b["untracked_unit_cost"],
             "line_cost_b": li_b["line_cost"],
             "market_unavailable_b": li_b["market_unavailable"],
+            "usual_unit_cost_b": li_b["usual_unit_cost"],
+            "market_lookup_failed_b": li_b.get("market_lookup_failed", False),
             "cheaper_hub": cheaper_hub,
         })
 
@@ -820,13 +988,10 @@ def get_sell_fee_rate(location_id=None):
     (combined_rate, sales_tax_rate, broker_fee_rate, source) -- the fraction
     of REVENUE lost to fees when a manufactured item is actually sold.
 
-    location_id, when given, is the venue the sell order would be placed
-    at. It only changes the BROKER half, and only for a player structure
-    whose rate has been configured: Broker Relations has no effect in an
-    Upwell structure, where the owner's posted rate plus a 0.5% SCC
-    surcharge is the whole fee (the maintainer, 2026-10-21 -- see
-    arbitrage_calculator.get_broker_fee_rate_for). Sales tax is the same
-    everywhere. None keeps the skill-derived NPC-station rate.
+    location_id is where the sell order would go up. Give it whenever it is
+    known: it only changes the BROKER half, but EVE takes different broker
+    fees at different stations (arbitrage_calculator.get_broker_fee_rate_for).
+    Sales tax is the same everywhere. None keeps the rate the skills give.
 
     The maintainer, 2026-09-27 ("does the opportunities and manufacturing tab take
     initial broker fee's and tax into the margin calculation?"). It didn't:
@@ -851,9 +1016,9 @@ def get_sell_fee_rate(location_id=None):
     stays on one. Reusing it keeps one fee model across the whole app instead
     of quietly growing a second one in here.
 
-    `source` is "skills", "history" or "default", passed through so the UI can
-    say which it's showing rather than presenting a bare number with unstated
-    precision.
+    `source` is get_effective_fee_components' own, passed through so the UI
+    can say which it's showing (rates_from in _macros.html) rather than
+    presenting a bare number with unstated precision.
     """
     # Imported lazily rather than at module scope: arbitrage_calculator pulls
     # in market_universe/hauler_config/market_history, and this package sits
@@ -862,12 +1027,7 @@ def get_sell_fee_rate(location_id=None):
     # this runs once per scan, not once per row.
     import arbitrage_calculator
 
-    sales_tax_rate, broker_fee_rate, source = arbitrage_calculator.get_effective_fee_components()
-    venue = arbitrage_calculator.get_broker_fee_rate_for(
-        location_id, skill_broker_rate=broker_fee_rate)
-    broker_fee_rate = venue["rate"]
-    if venue["source"] == "venue":
-        source = "venue"
+    sales_tax_rate, broker_fee_rate, source = arbitrage_calculator.get_effective_fee_components(location_id)
     return sales_tax_rate + broker_fee_rate, sales_tax_rate, broker_fee_rate, source
 
 
@@ -878,162 +1038,172 @@ def apply_sell_fees(revenue, fee_rate):
     return revenue * (1.0 - fee_rate)
 
 
+def at_normal_price(hub_name, type_id, price, units, cost, kept):
+    """
+    {"price", "net_margin"} -- what these units would make at the item's normal
+    price, when it is unusually far above that now
+    (market_history.normal_price_if_high), and otherwise None. For the page to
+    say next to the figures, which all go by today's.
+
+    kept is what is left of an ISK of sales after fees and repricing.
+    """
+    normal = market_history.normal_price_if_high(market_universe.HUBS.get(hub_name), type_id, price)
+    return None if normal is None else {"price": normal, "net_margin": normal * units * kept - cost}
+
+
 # ---------------------------------------------------------------------------
 # Install cost estimate
 # ---------------------------------------------------------------------------
 
-def estimate_install_cost(blueprint_type_id, runs, system_id, activity_id=MANUFACTURING_ACTIVITY_ID,
-                           facility_tax_rate=None,
-                           scc_surcharge_rate=None):
+# WHAT EVE CHARGES FOR EACH KIND OF JOB, checked on 2026-12-22 against 1,275
+# of the maintainer's own jobs, whose real cost ESI reports. Over the last month of
+# them manufacturing comes out right (1.01 of the real figure in the middle
+# case), invention a little low (0.88) and research about a third high. The
+# cost index moves daily and only today's is known, which accounts for some
+# of that; research may be charged a smaller surcharge than the rest.
+#
+#     manufacturing   value of the materials x runs
+#     invention       2% of the value of the materials to BUILD what is
+#                     being invented, x attempts
+#     research        2% of the value of the materials to build with this
+#                     blueprint, x a multiplier for the level that climbs
+#                     steeply: 1 for the first, 1,412 for the tenth
+#
+# each times (system cost index + facility tax + SCC surcharge). "Value" is
+# CCP's adjusted price, before any ME reduction.
+#
+# Two of the three were wrong until then. Invention was charged on the value
+# of the datacores, about thirty times too much. Research was charged the
+# same for every level with neither the 2% nor the multiplier: some fifty
+# times too much for the first level, and for taking a blueprint from 0 to
+# 10, which is how it is usually done, about a quarter of the real figure.
+SCIENCE_JOB_FRACTION = 0.02
+# Seconds to research a rank 1 blueprint from nothing to each level, 0 to 10.
+# The fee goes by the same table, with the first level as 1. That these are
+# running totals and not the time for each level on its own is confirmed by
+# how long his jobs took.
+_RESEARCH_SECONDS = (0, 105, 250, 595, 1414, 3360, 8000, 19000, 45255, 107700, 256000)
+RESEARCH_LEVEL_WEIGHTS = tuple(
+    (done - before) / 105 for before, done in zip(_RESEARCH_SECONDS, _RESEARCH_SECONDS[1:]))
+
+
+def _materials_value(blueprint_type_id):
     """
-    install_cost = EIV * (system_cost_index + facility_tax_rate + scc_surcharge_rate)
+    CCP's Estimated Item Value for one run: base material quantities at
+    adjusted prices. None if there is no recipe or none of it has a price,
+    which is not the same as being worth nothing.
+    """
+    conn = get_connection()
+    materials = conn.execute(
+        "SELECT material_type_id, quantity FROM sde_blueprint_materials "
+        "WHERE blueprint_type_id = ? AND activity_id = ?",
+        (blueprint_type_id, MANUFACTURING_ACTIVITY_ID)).fetchall()
+    conn.close()
+    if not materials:
+        return None
+    adjusted_prices = get_adjusted_prices()
+    priced = [quantity * adjusted_prices[type_id] for type_id, quantity in materials
+              if adjusted_prices.get(type_id) is not None]
+    return sum(priced) if priced else None
+
+
+def _job_fee(base_value, system_id, activity_id, facility_tax_rate, scc_surcharge_rate):
+    """The part every kind of job has in common, or None if a piece of it is unknown."""
+    if facility_tax_rate is None:
+        facility_tax_rate = get_facility_tax_rate()
+    if scc_surcharge_rate is None:
+        scc_surcharge_rate = get_scc_surcharge_rate()
+    activity_name = ACTIVITY_COST_INDEX_NAMES.get(activity_id, "manufacturing")
+    cost_index = get_cost_index(system_id, activity_name) if system_id else None
+    if cost_index is None or base_value is None:
+        return None
+    return {
+        "eiv": base_value,
+        "system_id": system_id,
+        "activity_name": activity_name,
+        "cost_index": cost_index,
+        "facility_tax_rate": facility_tax_rate,
+        "scc_surcharge_rate": scc_surcharge_rate,
+        "total": base_value * (cost_index + facility_tax_rate + scc_surcharge_rate),
+    }
+
+
+def _invented_blueprint_type_ids(blueprint_type_id):
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT product_type_id FROM sde_blueprint_products "
+        "WHERE blueprint_type_id = ? AND activity_id = ? ORDER BY product_type_id",
+        (blueprint_type_id, INVENTION_ACTIVITY_ID)).fetchall()
+    conn.close()
+    return [row[0] for row in rows]
+
+
+def estimate_install_cost(blueprint_type_id, runs, system_id, activity_id=MANUFACTURING_ACTIVITY_ID,
+                           facility_tax_rate=None, scc_surcharge_rate=None,
+                           invented_blueprint_type_id=None):
+    """
+    What it costs to start a manufacturing, copying or invention job. See the
+    note above for the formula of each.
+
+    For copying, runs is every run on every copy, as in job_time.
+
+    For invention, invented_blueprint_type_id says which outcome; a
+    blueprint that can become several things is charged for the one chosen.
+    Left out, it is the first.
 
     facility_tax_rate/scc_surcharge_rate default to the live Settings
-    values (get_facility_tax_rate()/get_scc_surcharge_rate()) when not
-    given explicitly -- resolved here rather than as literal defaults on
-    the signature, since a Python default argument binds at function-
-    definition (import) time and would never pick up a rate changed via
+    values when not given explicitly -- resolved inside rather than as
+    literal defaults on the signature, since a Python default argument
+    binds at import time and would never pick up a rate changed via
     Settings afterward.
 
-    EIV (Estimated Item Value) = runs * sum(BASE material quantity *
-    adjusted_price) -- deliberately the UN-ME-reduced quantities (CCP's
-    own formula: "baseJobCost = sum(baseQuantity * adjustedPrice)"), and
-    adjusted_price (not live market price) -- see module docstring and
-    get_adjusted_prices. See DEFAULT_FACILITY_TAX_RATE/
-    DEFAULT_SCC_SURCHARGE_RATE above for what's approximated here and why.
-
     The system cost index is looked up under activity_id's OWN name (via
-    ACTIVITY_COST_INDEX_NAMES) -- e.g. "invention" for activity_id=8, not
-    always "manufacturing" as this used to hardcode regardless of which
-    activity was actually being costed (a real gap, fixed while adding
-    invention support).
+    ACTIVITY_COST_INDEX_NAMES), not always "manufacturing".
 
     Returns None if either the cost index or every material's adjusted
     price is unavailable, rather than silently pricing install cost at 0
     (which would misleadingly read as "install is free" instead of
     "unknown").
     """
-    if facility_tax_rate is None:
-        facility_tax_rate = get_facility_tax_rate()
-    if scc_surcharge_rate is None:
-        scc_surcharge_rate = get_scc_surcharge_rate()
-
-    activity_name = ACTIVITY_COST_INDEX_NAMES.get(activity_id, "manufacturing")
-    cost_index = get_cost_index(system_id, activity_name) if system_id else None
-    if cost_index is None:
-        return None
-
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT material_type_id, quantity FROM sde_blueprint_materials WHERE blueprint_type_id = ? AND activity_id = ?",
-        (blueprint_type_id, activity_id),
-    )
-    base_materials = cur.fetchall()
-    conn.close()
-
-    if not base_materials:
-        return None
-
-    adjusted_prices = get_adjusted_prices()
-    eiv = 0.0
-    any_priced = False
-    for material_type_id, base_quantity in base_materials:
-        price = adjusted_prices.get(material_type_id)
-        if price is not None:
-            eiv += runs * base_quantity * price
-            any_priced = True
-
-    if not any_priced:
-        return None
-
-    rate = cost_index + facility_tax_rate + scc_surcharge_rate
-    return {
-        "eiv": eiv,
-        "system_id": system_id,
-        "activity_name": activity_name,
-        "cost_index": cost_index,
-        "facility_tax_rate": facility_tax_rate,
-        "scc_surcharge_rate": scc_surcharge_rate,
-        "total": eiv * rate,
-    }
+    if activity_id == INVENTION_ACTIVITY_ID:
+        if invented_blueprint_type_id is None:
+            outcomes = _invented_blueprint_type_ids(blueprint_type_id)
+            if not outcomes:
+                return None
+            invented_blueprint_type_id = outcomes[0]
+        value = _materials_value(invented_blueprint_type_id)
+        share = SCIENCE_JOB_FRACTION
+    else:
+        value = _materials_value(blueprint_type_id)
+        share = SCIENCE_JOB_FRACTION if activity_id == COPYING_ACTIVITY_ID else 1.0
+    return _job_fee(None if value is None else value * share * runs, system_id, activity_id,
+                    facility_tax_rate, scc_surcharge_rate)
 
 
 def estimate_research_job_cost(blueprint_type_id, system_id, activity_id,
-                                facility_tax_rate=None,
-                                scc_surcharge_rate=None):
+                                from_level=0, to_level=10,
+                                facility_tax_rate=None, scc_surcharge_rate=None):
     """
-    Cost of ONE ME or TE research job (i.e. one level's worth), regardless
-    of which level it is. Confirmed via wiki.eveuniversity.org/Research:
-    "the process time value formula substitutes the 'estimated item
-    value' concept with the actual material costs of producing the item"
-    -- i.e. research job cost is based on the blueprint's OWN
-    MANUFACTURING materials' value (same EIV concept as
-    estimate_install_cost, at activity_id=MANUFACTURING_ACTIVITY_ID,
-    runs=1 since research is per-level not per-run), NOT the research
-    activity's own material list (which per this app's real imported SDE
-    data is empty for the vast majority of ordinary T1 blueprints -- only
-    rare T2 BPOs have any). That same source states job cost doesn't
-    scale with target level -- only job DURATION does, which isn't
-    estimated here (this app doesn't import base blueprint time from the
-    SDE, so there's no duration to estimate against).
+    Researching a blueprint's ME or TE from one level to another, 0 to 10.
+    See the note above estimate_install_cost for the formula. A blueprint's
+    TE is written as 0 to 20%, two for each level.
 
-    Looks up the system cost index under the RESEARCH activity's own name
-    (researching_material_efficiency / researching_time_efficiency --
-    tracked separately per system in industry_cost_indices already, no
-    new data needed) rather than manufacturing's.
+    EVE charges the same whether the levels are run as one job or ten.
 
-    Returns None if the cost index or the blueprint's manufacturing EIV
-    can't be resolved. facility_tax_rate/scc_surcharge_rate default to the
-    live Settings values when not given explicitly -- see
-    estimate_install_cost's docstring for why this is resolved inside the
-    function body rather than as a literal default on the signature.
+    Returns what _job_fee does plus "levels", the cost of each step. None if
+    the cost index or the value of the blueprint's materials is unknown.
     """
-    if facility_tax_rate is None:
-        facility_tax_rate = get_facility_tax_rate()
-    if scc_surcharge_rate is None:
-        scc_surcharge_rate = get_scc_surcharge_rate()
-
-    activity_name = ACTIVITY_COST_INDEX_NAMES.get(activity_id)
-    cost_index = get_cost_index(system_id, activity_name) if (system_id and activity_name) else None
-    if cost_index is None:
-        return None
-
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT material_type_id, quantity FROM sde_blueprint_materials WHERE blueprint_type_id = ? AND activity_id = ?",
-        (blueprint_type_id, MANUFACTURING_ACTIVITY_ID),
-    )
-    base_materials = cur.fetchall()
-    conn.close()
-
-    if not base_materials:
-        return None
-
-    adjusted_prices = get_adjusted_prices()
-    eiv = 0.0
-    any_priced = False
-    for material_type_id, base_quantity in base_materials:
-        price = adjusted_prices.get(material_type_id)
-        if price is not None:
-            eiv += base_quantity * price
-            any_priced = True
-
-    if not any_priced:
-        return None
-
-    rate = cost_index + facility_tax_rate + scc_surcharge_rate
-    return {
-        "eiv": eiv,
-        "system_id": system_id,
-        "activity_name": activity_name,
-        "cost_index": cost_index,
-        "facility_tax_rate": facility_tax_rate,
-        "scc_surcharge_rate": scc_surcharge_rate,
-        "cost_per_level": eiv * rate,
-    }
-
+    value = _materials_value(blueprint_type_id)
+    weights = RESEARCH_LEVEL_WEIGHTS[max(0, from_level):to_level]
+    fee = _job_fee(None if value is None else value * SCIENCE_JOB_FRACTION * sum(weights),
+                   system_id, activity_id, facility_tax_rate, scc_surcharge_rate)
+    if fee is not None:
+        total_weight = sum(weights)
+        fee["material_value"] = value
+        fee["levels"] = [
+            {"level": level, "cost": fee["total"] * weight / total_weight}
+            for level, weight in enumerate(weights, start=max(0, from_level) + 1)]
+    return fee
 
 
 
@@ -1095,8 +1265,8 @@ def price_ore_option(requirements, hub_name, location_id=None, character_id=None
     hub_caches = station_trading.peek_full_hub_caches()
     if not hub_caches:
         return decline(
-            "Market cache is cold, so there are no ore prices to compare against yet. "
-            "It warms up on the next hub scan.")
+            "This needs prices from the last five minutes. Go back to the blueprints, press "
+            "Get new prices, and make the list again.")
     hub_book = hub_caches.get(hub_name) or {}
     if not hub_book:
         return decline(f"No cached order book for {hub_name} yet -- scan that hub and try again.")
@@ -1107,8 +1277,8 @@ def price_ore_option(requirements, hub_name, location_id=None, character_id=None
     conn.close()
     if not ores:
         return decline(
-            "No ore data imported yet. Run `python sde_import.py --ores` once and this "
-            "comparison turns on.")
+            "The ore table hasn't been downloaded yet. The app fetches it when it starts; "
+            "to get it now, use Update game data on the Settings page.")
 
     def orders_for(type_id):
         entry = hub_book.get(type_id)
@@ -1147,7 +1317,7 @@ def price_ore_option(requirements, hub_name, location_id=None, character_id=None
         volume_m3 += (ore["volume"] or 0) * units
         lines.append({
             "type_id": type_id, "name": ore["name"], "portions": portions, "units": units,
-            "cost": cost, "unit_cost": (cost / filled) if filled else None,
+            "cost": cost, "unit_cost": (cost / units) if filled else None,
             "market_depth_short": short, "price_tiers": tiers,
             "volume_m3": (ore["volume"] or 0) * units,
             "yield_pct": refining.effective_yield(profile, ore["skill_type_id"]) * 100,
@@ -1191,8 +1361,10 @@ def price_ore_option(requirements, hub_name, location_id=None, character_id=None
         names = dict(cur.fetchall())
         conn.close()
     for type_id, qty in sorted(solution["surplus"].items(), key=lambda kv: -kv[1]):
-        cost, filled, _tiers, _short = _fill_sell_orders(orders_for(type_id), qty)
-        value = cost if filled == qty else (cost / filled * qty if filled else 0.0)
+        _cost, filled, tiers, _short = _fill_sell_orders(orders_for(type_id), qty)
+        # At the average of what is on sale, however few those are: this is
+        # what the leftover is WORTH, so the dearest order is no measure.
+        value = sum(t["qty"] * t["price"] for t in tiers) / filled * qty if filled else 0.0
         surplus_value += value
         surplus.append({"type_id": type_id, "name": names.get(type_id, f"type_id {type_id}"),
                         "quantity": qty, "value": value})

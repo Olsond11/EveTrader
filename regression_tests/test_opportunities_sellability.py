@@ -24,6 +24,7 @@ be ranked, and this is the one table whose job is "what's worth building".
 WHAT IS DELIBERATELY NOT ASSERTED. That any particular item is a good
 buy. The bands say which rows are comparable, not which are worth doing.
 """
+import datetime
 import os
 import sys
 import tempfile
@@ -97,7 +98,8 @@ for bp, prod in [(BP_SELLS, PROD_SELLS), (BP_DEAD, PROD_DEAD),
 #   PROD_DEAD    a sync row, NO history rows -> "no recorded sales"
 #   PROD_UNKNOWN nothing at all              -> "not checked"
 for day in range(1, 31):
-    date = f"2026-11-{day:02d}"
+    # Counted back from today: only the last 30 days are looked at.
+    date = (datetime.date.today() - datetime.timedelta(days=day)).isoformat()
     conn.execute("INSERT INTO market_history (region_id, type_id, date, average_price, "
                  "highest_price, lowest_price, order_count, volume) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                  (JITA_REGION, PROD_SELLS, date, 110.0, 120.0, 100.0, 40, 500))
@@ -262,24 +264,24 @@ check("the sells band heading is on the page",
       "Sells <span" in page or ">Sells " in page,
       "the grouping has to be visible, or the user cannot tell why the order changed")
 check("the not-checked band is labelled as a gap in our data, not a verdict",
-      "No sales history has been synced" in page,
+      "nobody has looked up whether these sell" in page,
       "'not checked' is only honest if the page says what it means")
 check("the no-recorded-sales band explains why it is last",
-      "records nothing traded" in page)
+      "nothing traded in the last 30 days" in page)
 check("the Sold/day column is present",
       ">Sold/day</th>" in page,
       "matched on the <th> rather than the bare words: 'Sold/day' also appears in the "
       "explanatory note under the table, so a looser check passed with the column deleted "
       "(found by revert-testing this very assertion)")
 check("the measured volume is printed",
-      "500.0" in page,
+      ">500<" in page,
       "the band is coarse; the figure behind it is what separates a trickle from a torrent")
 check("the thin-book flag is shown",
       "thin book" in page)
 check("the page states that nothing is hidden for selling slowly",
-      "Nothing is hidden for selling slowly" in page)
+      "Slow items are never hidden" in page)
 check("and still admits what IS left out",
-      "can't be costed" in page,
+      "left out only when it can't be priced" in page,
       "rows with no priceable material or install cost are still omitted; claiming "
       "'nothing hidden' without that caveat overstates it")
 # EACH ROW ONCE, not once per band. The row loop sits inside the per-band
@@ -357,6 +359,28 @@ check("a low error budget stops the loop before it fetches anything",
 check("and the page says so rather than reporting success",
       "error budget" in body,
       body[-400:])
+
+print("=" * 72)
+print("A blueprint that is in a job says so (2026-12-22)")
+print("=" * 72)
+# combine_opportunities_by_blueprint has handled this since 2026-10-26, and
+# its test passed, on rows the test made up. The real rows never said it.
+conn = db.get_connection()
+conn.execute("INSERT INTO character_industry_jobs (job_id, character_id, activity_id, blueprint_type_id, "
+             "blueprint_id, runs, status, start_date, end_date) VALUES "
+             "(1, ?, 4, ?, ?, 1, 'active', '2026-12-20T00:00:00Z', '2027-01-20T09:30:00Z')",
+             (CHAR, BP_SELLS, 9000 + BP_SELLS))
+conn.commit()
+conn.close()
+rows = {o["blueprint_type_id"]: o for o in ic.combine_opportunities_by_blueprint(
+    ic.scan_manufacturing_opportunities("Jita", character_id=CHAR))}
+check("the busy one is marked, with when it comes back",
+      rows[BP_SELLS]["all_copies_in_use"] and rows[BP_SELLS]["in_use_until"] == "2027-01-20T09:30:00Z",
+      rows[BP_SELLS])
+check("the others are not", not any(o["in_use_copies"] for t, o in rows.items() if t != BP_SELLS))
+body = client.get("/production?activity=opportunities&hub=Jita&opp_limit=all").get_data(as_text=True)
+check("and the page can't be asked to start it",
+      "first free 2027-01-20 09:30" in body and body.count("installed in a job right now") == 1)
 
 print()
 if failures:

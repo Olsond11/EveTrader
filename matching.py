@@ -1,3 +1,6 @@
+from datetime import datetime, timedelta
+
+import used_up_stock
 from db import get_connection
 
 
@@ -24,6 +27,39 @@ def get_tax_totals_by_date(conn):
         GROUP BY date
     """)
     return {row[0]: row[1] for row in cur.fetchall()}
+
+
+def _one_second_before(date):
+    parsed = datetime.strptime(date, "%Y-%m-%dT%H:%M:%SZ")
+    return (parsed - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _realign_late_tax(tax_totals_by_date, sale_dates):
+    """
+    Move a tax row onto the sale it belongs to when the journal stamped
+    it one second later.
+
+    Sales tax carries no reference to its sale, so the timestamp is the
+    only link, and EVE occasionally writes the two either side of a
+    second boundary. The sale then looked tax-free and its profit was
+    overstated by the whole tax. Found in the 2026-12-22 profit sweep: a
+    handful of sales in five months, every one exactly one second late.
+
+    Moves a row only when both ends are otherwise unexplained: no sale at
+    the tax's own second, and a sale one second earlier with no tax of
+    its own. Anything else is left alone rather than guessed at.
+    """
+    realigned = dict(tax_totals_by_date)
+    for date, amount in tax_totals_by_date.items():
+        if date in sale_dates:
+            continue
+        try:
+            earlier = _one_second_before(date)
+        except ValueError:
+            continue
+        if earlier in sale_dates and earlier not in tax_totals_by_date:
+            realigned[earlier] = realigned.pop(date)
+    return realigned
 
 
 def run_matching():
@@ -55,6 +91,7 @@ def run_matching():
         if not is_buy:
             sell_value_by_date.setdefault(date, 0.0)
             sell_value_by_date[date] += quantity * unit_price
+    tax_totals_by_date = _realign_late_tax(tax_totals_by_date, sell_value_by_date)
 
     def get_tax_for_sell(date, sell_quantity, sell_unit_price):
         total_tax_at_date = tax_totals_by_date.get(date, 0.0)
@@ -65,6 +102,27 @@ def run_matching():
         return total_tax_at_date * (this_sell_value / total_sell_value_at_date)
 
     # --- Pass 2: FIFO matching, using the properly allocated tax per sell ---
+    # Stock that was used rather than sold comes out of the ledger at the
+    # date it went, so a later sale is not matched to it.
+    used_up = used_up_stock.update(conn, transactions)
+
+    def remove_used_up(type_id, up_to=None):
+        """Take used-up units out of the oldest lots bought by then."""
+        pending = used_up.get(type_id, [])
+        while pending and (up_to is None or pending[0][0] <= up_to):
+            used_by, to_remove = pending.pop(0)
+            for lot_id, lot_qty in cur.execute("""
+                SELECT lot_id, quantity_remaining FROM lots
+                WHERE type_id = ? AND quantity_remaining > 0 AND date <= ?
+                ORDER BY date, transaction_id
+            """, (type_id, used_by)).fetchall():
+                if to_remove <= 0:
+                    break
+                removed = min(to_remove, lot_qty)
+                cur.execute("UPDATE lots SET quantity_remaining = ? WHERE lot_id = ?",
+                            (lot_qty - removed, lot_id))
+                to_remove -= removed
+
     by_item = {}
     for t in transactions:
         by_item.setdefault(t[2], []).append(t)  # t[2] = type_id
@@ -77,6 +135,7 @@ def run_matching():
                     VALUES (?, ?, ?, ?, ?)
                 """, (type_id, transaction_id, quantity, unit_price, date))
             else:
+                remove_used_up(type_id, up_to=date)
                 remaining_to_sell = quantity
                 sell_tax = get_tax_for_sell(date, quantity, unit_price)
 
@@ -142,6 +201,7 @@ def run_matching():
                         (type_id, transaction_id, quantity, unit_price, date)
                         VALUES (?, ?, ?, ?, ?)
                     """, (type_id, transaction_id, remaining_to_sell, unit_price, date))
+        remove_used_up(type_id)
 
     conn.commit()
     conn.close()

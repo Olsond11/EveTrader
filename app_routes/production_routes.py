@@ -29,19 +29,28 @@ these files (see the comment there), so `import app as _app` here always
 resolves to that one real, shared module object.
 """
 from arbitrage_calculator import TRADE_HUBS
+import collections
 import requests
 import db
 import report
+import blueprints_to_get
 import industry_calculator
 import esi_client
 import market_history
 import market_universe
+import parts_to_make
 from flask import jsonify
 from flask import redirect
 from flask import render_template
 from flask import request
+from flask import url_for
 import station_trading
+import restock
 import standing_orders
+import traceback
+import what_to_invent
+import what_to_start
+import where_to_sell
 import app as _app
 
 
@@ -146,17 +155,18 @@ def _sort_by_band_then(rows, measure):
     sells.
 
     Not reverse=True: the band ascends (0 = sells) while the measure
-    descends, so the measure is negated instead. Every row carries a
-    float for both scanners' measures by construction -- neither emits a
-    row until its total cost is above zero -- so there is no None to
-    guard. A measure that COULD be None would need one, since -None
-    raises rather than sorting last.
+    descends, so the measure is negated instead.
+
+    profit_per_day is None for a row with no recorded sales to go by, which
+    is every row of the lower bands and none of the first. Those are ranked
+    by margin %.
     """
     band_rank = standing_orders.SELLABILITY_ORDER
     unknown_band = len(band_rank)
     return sorted(
         rows,
-        key=lambda o: (band_rank.get(o["sellability"], unknown_band), -o[measure]),
+        key=lambda o: (band_rank.get(o["sellability"], unknown_band),
+                       -(o[measure] or 0), -o.get("net_margin_pct", 0)),
     )
 
 
@@ -191,7 +201,24 @@ def _band_counts(opportunities):
                 key=lambda b: (standing_orders.SELLABILITY_ORDER.get(b, unknown_rank), str(b)))]
 
 
-def _ranked_opportunities(hub, opp_sort, opp_limit, character_id):
+def _first(rows, limit):
+    """(the first `limit` rows, the limit applied): "all", or a number. Anything
+    else is an address somebody edited, and gets the default."""
+    if limit == "all":
+        return rows, limit
+    try:
+        return rows[:max(1, int(limit))], limit
+    except (TypeError, ValueError):
+        return _first(rows, _app.OPPORTUNITIES_DEFAULT_LIMIT)
+
+
+def _opp_sort(asked):
+    """The measure to rank Opportunities by: what was asked for, if it is one of them."""
+    known = (*_app.OPPORTUNITIES_SORT_FIELDS, *(("payback",) if blueprints_to_get.shown() != blueprints_to_get.MINE else ()))
+    return asked if asked in known else "net_margin_pct"
+
+
+def _ranked_opportunities(hub, opp_sort, opp_limit, character_id, left_out=None):
     """
     (rows, band_counts, opp_limit) -- the Opportunities table exactly as
     the page shows it: scanned, combined, banded, ranked and truncated.
@@ -210,24 +237,32 @@ def _ranked_opportunities(hub, opp_sort, opp_limit, character_id):
     the rows on screen", which is only true if it computes the same set --
     and a second copy of the scan/sort/truncate sequence would be one
     edit away from quietly disagreeing with what the user is looking at.
-    """
-    opportunities = industry_calculator.scan_manufacturing_opportunities(
-        hub, exclude_abyssal=_app.is_abyssal_excluded(), character_id=character_id)
-    if opportunities is None:
-        return None, [], opp_limit
 
-    opportunities = industry_calculator.combine_opportunities_by_blueprint(opportunities)
+    With blueprints_to_get.shown(), also or only the ones he doesn't have.
+    left_out, a dict, then gets how many of those aren't among the rows.
+    """
+    shown = blueprints_to_get.shown()
+    opportunities = []
+    if shown != blueprints_to_get.OTHERS:
+        opportunities = industry_calculator.scan_manufacturing_opportunities(
+            hub, exclude_abyssal=_app.is_abyssal_excluded(), character_id=character_id)
+        if opportunities is None:
+            return None, [], opp_limit
+        opportunities = industry_calculator.combine_opportunities_by_blueprint(opportunities)
+    if shown != blueprints_to_get.MINE:
+        others, not_among_them = blueprints_to_get.rows(hub, character_id)
+        if others is None:
+            return None, [], opp_limit
+        opportunities += others
+        if left_out is not None:
+            left_out.update(not_among_them)
+        for row in opportunities:
+            row["payback"] = 1 / row["pays_back"]["days"] if row.get("pays_back") else 0
     opportunities = _sort_by_band_then(opportunities, opp_sort)
     # Counted over the WHOLE scan, before the Show-N truncation, so the
     # page reports what it found rather than what fits on screen.
     band_counts = _band_counts(opportunities)
-    if opp_limit != "all":
-        try:
-            limit_value = max(1, int(opp_limit))
-        except (TypeError, ValueError):
-            limit_value = int(_app.OPPORTUNITIES_DEFAULT_LIMIT)
-            opp_limit = _app.OPPORTUNITIES_DEFAULT_LIMIT
-        opportunities = opportunities[:limit_value]
+    opportunities, opp_limit = _first(opportunities, opp_limit)
     return opportunities, band_counts, opp_limit
 
 
@@ -256,13 +291,7 @@ def _ranked_potential_inventions(hub, pi_sort, pi_limit, character_id,
     # Before the Show-N truncation, so the page reports what the scan
     # found rather than what fits on screen.
     band_counts = _band_counts(rows)
-    if pi_limit != "all":
-        try:
-            limit_value = max(1, int(pi_limit))
-        except (TypeError, ValueError):
-            limit_value = int(_app.OPPORTUNITIES_DEFAULT_LIMIT)
-            pi_limit = _app.OPPORTUNITIES_DEFAULT_LIMIT
-        rows = rows[:limit_value]
+    rows, pi_limit = _first(rows, pi_limit)
     return rows, band_counts, pi_limit
 
 
@@ -288,13 +317,13 @@ def _render_production_opportunities(hub, opp_sort, opp_limit, shopping_list=Non
     2026-09-02: "I don't need to see all the copies for opportunities,
     just seeing one line with how many runs I can do might be better").
     """
-    if opp_sort not in _app.OPPORTUNITIES_SORT_FIELDS:
-        opp_sort = "net_margin_pct"
+    opp_sort = _opp_sort(opp_sort)
 
     exclude_abyssal = _app.is_abyssal_excluded()
     characters, selected_character_id, selected_character_name = _production_character_context()
+    left_out = {}
     opportunities, opportunity_band_counts, opp_limit = _ranked_opportunities(
-        hub, opp_sort, opp_limit, selected_character_id)
+        hub, opp_sort, opp_limit, selected_character_id, left_out)
     cache_cold = opportunities is None
 
     warm_status = _app.OPPORTUNITIES_WARM_JOB.status_only()
@@ -309,6 +338,8 @@ def _render_production_opportunities(hub, opp_sort, opp_limit, shopping_list=Non
         job_slots=_get_job_slots_for_active_characters(selected_character_id),
         opportunities=opportunities,
         opportunity_band_counts=opportunity_band_counts,
+        blueprints_shown=blueprints_to_get.shown(),
+        others_left_out=left_out,
         sellability_order=standing_orders.SELLABILITY_ORDER,
         cache_cold=cache_cold,
         opp_sort=opp_sort,
@@ -342,6 +373,7 @@ def _render_production_opportunities(hub, opp_sort, opp_limit, shopping_list=Non
         buildable_short_count=0,
         buildable_in_use=None,
         exclude_abyssal_blueprints=exclude_abyssal,
+        use_decryptors=industry_calculator.decryptors.are_used(),
         include_corp_assets=db.is_corp_assets_enabled(),
         build_location_stock_only=db.is_build_location_stock_only(),
         substitute_buildable=db.is_substitute_buildable_enabled(),
@@ -452,6 +484,7 @@ def _render_production_potential_inventions(hub, pi_sort, pi_limit, install_cost
         buildable_short_count=0,
         buildable_in_use=None,
         exclude_abyssal_blueprints=exclude_abyssal,
+        use_decryptors=industry_calculator.decryptors.are_used(),
         include_corp_assets=db.is_corp_assets_enabled(),
         build_location_stock_only=db.is_build_location_stock_only(),
         substitute_buildable=db.is_substitute_buildable_enabled(),
@@ -505,12 +538,14 @@ def _render_production_buildable(selected_location_id, error=None):
     # picker and the actual results can never disagree about what
     # "this character's stations" means.
     locations_by_id = {}
+    blueprints_at = collections.Counter()
     if selected_character_id is not None:
         owned = industry_calculator.list_owned_blueprints_for_activity(
             industry_calculator.MANUFACTURING_ACTIVITY_ID, exclude_abyssal=exclude_abyssal,
             character_id=selected_character_id)
         for bp in owned:
             locations_by_id[bp["location_id"]] = bp["location_name"]
+            blueprints_at[bp["location_id"]] += 1
     locations = sorted(
         ({"location_id": loc_id, "location_name": name} for loc_id, name in locations_by_id.items()),
         key=lambda loc: loc["location_name"],
@@ -519,12 +554,13 @@ def _render_production_buildable(selected_location_id, error=None):
     # Same "saved/submitted value falls back to a sane default if it
     # doesn't match a real option" pattern used elsewhere on this page
     # (liquidity preset, cargo profile, Arbitrage's "Skills from") --
-    # here the fallback is just "the first station this character
-    # actually has blueprints at", so switching to a character with no
-    # station previously picked still shows something on the first load.
+    # here the fallback is the station with the most blueprints
+    # (2026-12-23). It was the first by name, which opened the tab on a
+    # station with one blueprint and nothing to say about it.
     valid_location_ids = {loc["location_id"] for loc in locations}
     if selected_location_id not in valid_location_ids:
-        selected_location_id = locations[0]["location_id"] if locations else None
+        selected_location_id = max(
+            locations, key=lambda loc: blueprints_at[loc["location_id"]])["location_id"] if locations else None
     selected_location_name = next(
         (loc["location_name"] for loc in locations if loc["location_id"] == selected_location_id), None)
 
@@ -604,6 +640,7 @@ def _render_production_buildable(selected_location_id, error=None):
         buildable_short_count=short_count,
         buildable_in_use=in_use_breakdown or None,
         exclude_abyssal_blueprints=exclude_abyssal,
+        use_decryptors=industry_calculator.decryptors.are_used(),
         include_corp_assets=db.is_corp_assets_enabled(),
         build_location_stock_only=db.is_build_location_stock_only(),
         substitute_buildable=db.is_substitute_buildable_enabled(),
@@ -665,6 +702,7 @@ def _production_context_defaults(**overrides):
         "exclude_abyssal_blueprints": _app.is_abyssal_excluded(),
         "include_corp_assets": db.is_corp_assets_enabled(),
         "build_location_stock_only": db.is_build_location_stock_only(),
+        "use_decryptors": industry_calculator.decryptors.are_used(),
         "substitute_buildable": db.is_substitute_buildable_enabled(),
         "substitute_min_saving": db.get_substitute_min_saving(),
         "subtract_committed": db.is_subtract_committed_enabled(),
@@ -680,6 +718,185 @@ def _production_context_defaults(**overrides):
     }
     context.update(overrides)
     return context
+
+
+def _other_hubs_context(hub):
+    """The option on What to start, and the hubs it then looks at besides this one."""
+    on = what_to_start.other_hubs()
+    return {"start_other_hubs": on, "other_hubs": where_to_sell.hubs(hub)[1:] if on else []}
+
+
+def _render_production_start(hub, spend=None, every_slot=False, shopping_list=None, compare_hub=None,
+                             error=None, plan_notice=None):
+    """
+    "What to start": see what_to_start.py. spend is in millions of ISK, as
+    he types it, and None is no limit. every_slot also hands out the ones
+    his Build Plan is waiting for.
+    """
+    characters, selected_character_id, selected_character_name = _production_character_context()
+    return render_template(
+        "production.html",
+        **_production_context_defaults(
+            activity="start",
+            selected_hub=hub,
+            sell_fees=_sell_fee_context(hub),
+            job_slots=_get_job_slots_for_active_characters(selected_character_id),
+            start=what_to_start.choose(
+                hub, character_id=selected_character_id,
+                exclude_abyssal=_app.is_abyssal_excluded(),
+                isk_limit=spend * 1e6 if spend else None, plan_first=not every_slot),
+            spend=spend,
+            every_slot=every_slot,
+            cover_days=restock.get_target_cover_days(),
+            collect_hours=what_to_start.COLLECT_HOURS,
+            away_hours=what_to_start.AWAY_HOURS,
+            **_other_hubs_context(hub),
+            shopping_list=shopping_list,
+            compare_hub=compare_hub,
+            production_characters=characters,
+            selected_production_character_id=selected_character_id,
+            selected_production_character_name=selected_character_name,
+            corp_sync_health=_corp_sync_health_context(selected_character_id),
+            plan_notice=plan_notice,
+            error=error))
+
+
+def _render_production_start_invent(hub, spend=None, every_slot=False, shopping_list=None,
+                                    compare_hub=None, error=None, plan_notice=None):
+    """The science half of What to start: see what_to_invent.py. The same boxes as the other half."""
+    characters, selected_character_id, selected_character_name = _production_character_context()
+    return render_template(
+        "production.html",
+        **_production_context_defaults(
+            activity="start",
+            side="invent",
+            selected_hub=hub,
+            sell_fees=_sell_fee_context(hub),
+            job_slots=_get_job_slots_for_active_characters(selected_character_id),
+            start=what_to_invent.choose(
+                hub, character_id=selected_character_id,
+                isk_limit=spend * 1e6 if spend else None, plan_first=not every_slot),
+            spend=spend,
+            every_slot=every_slot,
+            cover_days=restock.get_target_cover_days(),
+            collect_hours=what_to_start.COLLECT_HOURS,
+            away_hours=what_to_start.AWAY_HOURS,
+            **_other_hubs_context(hub),
+            pi_shopping_list=shopping_list,
+            compare_hub=compare_hub,
+            production_characters=characters,
+            selected_production_character_id=selected_character_id,
+            selected_production_character_name=selected_character_name,
+            corp_sync_health=_corp_sync_health_context(selected_character_id),
+            plan_notice=plan_notice,
+            error=error))
+
+
+def _render_production_start_parts(hub, spend=None, every_slot=False, shopping_list=None, compare_hub=None,
+                                   error=None, plan_notice=None):
+    """The third side of What to start: see parts_to_make.py."""
+    characters, selected_character_id, selected_character_name = _production_character_context()
+    return render_template(
+        "production.html",
+        **_production_context_defaults(
+            activity="start",
+            side="parts",
+            selected_hub=hub,
+            job_slots=_get_job_slots_for_active_characters(selected_character_id),
+            start=parts_to_make.choose(hub, character_id=selected_character_id, plan_first=not every_slot),
+            every_slot=every_slot,
+            parts_weeks=parts_to_make.weeks(),
+            weeks_to_pick=parts_to_make.WEEKS,
+            **_other_hubs_context(hub),
+            shopping_list=shopping_list,
+            compare_hub=compare_hub,
+            production_characters=characters,
+            selected_production_character_id=selected_character_id,
+            selected_production_character_name=selected_character_name,
+            corp_sync_health=_corp_sync_health_context(selected_character_id),
+            plan_notice=plan_notice,
+            error=error))
+
+
+@_app.app.route("/production/start/parts", methods=["POST"])
+def production_start_parts():
+    """
+    The parts ticked on What to start, put on the Build Plan as made for his own
+    builds. part_<item_id> says what a run of that blueprint makes, how many, and
+    its name.
+    """
+    import build_plan
+
+    hub = request.form.get("hub", _app.get_default_hub())
+    if hub not in TRADE_HUBS:
+        hub = _app.get_default_hub()
+    products = []
+    for item_id in request.form.getlist("item_id"):
+        try:
+            product, a_run, name = request.form.get(f"part_{item_id}", "").split(":", 2)
+            products.append({"product_type_id": int(product), "name": name, "own_use": True,
+                             "quantity": max(1, request.form.get(f"runs_{item_id}", type=int) or 1) * int(a_run)})
+        except ValueError:
+            continue
+    error = None if products else "Tick at least one row to put it on your Build Plan."
+    result = build_plan.add_from_build(products, note="Parts for my own builds") if products else None
+    return _render_production_start_parts(
+        hub, every_slot=request.form.get("every_slot") == "1", error=error,
+        plan_notice=_plan_notice(result) if result else None)
+
+
+@_app.app.route("/production/start/plan", methods=["POST"])
+def production_start_plan():
+    """
+    The inventions ticked on What to start, put on the Build Plan, which then
+    keeps track of each from copying to building.
+
+    A row's plan_<source_item_id> says which product, how many of it its own
+    number of attempts was meant for, that number, the decryptor if any, and
+    the name. With another number of attempts typed in, it is as many more or
+    fewer of the product. sell_hub_<source_item_id> is the hub it is for, when
+    that is another than the one at the top.
+    """
+    import build_plan
+
+    hub = request.form.get("hub", _app.get_default_hub())
+    if hub not in TRADE_HUBS:
+        hub = _app.get_default_hub()
+    products = []
+    for item_id in request.form.getlist("source_item_id"):
+        try:
+            product, units, suggested, decryptor, name = request.form.get(f"plan_{item_id}", "").split(":", 4)
+            attempts = request.form.get(f"runs_{item_id}", type=int) or int(suggested)
+            products.append({"product_type_id": int(product), "name": name,
+                             "decryptor": decryptor if decryptor in industry_calculator.DECRYPTORS else None,
+                             "sell_hub": _hub_in_form(f"sell_hub_{item_id}"),
+                             "quantity": max(1, round(int(units) * attempts / int(suggested)))})
+        except (ValueError, ZeroDivisionError):
+            continue
+    error = None if products else "Tick at least one row to put it on your Build Plan."
+    result = build_plan.add_from_build(products, note="To invent, from What to start") if products else None
+    return _render_production_start_invent(
+        hub, _spend(request.form), request.form.get("every_slot") == "1", error=error,
+        plan_notice=_plan_notice(result) if result else None)
+
+
+def _render_with_shopping_list(hub, opp_sort, opp_limit, **kw):
+    """The tab a shopping list was made on, with the list on it."""
+    if request.form.get("tab") == "start":
+        render = _render_production_start_parts if request.form.get("side") == "parts" else _render_production_start
+        return render(hub, _spend(request.form), request.form.get("every_slot") == "1", **kw)
+    return _render_production_opportunities(hub, opp_sort, opp_limit, **kw)
+
+
+def _hub_in_form(field):
+    """The hub in that field of the form, or None."""
+    return request.form.get(field) if request.form.get(field) in TRADE_HUBS else None
+
+
+def _spend(fields):
+    """The "Spend up to" box, in millions. None when it is empty or no amount."""
+    amount = fields.get("spend", type=float)
+    return amount if amount is not None and 0 < amount < float("inf") else None
 
 
 @_app.app.route("/production/lp_corporations/refresh", methods=["POST"])
@@ -701,6 +918,71 @@ def production_lp_corporations_refresh():
         # Reported on the page rather than as a 500: the stored list is
         # still usable and the user is mid-task.
         return redirect("/production?activity=lp_store&lp_refresh_failed=1")
+    return redirect("/production?activity=lp_store")
+
+
+@_app.app.route("/production/lp_corporations/add", methods=["POST"])
+def production_lp_corporations_add():
+    """
+    Add one loyalty store by corporation id, for a store Fuzzwork does
+    not list.
+
+    The maintainer, 2026-12-16: "Can you add 2026 Nexust FreeNet LP Store to the LP
+    tab?" Nexus FreeNet is corporation 1000513, the Winter Nexus event
+    store, and it is not in Fuzzwork's list -- which left it unreachable
+    from BOTH the picker (a select built from that list) and the --lp
+    diagnostic (which matches against it), even though the ranking itself
+    only ever needed the id. An hour went into "the change isn't working"
+    that was really "the id cannot be selected".
+
+    VALIDATED BY ACTUALLY FETCHING THE STORE, not by the id looking
+    plausible. A typo'd id would otherwise sit in the picker forever and
+    open an empty table, which reads as a broken feature rather than a
+    wrong number. The name comes from ESI's public corporation endpoint;
+    if that fails the store is still added, under its id, because the
+    name is cosmetic and the offers are not.
+    """
+    import lp_store
+
+    try:
+        corporation_id = int(request.form.get("lp_new_corporation_id") or 0)
+    except (TypeError, ValueError):
+        corporation_id = 0
+    if corporation_id <= 0:
+        return redirect("/production?activity=lp_store&lp_add_error=id")
+
+    try:
+        offers = esi_client.fetch_loyalty_store_offers(corporation_id)
+    except Exception:
+        return redirect("/production?activity=lp_store&lp_add_error=fetch")
+    if not offers:
+        # A real corporation that runs no store. Distinct from a failed
+        # fetch: nothing is wrong, there is just nothing to rank.
+        return redirect("/production?activity=lp_store&lp_add_error=empty")
+
+    name = None
+    try:
+        info = _app.fetch_corporation_info(corporation_id)
+        name = (info or {}).get("name")
+    except Exception:
+        pass
+    db.add_lp_corporation(corporation_id, name or f"corporation {corporation_id}")
+    return redirect(f"/production?activity=lp_store&lp_corporation_id={corporation_id}")
+
+
+@_app.app.route("/production/lp_corporations/remove", methods=["POST"])
+def production_lp_corporations_remove():
+    """
+    Drop a hand-added store. Scoped to manual rows in db itself, so this
+    can never delete part of the fetched list. Winter Nexus ends 7 Jan
+    2027 and its store should not need a code change to tidy away.
+    """
+    try:
+        corporation_id = int(request.form.get("lp_corporation_id") or 0)
+    except (TypeError, ValueError):
+        corporation_id = 0
+    if corporation_id > 0:
+        db.remove_lp_corporation(corporation_id)
     return redirect("/production?activity=lp_store")
 
 
@@ -777,7 +1059,12 @@ def _render_production_lp_store(hub, corporation_id, run_scan):
     if corporation_id is not None:
         match = next((c for c in corporations
                       if c["corporation_id"] == corporation_id), None)
-        selected_name = match["name"] if match else None
+        # NAMED EVEN WHEN UNLISTED. The ranking works from the id alone,
+        # so a store reached by URL ranks fine while the heading said
+        # "pick a corporation" -- which reads as "nothing happened" on a
+        # page that had in fact done the work. The id is a worse label
+        # than a name and a far better one than nothing.
+        selected_name = match["name"] if match else f"corporation {corporation_id}"
 
     result, error = None, None
     if run_scan and corporation_id is not None:
@@ -785,6 +1072,7 @@ def _render_production_lp_store(hub, corporation_id, run_scan):
             result = lp_store.evaluate_offers(corporation_id, hub)
         except Exception as exc:
             error = f"Could not rank that store: {type(exc).__name__}: {exc}"
+            traceback.print_exc()
 
     characters, selected_character_id, selected_character_name = \
         _production_character_context()
@@ -833,12 +1121,19 @@ def _render_production_material_buying(hub, window_days):
         _production_character_context()
 
     data, error = None, None
+    # Loading the whole market takes a minute, and this is an ordinary link:
+    # clicking it left a blank page for that minute (2026-12-22). The page
+    # asks for the market the way Opportunities does, and says so meanwhile.
+    hub_caches = station_trading.peek_recent_hub_caches()
     try:
-        data = material_buying.buy_order_opportunities(hub, window_days=window_days)
-        material_buying.build_instead_of_buy(hub, data["results"],
-                                             window_days=window_days)
+        if hub_caches is not None:
+            data = material_buying.buy_order_opportunities(
+                hub, window_days=window_days, hub_caches=hub_caches)
+            material_buying.build_instead_of_buy(hub, data["results"], window_days=window_days,
+                                                 hub_caches=hub_caches)
     except Exception as exc:
         error = f"Could not scan material buying: {type(exc).__name__}: {exc}"
+        traceback.print_exc()
 
     return render_template(
         "production.html",
@@ -851,9 +1146,19 @@ def _render_production_material_buying(hub, window_days):
             selected_production_character_name=selected_character_name,
             corp_sync_health=_corp_sync_health_context(selected_character_id),
             material_buying=data,
+            cache_cold=hub_caches is None,
             material_window_days=window_days,
             error=error,
         ))
+
+
+# Where the menu's Production link goes: the page as it was left, so a look at
+# My Orders in the middle of something doesn't lose the tab, the hub or the
+# blueprint (2026-12-23). An address, and one that is redirected to rather than
+# shown under the short one, so Back and a reload stay on what was on screen.
+_LAST_VIEW = {"args": {"activity": "opportunities"}}
+# Said once, or work somebody asked for once.
+_NOT_REMEMBERED = {"rank", "weeks", "blueprints", "lp_refresh_failed", "lp_runs_error", "lp_add_error"}
 
 
 @_app.app.route("/production")
@@ -914,11 +1219,24 @@ def production():
             sde_status = dict(_app.SDE_IMPORT_STATUS)
         return render_template("production_importing.html", active_page="production", sde_status=sde_status)
 
+    if not request.args:
+        return redirect(url_for("production", **_LAST_VIEW["args"]))
+    if "activity" in request.args:
+        _LAST_VIEW["args"] = {k: v for k, v in request.args.items() if k not in _NOT_REMEMBERED}
+
     hub = request.args.get("hub", _app.get_default_hub())
     if hub not in TRADE_HUBS:
         hub = _app.get_default_hub()
 
     activity = request.args.get("activity", "manufacturing")
+    if blueprints_to_get.set_shown(request.args.get("blueprints")):
+        _app.start_times_import_if_needed()     # how long those take to make
+    if activity == "start":
+        if request.args.get("weeks", "").isdigit():
+            parts_to_make.set_weeks(int(request.args["weeks"]))
+        render = {"invent": _render_production_start_invent, "parts": _render_production_start_parts}.get(
+            request.args.get("side"), _render_production_start)
+        return render(hub, _spend(request.args), request.args.get("every_slot") == "1")
     if activity == "opportunities":
         opp_sort = request.args.get("opp_sort", "net_margin_pct")
         opp_limit = request.args.get("opp_limit", _app.OPPORTUNITIES_DEFAULT_LIMIT)
@@ -966,6 +1284,13 @@ def production():
     activity_id = _app.PRODUCTION_ACTIVITIES[activity]
 
     blueprint_item_id = request.args.get("blueprint_item_id", type=int)
+    # One he doesn't have, and the ME he wants to see it at.
+    to_get_type = blueprints_to_get.type_of(request.args.get("blueprint_item_id")) if activity == "manufacturing" else None
+    if to_get_type is not None:
+        blueprint_item_id = blueprints_to_get.item_id(to_get_type)
+    to_get_me = request.args.get(f"me_{blueprint_item_id}", type=int)
+    if to_get_me is not None:
+        to_get_me = min(10, max(0, to_get_me))
 
     runs = request.args.get("runs", default=1, type=int)
     if runs is None or runs < 1:
@@ -994,11 +1319,20 @@ def production():
     owned_blueprints = industry_calculator.list_owned_blueprints_for_activity(
         activity_id, exclude_abyssal=exclude_abyssal, character_id=selected_character_id)
 
+    shown = blueprints_to_get.shown() if activity == "manufacturing" else blueprints_to_get.MINE
+    if shown == blueprints_to_get.OTHERS:
+        owned_blueprints = []
+
     result = None
     error = None
     if blueprint_item_id:
         try:
-            if activity == "manufacturing":
+            if to_get_type is not None:
+                to_get = blueprints_to_get.candidate(to_get_type, hub, selected_character_id, to_get_me)
+                result = blueprints_to_get.worked_out(to_get, runs, hub, actual_install_cost, selected_character_id)
+                if result is None:
+                    error = "The app doesn't know that blueprint, or nothing can be invented into it."
+            elif activity == "manufacturing":
                 # for_character_id (2026-10-02): a CORP-owned blueprint has
                 # no owning character, so without this its materials and
                 # skills would fall back to "pooled across every synced
@@ -1011,9 +1345,9 @@ def production():
                     blueprint_item_id, runs, hub, install_cost_override=actual_install_cost,
                     for_character_id=selected_character_id)
                 if result is None:
-                    error = ("That blueprint couldn't be found -- it may not be synced anymore (re-sync via "
-                             "Refresh Now), or sde_import.py hasn't been run so it has no manufacturing recipe "
-                             "imported yet.")
+                    error = ("That blueprint couldn't be found. You may not have it any more (Refresh on "
+                             "the Overview checks), or it is new to EVE and the app doesn't know what it makes "
+                             "yet (Update game data on the Settings page).")
             elif activity in ("me", "te"):
                 result = industry_calculator.get_research_job(
                     blueprint_item_id, target_level, activity_id, hub,
@@ -1027,10 +1361,11 @@ def production():
                     for_character_id=selected_character_id)
                 if result is None:
                     error = ("That blueprint couldn't be found, isn't synced anymore, or has no invention "
-                             "recipe imported -- only blueprints you can invent a Tech 2 item FROM show up "
-                             "here (needs sde_import.py to have been run).")
+                             "recipe -- only blueprints you can invent a Tech 2 item FROM show up here.")
         except Exception as exc:
             error = f"Couldn't compute cost: {exc}"
+            # The page gets the message; the log gets where it came from.
+            traceback.print_exc()
 
     return render_template(
         "production.html",
@@ -1041,6 +1376,8 @@ def production():
         activity=activity,
         job_slots=_get_job_slots_for_active_characters(selected_character_id),
         owned_blueprints=owned_blueprints,
+        blueprints_shown=shown,
+        other_blueprints=[] if shown == blueprints_to_get.MINE else blueprints_to_get.names(),
         selected_blueprint_item_id=blueprint_item_id,
         runs=runs,
         attempts=attempts,
@@ -1074,6 +1411,7 @@ def production():
         buildable_short_count=0,
         buildable_in_use=None,
         exclude_abyssal_blueprints=exclude_abyssal,
+        use_decryptors=industry_calculator.decryptors.are_used(),
         include_corp_assets=db.is_corp_assets_enabled(),
         build_location_stock_only=db.is_build_location_stock_only(),
         substitute_buildable=db.is_substitute_buildable_enabled(),
@@ -1169,6 +1507,10 @@ def _shopping_list_from_form():
             if shopping_list is None:
                 error = ("None of the selected blueprints could be found -- they may have been sold, used, "
                           "or no longer synced since this table was last loaded. Try refreshing the page.")
+            for bp in (shopping_list or {}).get("blueprints", ()):
+                # For the button under it: what is made for another hub goes
+                # on the Build Plan as that.
+                bp["sell_hub"] = _hub_in_form(f"sell_hub_{bp['item_id']}")
         except Exception as exc:
             error = f"Couldn't build shopping list: {exc}"
 
@@ -1192,7 +1534,7 @@ def production_shopping_list():
     never disagrees with what was actually shown.
     """
     shopping_list, error, hub, opp_sort, opp_limit, compare_hub = _shopping_list_from_form()
-    return _render_production_opportunities(
+    return _render_with_shopping_list(
         hub, opp_sort, opp_limit, shopping_list=shopping_list, error=error, compare_hub=compare_hub)
 
 
@@ -1253,9 +1595,7 @@ def production_opportunities_fetch_history():
         def _again(**kw):
             return _render_production_potential_inventions(hub, pi_sort, pi_limit, **kw)
     else:
-        opp_sort = request.form.get("opp_sort", "net_margin_pct")
-        if opp_sort not in _app.OPPORTUNITIES_SORT_FIELDS:
-            opp_sort = "net_margin_pct"
+        opp_sort = _opp_sort(request.form.get("opp_sort"))
         opp_limit = request.form.get("opp_limit", _app.OPPORTUNITIES_DEFAULT_LIMIT)
         rows, _counts, opp_limit = _ranked_opportunities(
             hub, opp_sort, opp_limit, selected_character_id)
@@ -1265,8 +1605,8 @@ def production_opportunities_fetch_history():
 
     if rows is None:
         return _again(
-            error="The market snapshot is cold, so there are no rows to fetch history for yet. "
-                  "Warm it first, then try again.")
+            error="Market prices haven't been loaded, so there are no rows to look up sales for yet. "
+                  "Load them first, then try again.")
 
     region_id = market_universe.HUBS.get(hub)
     if region_id is None:
@@ -1289,7 +1629,7 @@ def production_opportunities_fetch_history():
 
     if not wanted:
         return _again(
-            plan_notice="Nothing to fetch -- every row on screen already has its sales history.")
+            plan_notice="Every row on screen already has its sales history.")
 
     capped_at_ceiling = len(wanted) > MAX_HISTORY_FETCH
     wanted = wanted[:MAX_HISTORY_FETCH]
@@ -1378,6 +1718,8 @@ def production_shopping_list_to_plan():
             "product_type_id": int(parts[0]),
             "quantity": quantity,
             "name": parts[2] if len(parts) > 2 else None,
+            "sell_hub": _hub_in_form(f"plan_hub_{parts[0]}"),
+            "own_use": request.form.get("side") == "parts",
         })
 
     # Rebuild the list this came from, so it is still on the page
@@ -1388,14 +1730,23 @@ def production_shopping_list_to_plan():
     shopping_list, list_error, hub, opp_sort, opp_limit, compare_hub = \
         _shopping_list_from_form()
     if not products:
-        return _render_production_opportunities(
+        return _render_with_shopping_list(
             hub, opp_sort, opp_limit, shopping_list=shopping_list,
             compare_hub=compare_hub,
             error="Nothing to add -- this list doesn't name a product to plan.")
 
     result = build_plan.add_from_build(products, note="From a shopping list")
+    return _render_with_shopping_list(
+        hub, opp_sort, opp_limit, shopping_list=shopping_list,
+        compare_hub=compare_hub, error=list_error,
+        plan_notice=_plan_notice(result))
+
+
+def _plan_notice(result):
+    """What build_plan.add_from_build did, in words."""
     added = ", ".join(
-        f"{p['name'] or p['product_type_id']} x{p['quantity']:,}" for p in result["added"])
+        f"{p['name'] or p['product_type_id']} x{p['quantity']:,}" + (f" for {p['sell_hub']}" if p["sell_hub"] else "")
+        for p in result["added"])
     already = ", ".join(
         f"{p['name'] or p['product_type_id']} ({p['remaining']:,} still outstanding)"
         for p in result["already_planned"])
@@ -1408,10 +1759,7 @@ def production_shopping_list_to_plan():
             f"Already planned, so nothing was added for: {already}. "
             "Adding a second line would reserve the same material twice -- "
             "edit the existing line on the Build Plan page if you want more.")
-    return _render_production_opportunities(
-        hub, opp_sort, opp_limit, shopping_list=shopping_list,
-        compare_hub=compare_hub, error=list_error,
-        plan_notice=" ".join(parts))
+    return " ".join(parts)
 
 
 @_app.app.route("/production/potential_inventions/recost", methods=["POST"])
@@ -1442,7 +1790,7 @@ def production_potential_inventions_recost():
     be faster than the thing it replaces.
 
     Every figure is returned PRE-FORMATTED, for the same reason: the
-    template's "{:,.2f}" and "{:+.1f}%" would otherwise be reimplemented
+    template's price filter and "{:+.1f}%" would otherwise be reimplemented
     in JavaScript and drift in their own smaller way.
     """
     try:
@@ -1477,7 +1825,7 @@ def production_potential_inventions_recost():
     # drawn. Reported rather than rendered as zeros -- a row that
     # silently reads 0.00 ISK is worse than one that says it can't say.
     if rows is None:
-        return jsonify({"error": "market cache is cold -- reload the page"}), 503
+        return jsonify({"error": "Prices need loading again. Reload the page."}), 503
 
     row = next((r for r in rows if r["source_blueprint_type_id"] == type_id), None)
     if row is None:
@@ -1486,27 +1834,65 @@ def production_potential_inventions_recost():
         # leaving the old number on screen looking current.
         return jsonify({"error": "this row can no longer be priced"}), 404
 
+    price = _app._format_price
     return jsonify({
-        "invention_cost": f"{row['invention_cost']:,.2f}",
-        "is_override": bool(row.get("invention_install_cost_is_override")),
-        # The marker TEXT comes from here rather than being a literal in
-        # the page's script. Partly for the same one-place-for-formatting
-        # reason as the figures above, and partly because a literal
-        # "(override)" sitting in the JavaScript appears in the rendered
-        # HTML of every page -- which broke
-        # test_invention_install_override_route's check that no row shows
-        # the marker when nothing is overridden. The test was right.
-        "override_tag": " (override)" if row.get("invention_install_cost_is_override") else "",
-        "manufacturing_cost": f"{row['manufacturing_material_cost'] + row['manufacturing_install_cost']:,.2f}",
-        "total_build_cost": f"{row['total_build_cost']:,.2f}",
-        "total_revenue": f"{row['total_revenue']:,.2f}",
-        "net_margin": f"{row['net_margin']:,.2f}",
-        "margin": f"{row['margin']:,.2f}",
+        "invention_cost": price(row["invention_cost"]),
+        # The marker's text comes from here too: as a literal in the page's
+        # script it would be in the HTML whether or not a row had one.
+        "override_tag": " (yours)" if row.get("invention_install_cost_is_override") else "",
+        "total_build_cost": price(row["total_build_cost"]),
+        "total_revenue": price(row["revenue"]),
+        "net_margin": price(row["net_margin"]),
+        "net_margin_before_fees": price(row["margin"]),
         "net_margin_pct": f"{row['net_margin_pct']:+.1f}%",
-        "margin_pct": f"{row['margin_pct']:+.1f}%",
+        "net_margin_pct_before_fees": f"{row['margin_pct']:+.1f}%",
         "net_margin_good": row["net_margin"] >= 0,
         "net_margin_pct_good": row["net_margin_pct"] >= 0,
+        **({"profit_per_day": price(row["profit_per_day"]),
+            "profit_per_day_good": row["profit_per_day"] >= 0}
+           if row["profit_per_day"] is not None else {"profit_per_day": "\u2014"}),
     })
+
+
+@_app.app.route("/production/potential_inventions/plan", methods=["POST"])
+def production_potential_inventions_plan():
+    """
+    The ticked inventions, put on the Build Plan, from where the Jobs page hands
+    them out: from the table, or from the shopping list made of it, which then
+    stays on the page. The maintainer, 2026-12-26: "Does it make sense to have potential
+    inventions have the option to add to jobs?"
+
+    A row's invent_<source_item_id> says which product, how many of it a success
+    gives, the chance of one, and the name; runs_ and decryptor_ are as for the
+    list. The line is for what that many attempts can be expected to give, a
+    success at the least. The plan counts in units: one attempt at 44% gives
+    nothing you could build.
+    """
+    import build_plan
+
+    products = []
+    for item_id in request.form.getlist("source_item_id"):
+        try:
+            product, a_copy_makes, chance, name = request.form.get(f"invent_{item_id}", "").split(":", 3)
+            successes = int((request.form.get(f"runs_{item_id}", type=int) or 1) * float(chance))
+            decryptor = request.form.get(f"decryptor_{item_id}")
+            products.append({"product_type_id": int(product), "name": name,
+                             "decryptor": decryptor if decryptor in industry_calculator.DECRYPTORS else None,
+                             "sell_hub": _hub_in_form(f"sell_hub_{item_id}"),
+                             "quantity": max(1, successes) * int(a_copy_makes)})
+        except ValueError:
+            continue
+    if not products:
+        return _invention_list_page(make_list=False, error="Tick at least one row to put it on your Build Plan.")
+    result = build_plan.add_from_build(products, note="To invent, from Potential inventions")
+    notice = _plan_notice(result)
+    added = {p["item_id"] for p in result["added"]}
+    have_copies = [line["name"] for line in build_plan.get_plan(with_suggestions=False)
+                   if line["id"] in added and not any(s["activity_id"] == build_plan.INVENTION for s in line["steps"])]
+    if have_copies:
+        notice += (f" You have enough Tech 2 copies for {', '.join(have_copies)} already, so nothing has to be "
+                   "invented first.")
+    return _invention_list_page(make_list=request.form.get("from_list") == "1", plan_notice=notice)
 
 
 @_app.app.route("/production/potential_inventions/shopping_list", methods=["POST"])
@@ -1537,6 +1923,11 @@ def production_potential_inventions_shopping_list():
     above (the maintainer, 2026-09-07) -- every source_item_id on offer here already
     comes from that same character's own Potential Inventions table.
     """
+    return _invention_list_page()
+
+
+def _invention_list_page(make_list=True, plan_notice=None, error=None):
+    """The tab the form came from again, with the list of what is ticked unless told not to make one."""
     hub = request.form.get("hub", _app.get_default_hub())
     if hub not in TRADE_HUBS:
         hub = _app.get_default_hub()
@@ -1579,22 +1970,34 @@ def production_potential_inventions_shopping_list():
         if raw is not None:
             runs_by_item_id[item_id] = raw
 
+    # The ones the rows were worked out with: see industry_calculator.decryptors.
+    decryptor_by_item_id = {
+        item_id: request.form[f"decryptor_{item_id}"] for item_id in item_ids
+        if request.form.get(f"decryptor_{item_id}") in industry_calculator.DECRYPTORS}
+
     pi_shopping_list = None
-    error = None
-    if not item_ids:
+    if not make_list:
+        pass
+    elif not item_ids:
         error = "No blueprints were selected -- check at least one row's box before building a shopping list."
     else:
         try:
             pi_shopping_list = industry_calculator.get_invention_shopping_list(
                 item_ids, hub, runs_by_item_id=runs_by_item_id, compare_hub=compare_hub,
-                character_id=selected_character_id)
+                character_id=selected_character_id, decryptor_by_item_id=decryptor_by_item_id)
             if pi_shopping_list is None:
                 error = ("None of the selected blueprint originals could be found, or have no invention recipe "
                           "imported -- they may have been sold, used, or no longer synced since this table was "
                           "last loaded. Try refreshing the page.")
+            for bp in (pi_shopping_list or {}).get("blueprints", ()):
+                bp["sell_hub"] = _hub_in_form(f"sell_hub_{bp['item_id']}")
         except Exception as exc:
             error = f"Couldn't build shopping list: {exc}"
 
+    if request.form.get("tab") == "start":
+        return _render_production_start_invent(
+            hub, _spend(request.form), request.form.get("every_slot") == "1",
+            shopping_list=pi_shopping_list, compare_hub=compare_hub, error=error, plan_notice=plan_notice)
     return _render_production_potential_inventions(
         hub, pi_sort, pi_limit, install_cost_overrides,
-        pi_shopping_list=pi_shopping_list, compare_hub=compare_hub, error=error)
+        pi_shopping_list=pi_shopping_list, compare_hub=compare_hub, error=error, plan_notice=plan_notice)

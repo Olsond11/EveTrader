@@ -1,0 +1,174 @@
+{% extends "base.html" %}
+{% from "_macros.html" import info with context %}
+{% from "_production_macros.html" import prices_from, prices_needed with context %}
+{% block title %}EVE Trader - Where to sell{% endblock %}
+{% block page_class %}fill{% endblock %}
+{#
+   What he has listed, and what he has built and not sold, at every hub he
+   sells at (2026-12-25): where_to_sell.py. A cell is what one leaves him there
+   and how long all of them take to go, because either alone is half an answer.
+#}
+{% block extra_style %}
+        .list th.name { min-width: 200px; }
+        .page-head .find { width: 150px; }
+        a.btn { text-decoration: none; }
+        .at-hub { white-space: nowrap; }
+        .at-hub small { display: inline-block; min-width: 34px; margin-left: 5px; font-size: 12.5px; color: var(--muted); }
+        .at-hub.best { color: var(--good); font-weight: 600; }
+        .best-hub { white-space: nowrap; }
+        .stat { position: relative; padding-right: 86px !important; }
+        .stat .load { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); font-size: 13px; color: var(--accent); text-decoration: none; white-space: nowrap; }
+        .stat .load:hover { text-decoration: underline; }
+        .left-out { flex: none; padding: 7px 12px; border-top: 1px solid var(--line); background: var(--panel-alt); color: var(--muted); font-size: 13px; }
+        .list td:last-child, .list th:last-child { position: sticky; right: 0; background: var(--panel); }
+        /* The line of buttons, on one line. */
+        @media (max-width: 1540px) { .page-head .find { width: 118px; } #which > * { padding-left: 8px; padding-right: 8px; } }
+        @media (max-width: 1240px) { .list th.name { min-width: 150px; } .list th, .list td { padding-left: 7px; padding-right: 7px; } }
+{% endblock %}
+{% macro isk(n) %}{{ "{:,.1f}M".format(n / 1e6) if n < 1e9 else "{:,.2f}B".format(n / 1e9) }}{% endmacro %}
+{% macro tip(r, a) -%}
+{%- if a.price is none %}Nobody is selling any at {{ a.hub }}, and none were sold in its region in a month.
+{%- else -%}
+{{ "People have lately paid about " if a.from_sales or a.asking else "Sells for " }}{{ a.price | price }}{% if a.asking %} (the cheapest one asks {{ a.asking | price }}){% endif %}, which leaves {{ a.each | price }} after {{ "sales tax and repricing (its broker fee is paid)" if a.listed else "fees and repricing" }}.
+{%- if a.from_sales %} Nobody is selling any there now, so it isn't judged.{% endif %}
+{%- if not a.checked %} Nobody has looked up how many sell there yet. That comes after a data refresh.
+{%- elif not a.volume %} None were sold in its region in a month.
+{%- else %} {{ "{:,.0f}".format(a.volume) if a.volume >= 100 else "{:,.1f}".format(a.volume) }} trade there in a day, and {{ a.share_note }}. All {{ "{:,}".format(r.units) }} would take {{ a.days | days("words") }}
+{%- if a.ahead %}, after the {{ "{:,}".format(a.ahead) }} you have listed there{% endif %}.
+{%- if a.worth is not none %} Worth {{ a.worth | price }} with the wait counted.{% endif %}
+{%- endif -%}
+{%- endif -%}
+{%- endmacro %}
+{% block content %}
+{% set home = found.hubs[0] %}
+{% set others = found.hubs[1:] %}
+{% set listed = found.rows | selectattr("listed_at") | list %}
+{% set moves = namespace(all=0) %}
+{% for r in found.rows if r.best and r.best != r.now %}{% set moves.all = moves.all + 1 %}{% endfor %}
+        <div class="page-head">
+            <h1>Where to sell {% call info("where to sell") %}
+What you have listed, and what you built that is loose in a hangar and not sold yet: yours, your other characters' and the corp's, less what your Build Plan is going to use. Each line is held against where
+            it is now. For something in a hangar that is {{ home }}, your default hub.
+            <br><br>
+            <strong>Under a hub</strong>: what one of them leaves you there, after that station's fees and what repricing usually costs, and about how long all of
+            them would take to sell. Point at one for the figures behind it. Where it is listed already, the broker fee isn't counted again. Moving it means a new one.
+            <br><br>
+            <strong>Best at</strong> weighs the price against the wait: every day of waiting counts as {{ "%.0f"|format(waiting_costs * 100) }}% off the price, which is about how
+            fast your own orders have come down while they were up. Another hub is only better when it leaves you 10% and a million ISK more, because it is a trip.
+            Each line is worked out as if you moved only that one.
+            <br><br>
+            <strong>The days are a guess at a hub where you have sold little.</strong> They go by the part of the day's sales that is usually yours. There it starts at
+            well under half of that, and goes over to how your own orders really do, all of it once you have had ten.
+            <br><br>
+            <strong>Haul list</strong> is what to pick up for a trip to that hub, as much as your ship holds.
+            <br><br>
+            <strong>?</strong> means nobody has looked up how many sell there yet. That comes after a data refresh, about 40 items at a time. A <strong>~</strong> means nobody is
+            selling any there now, so it is what people have lately paid in the region. Neither is ever picked as better.
+            {% endcall %}</h1>
+            <a class="btn" href="/orders">&larr; My Orders</a>
+            {% if found.rows %}
+            <div class="seg" id="which">
+                <button type="button" data-show="all" class="active">All {{ found.rows | length }}</button>
+                <button type="button" data-show="away" title="Another hub leaves you at least 10% and a million ISK more than where it is now.">Better elsewhere {{ moves.all }}</button>
+                <button type="button" data-show="listed" title="Up for sale now.">Listed {{ listed | length }}</button>
+                <button type="button" data-show="hangar" title="Built, and loose in a hangar with no order up for these.">In a hangar {{ found.rows | length - listed | length }}</button>
+            </div>
+            <input type="search" class="find" id="find-item" placeholder="Find an item" aria-label="Find an item in this list">
+            {% endif %}
+            {% if found.has_prices %}<span class="push">{{ prices_from("Hub", hub_cache_status) }}</span>{% endif %}
+            <details class="menu{% if not found.has_prices %} push{% endif %}">
+                <summary class="btn" title="Which hubs to look at. Production, What to start goes by these too.">Hubs &#9662;</summary>
+                <form method="POST" action="/orders/where/hubs">
+                    {% for hub in all_hub_names if hub != home %}
+                    <label><input type="checkbox" name="hubs" value="{{ hub }}"{% if hub in others %} checked{% endif %}> <span>{{ hub }}</span></label>
+                    {% endfor %}
+                    <button type="submit" class="btn">Apply</button>
+                </form>
+            </details>
+        </div>
+
+        <div class="box" style="flex: 1;">
+            {% if not found.has_prices %}
+            {{ prices_needed("This page holds what you have against the prices at each hub.", hub_cache_status) }}
+            {% elif found.rows %}
+            <div class="stats">
+                {% for hub in found.hubs %}
+                <div class="stat" data-hub="{{ hub }}" title="How many lines would leave you more at {{ hub }} than where they are now, and how much more in all.{% if found.unchecked[hub] %} {{ found.unchecked[hub] }} of the lines here haven't had their sales at {{ hub }} looked up yet.{% endif %}"><small>Move to {{ hub }}</small>
+                    <strong><span class="count">0</span> <small class="sum"></small></strong>
+                    <a class="load" href="/orders/where/load?hub={{ hub }}" title="What to pick up for a trip to {{ hub }}, as much as your ship holds.">Haul list &rarr;</a></div>
+                {% endfor %}
+                {% if not others %}<div class="stat"><small>Nothing to compare with</small><strong>Pick a hub under Hubs</strong></div>{% endif %}
+            </div>
+            <div class="scroller" id="where">
+            <table class="list" data-sortable>
+                <thead><tr><th class="name">Item</th><th class="txt">Now</th><th>Units</th>
+                    <th class="txt best-hub" title="Where they would leave you the most, with the wait counted.">Best at</th><th title="What that hub leaves you over where they are now, for all of them.">More</th>
+                    {% for hub in found.hubs %}<th title="What one leaves you at {{ hub }}, and how long all of them would take to sell there.">{{ hub }}</th>{% endfor %}
+                    <th></th></tr></thead>
+                <tbody>
+                {% for r in found.rows %}
+                {% set move = r.best and r.best != r.now %}
+                <tr data-to="{{ r.best if move else "" }}" data-gain="{{ r.gain or 0 }}" {{ "data-listed" if r.listed_at else "data-hangar" }}{% if move %} data-away{% endif %}>
+                    <td class="name" title="{{ r.name }}"><div class="item-cell"><span class="item-name">{{ r.name }}</span>
+                        {%- if r.used_for %} <span class="tag" title="You also build with it: {{ r.used_for[:4] | join(", ") }}{% if r.used_for | length > 4 %} and {{ r.used_for | length - 4 }} more{% endif %}.">also a part</span>{% endif %}</div></td>
+                    {% if r.listed_at %}<td class="txt" title="{{ r.listed_at }}">Listed, {{ r.listed_at | short_station }}</td>
+                    {% else %}<td class="txt muted" title="{% for place in r.places %}{{ "{:,}".format(place.units) }} at {{ place.name }}{{ ", " if not loop.last }}{% endfor %}{% if r.kept %}. {{ "{:,}".format(r.kept) }} more are for your Build Plan{% endif %}">Hangar, {{ r.places[0].name | short_station }}{% if r.places | length > 1 %} +{{ r.places | length - 1 }}{% endif %}</td>{% endif %}
+                    <td>{{ "{:,}".format(r.units) }}</td>
+                    <td class="txt best-hub{% if not move %} muted{% endif %}">{{ r.best if r.best is not none else "&mdash;"|safe }}</td>
+                    <td data-sort="{{ "%.0f"|format(r.gain) if r.gain else "" }}"{% if r.gain %} class="good"{% endif %}>{% if r.gain %}+{{ r.gain | price }}{% else %}<span class="muted">&mdash;</span>{% endif %}</td>
+                    {% for hub in found.hubs %}
+                    {% set a = r.at[hub] %}
+                    <td class="at-hub{% if move and r.best == hub %} best{% elif a.worth is none %} muted{% endif %}" data-sort="{{ "%.2f"|format(a.each) if a.each is not none else "" }}" title="{{ tip(r, a) }}">
+                        {%- if a.each is none %}&mdash;{% else %}{{ "~" if a.from_sales }}{{ a.each | price }}<small>{% if a.days %}{{ a.days | days("short") }}{% elif a.checked %}none{% else %}?{% endif %}</small>{% endif %}</td>
+                    {% endfor %}
+                    <td><button type="button" class="action-btn" onclick="openInGame({{ r.type_id }}, this)">Open in EVE</button></td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            </div>
+            {% else %}
+            <div class="empty"><p><strong>Nothing to sell just now.</strong></p>
+                <p>What you list, and what you build, shows up here with what each hub would pay for it.</p></div>
+            {% endif %}
+            {% if found.small %}<div class="left-out">{{ found.small }} pile{{ "s" if found.small != 1 }} in a hangar worth under a million left out.</div>{% endif %}
+        </div>
+{% endblock %}
+{% block extra_scripts %}
+{% include "_load_prices.html" %}
+<script>
+    // Which lines are showing, and what those come to at each hub.
+    (function () {
+        const buttons = Array.from(document.querySelectorAll('#which button'));
+        const find = document.getElementById('find-item');
+        const rows = Array.from(document.querySelectorAll('#where tbody tr'));
+        if (!rows.length) { return; }
+        function isk(n) { return n < 1e9 ? (n / 1e6).toFixed(1) + 'M' : (n / 1e9).toFixed(2) + 'B'; }
+        let show = 'all';
+        function render() {
+            const wanted = find.value.trim().toLowerCase();
+            const sums = {};
+            buttons.forEach(function (b) { b.classList.toggle('active', b.dataset.show === show); });
+            rows.forEach(function (row) {
+                row.hidden = (show !== 'all' && !(show in row.dataset))
+                    || (wanted !== '' && !row.querySelector('.item-name').textContent.toLowerCase().includes(wanted));
+                if (!row.hidden) {
+                    const sum = sums[row.dataset.to] = sums[row.dataset.to] || { count: 0, gain: 0 };
+                    sum.count += 1;
+                    sum.gain += +row.dataset.gain;
+                }
+            });
+            document.querySelectorAll('.stat[data-hub]').forEach(function (stat) {
+                const sum = sums[stat.dataset.hub] || { count: 0, gain: 0 };
+                stat.querySelector('.count').textContent = sum.count;
+                stat.querySelector('.sum').textContent = sum.count ? '+' + isk(sum.gain) : '';
+                stat.querySelector('strong').classList.toggle('good', sum.count > 0);
+            });
+        }
+        buttons.forEach(function (b) { b.addEventListener('click', function () { show = b.dataset.show; render(); }); });
+        find.addEventListener('input', render);
+        render();
+    })();
+</script>
+{% include "_sortable.html" %}
+{% endblock %}

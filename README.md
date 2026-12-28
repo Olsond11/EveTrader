@@ -26,15 +26,31 @@ Nothing in that directory is ever committed — it isn't inside the repo, and
 `<data dir>/tokens/<character_id>.json` and are refreshed locally against
 CCP's SSO. The app has no server component and sends your data to nobody.
 
-The one file you create yourself, `.env`, holds your ESI application ID. It
-is gitignored. **Don't commit it.**
+If you make a `.env` file (below, most people don't need one), it is
+gitignored. **Don't commit it.**
+
+---
+
+## Installing it on Windows
+
+Download `EveTrader-Setup-<version>.exe` from the
+[latest release](https://github.com/Olsond11/EveTrader/releases/latest) and
+run it. It installs for you alone, so it doesn't ask for an administrator.
+
+The installer isn't signed, so Windows may say it "protected your PC". If you
+trust where you got it, choose **More info**, then **Run anyway**.
+
+Then open the Characters page and log in. Your web browser opens on EVE's own
+login page; the app never sees your password. When there is a newer version
+the app says so, and installing it over the old one keeps your data.
+
+The rest of this page is for running it from source.
 
 ---
 
 ## Requirements
 
 - Python 3.11 or newer
-- A free ESI application registered to your own EVE account (below)
 
 ```bash
 pip install -r requirements.txt
@@ -42,10 +58,11 @@ pip install -r requirements.txt
 
 ---
 
-## Registering an ESI application
+## Using your own ESI application (optional)
 
-The app talks to ESI as *your* application, so you need to register one once.
-It takes about two minutes.
+The app comes with an ESI client ID that works as it is. If you would rather
+it spoke to ESI as an application of your own, register one. It takes about
+two minutes.
 
 1. Go to <https://developers.eveonline.com/> and sign in.
 2. Create a new application.
@@ -81,9 +98,8 @@ It takes about two minutes.
 
 ---
 
-## Configuration
-
-Copy the example file and paste your Client ID into it:
+Then paste the Client ID into the app's Settings page, or into a file. Copy
+the example and put it in there:
 
 ```bash
 cp .env.example .env
@@ -93,11 +109,12 @@ cp .env.example .env
 ESI_CLIENT_ID=your_client_id_here
 ```
 
-The client ID is resolved in this order, first hit wins:
+The first of these that is set is used:
 
-1. `ESI_CLIENT_ID` in the environment (including whatever `.env` loads)
-2. `esi_client_id.txt` next to `auth.py` — useful for a packaged build
-3. the built-in default, which is empty in this repository
+1. the one on the Settings page
+2. `ESI_CLIENT_ID` in the environment (including whatever `.env` loads)
+3. `esi_client_id.txt` next to `auth.py` — useful for a packaged build
+4. the built-in default
 
 ---
 
@@ -107,7 +124,9 @@ The client ID is resolved in this order, first hit wins:
 python app.py
 ```
 
-Then open <http://127.0.0.1:5000>.
+On Windows it opens in a window of its own (this needs Microsoft's WebView2,
+which comes with Windows 11 and most copies of Windows 10). Anywhere else it
+opens <http://127.0.0.1:5000> in your browser.
 
 If port 5000 is taken the app picks another one and prints it on startup;
 `EVE_TRADER_PORT` overrides the choice. Note that the **login callback** always
@@ -204,3 +223,8 @@ non-obvious decisions were made, which is usually the hard part to recover.
   demand — the first run that needs it will fetch and cache it.
 - Test fixtures use invented character names (`Pilot Alpha`, `Pilot Beta`, …)
   and placeholder IDs. They are not real characters.
+
+---
+
+EVE Online and everything in it belong to CCP hf. This is a player-made tool.
+It is not affiliated with or endorsed by CCP.

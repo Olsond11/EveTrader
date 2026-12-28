@@ -226,12 +226,19 @@ conn.close()
 
 half = report.get_breakeven_by_type()[LISTED]
 tax_only = report.get_breakeven_by_type(listed_only=True)[LISTED]
-full = (1000.0 + 6300.0 / 100) / (1 - sales_tax - broker_rate)
-assert tax_only < half < full, (
+averaged_cost = 1000.0 + 6300.0 / 100
+all_listed = averaged_cost / (1 - sales_tax)
+full = averaged_cost / (1 - sales_tax - broker_rate)
+assert all_listed < half < full, (
     "half the stock still has to pay a listing fee and half does not, so the floor "
-    "belongs between the two ends", tax_only, half, full
+    "belongs between the two ends", all_listed, half, full
 )
-print(f"   half listed: {tax_only:,.2f} < {half:,.2f} < {full:,.2f}")
+print(f"   half listed: {all_listed:,.2f} < {half:,.2f} < {full:,.2f}")
+# The My Orders floor is about the 50 that ARE listed, and the fees were
+# paid to list those: 6,300 / 50, not / 100. Spreading them over the
+# hangar half too would set this floor too low (2026-12-22).
+assert abs(tax_only - (1000.0 + 6300.0 / 50) / (1 - sales_tax)) < 1e-6, tax_only
+print(f"   the listed 50 carry their own fees: {tax_only:,.2f}")
 
 print("=" * 72)
 print("6. The same ISK is not counted twice")
@@ -292,7 +299,9 @@ undercut_check._attach_breakeven(statuses)
 undercut_check._attach_reprice_cost(statuses)
 undercut, best, bid = statuses
 
-assert undercut["reprice_to"] == 1149.99, undercut["reprice_to"]
+assert undercut["reprice_to"] == 1149.0, (
+    "1,150 has four figures, which is all EVE takes; the next price down is 1,149",
+    undercut["reprice_to"])
 assert undercut["reprice_fee"] > 0, undercut
 assert undercut["reprice_breakeven"] > undercut["breakeven"], (
     "paying to undercut lifts the floor -- that is the point of showing it",

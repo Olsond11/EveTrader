@@ -213,9 +213,9 @@ assert db.get_primary_character_id() == 1001, "primary should not have changed"
 print("OK: promoting a deactivated character to primary is refused")
 
 # reactivate then promote successfully
-resp = client.post("/characters/1002/set_active", data={"active": "1"})
+resp = client.post("/characters/1002/set_active", data={"active": "1"}, follow_redirects=True)
 assert resp.status_code == 200
-resp = client.post("/characters/1002/set_primary")
+resp = client.post("/characters/1002/set_primary", follow_redirects=True)
 assert resp.status_code == 200
 assert db.get_primary_character_id() == 1002
 print("OK: reactivate + promote works; primary switched to 1002")

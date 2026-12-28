@@ -307,6 +307,12 @@ assert trit_partial["qty_from_cost_basis"] == 2_000, (
 assert trit_partial["qty_from_market"] == 0, trit_partial
 print(f"   15,000 held, 11,000 claimed -> {trit_partial['qty_from_cost_basis']:,} "
       f"still credited")
+assert (trit_partial["contested_quantity"], trit_partial["free_after_commitments"]) == (0, 2_000), (
+    "those 2,000 are what is left AFTER the plans had theirs. Calling them promised to "
+    "another build takes the plans' share off twice (2026-12-22)", trit_partial)
+assert trit_partial["committed_elsewhere"] == 6_000, (
+    "a list for Gadgets leaves the Gadget line's own 5,000 out", trit_partial)
+print("   ...and not flagged as promised to anyone")
 HELD[TRIT] = 4_000
 
 print("=" * 72)

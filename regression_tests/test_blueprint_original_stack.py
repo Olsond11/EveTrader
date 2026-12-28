@@ -65,7 +65,7 @@ conn.execute("INSERT INTO stations (location_id, name, system_id, is_structure) 
 conn.execute("INSERT INTO characters (character_id, name, is_primary, is_active, added_at, corporation_id) "
              "VALUES (?, 'Pilot Gamma', 1, 1, ?, ?)", (CHAR, time.time(), CORP))
 conn.execute("INSERT INTO corporations (corporation_id, name, ticker, fetched_at) "
-             "VALUES (?, 'CidCo', 'CID', ?)", (CORP, time.time()))
+             "VALUES (?, 'Test Corp', 'CID', ?)", (CORP, time.time()))
 
 for bp in names:
     # A manufacturing recipe, so every one of them is eligible for the

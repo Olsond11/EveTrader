@@ -117,6 +117,7 @@ ic.market_browser.get_item_order_book = fake_get_item_order_book
 # The cost index stays unresolved, which is fine here: install cost isn't
 # what's under test, only the materials payload the copy buttons carry.
 ic.esi_client.fetch_industry_cost_indices = lambda: []
+test_support.block_market_prices()
 
 import station_trading as st
 st.peek_full_hub_caches = lambda: None
@@ -177,8 +178,8 @@ resp = client.post("/production/shopping_list", data={
 })
 assert resp.status_code == 200, resp.status_code
 html = resp.get_data(as_text=True)
-assert "Copy list (name + qty)" in html, "expected the Copy list button on the manufacturing shopping list"
-assert "Copy to-buy list (name + qty)" in html, "expected the new Copy to-buy list button on the manufacturing shopping list"
+assert ">Copy list</button>" in html, "expected the Copy list button on the manufacturing shopping list"
+assert ">Copy what to buy</button>" in html, "expected the new Copy to-buy list button on the manufacturing shopping list"
 
 buttons = extract_copy_buttons(html)
 assert len(buttons) == 2, f"expected exactly the 'all' and 'buy' copy buttons on this page, found {len(buttons)}"
@@ -205,8 +206,8 @@ resp2 = client.post("/production/potential_inventions/shopping_list", data={
 })
 assert resp2.status_code == 200, resp2.status_code
 html2 = resp2.get_data(as_text=True)
-assert "Copy list (name + qty)" in html2, "expected the Copy list button on the Potential Inventions shopping list"
-assert "Copy to-buy list (name + qty)" in html2, "expected the new Copy to-buy list button on the Potential Inventions shopping list"
+assert ">Copy list</button>" in html2, "expected the Copy list button on the Potential Inventions shopping list"
+assert ">Copy what to buy</button>" in html2, "expected the new Copy to-buy list button on the Potential Inventions shopping list"
 
 buttons2 = extract_copy_buttons(html2)
 assert len(buttons2) == 2, f"expected exactly the 'all' and 'buy' copy buttons on this page, found {len(buttons2)}"
@@ -243,8 +244,8 @@ print("=" * 70)
 resp3 = client.get("/production?activity=manufacturing&blueprint_item_id=9001&runs=2")
 assert resp3.status_code == 200, resp3.status_code
 html3 = resp3.get_data(as_text=True)
-assert "Copy list (name + qty)" in html3, "expected the Copy list button on the Manufacture tab's Materials table"
-assert "Copy to-buy list (name + qty)" in html3, "expected the Copy to-buy list button on the Manufacture tab's Materials table"
+assert ">Copy list</button>" in html3, "expected the Copy list button on the Manufacture tab's Materials table"
+assert ">Copy what to buy</button>" in html3, "expected the Copy to-buy list button on the Manufacture tab's Materials table"
 
 buttons3 = extract_copy_buttons(html3)
 assert len(buttons3) == 2, f"expected exactly the 'all' and 'buy' copy buttons on this page, found {len(buttons3)}"
@@ -275,8 +276,8 @@ print("=" * 70)
 resp4 = client.get("/production?activity=invention&blueprint_item_id=9002&attempts=4")
 assert resp4.status_code == 200, resp4.status_code
 html4 = resp4.get_data(as_text=True)
-assert "Copy list (name + qty)" in html4, "expected the Copy list button on the Invention tab's Materials table"
-assert "Copy to-buy list (name + qty)" in html4, "expected the Copy to-buy list button on the Invention tab's Materials table"
+assert ">Copy list</button>" in html4, "expected the Copy list button on the Invention tab's Materials table"
+assert ">Copy what to buy</button>" in html4, "expected the Copy to-buy list button on the Invention tab's Materials table"
 
 buttons4 = extract_copy_buttons(html4)
 assert len(buttons4) == 2, f"expected exactly the 'all' and 'buy' copy buttons on this page, found {len(buttons4)}"

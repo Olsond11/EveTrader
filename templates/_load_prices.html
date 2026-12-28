@@ -1,0 +1,46 @@
+{#
+   What the "Get new prices" button does (_production_macros.html: prices_from
+   and prices_needed). Out of production.html on 2026-12-25, when Where to sell
+   needed it too. Include it once, before the page's own script.
+#}
+<script>
+    // Loads the five hubs' orders in the background (see app.py's
+    // start_opportunities_cache_warm), says how it is going, then shows the
+    // page again with the new prices. Only when asked: it is about a
+    // thousand calls to ESI.
+    function sayPrices(text, done) {
+        const said = document.getElementById('warm-cache-message');
+        const btn = document.getElementById('warm-cache-btn');
+        if (said) { said.textContent = text; }
+        if (btn) { btn.disabled = !done; }
+    }
+    function warmOpportunitiesCache() {
+        sayPrices('Loading prices...', false);
+        fetch('/production/opportunities/warm_cache', { method: 'POST' })
+            .then((r) => r.json())
+            .then(() => pollWarmStatus())
+            .catch(() => sayPrices("The app didn't answer. Is it still running?", true));
+    }
+    function pollWarmStatus() {
+        fetch('/production/opportunities/warm_status')
+            .then((r) => r.json())
+            .then((status) => {
+                if (status.status === 'running') {
+                    sayPrices(status.message || 'Loading prices...', false);
+                    setTimeout(pollWarmStatus, 1500);
+                } else if (status.status === 'done') {
+                    sayPrices('Done. Showing them...', false);
+                    if (typeof keepPicks === 'function') { keepPicks(); }
+                    // the maintainer, 2026-09-13: the form, not a plain reload. A reload
+                    // asks for the address the page came from, and after a
+                    // shopping list that is a page that can't be asked for
+                    // again. This opens the tab as its controls now stand.
+                    const form = document.getElementById('production-form');
+                    if (form) { form.submit(); } else { window.location.reload(); }
+                } else if (status.status === 'error') {
+                    sayPrices(status.message || "Prices couldn't be loaded.", true);
+                }
+            })
+            .catch(() => sayPrices("Lost touch with the app while loading. Try again.", true));
+    }
+</script>

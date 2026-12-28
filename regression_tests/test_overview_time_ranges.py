@@ -93,8 +93,10 @@ import report
 from app_routes.report_and_holdings import _build_sparklines, _spark_path
 
 flaskapp.get_or_refresh_character_data = lambda *a, **k: None
+import app_routes.character_data
+app_routes.character_data.top_up_sales_figures = lambda: None      # asks EVE, in the background
 import app_routes.report_and_holdings as rh
-rh.get_order_statuses = lambda: []
+rh.known_order_statuses = lambda: []
 
 print("=" * 72)
 print("Each range sees the right subset, and narrows monotonically")
@@ -254,9 +256,9 @@ print("OK: empty/single-point/all-gap inputs draw nothing at all")
 # And the page says so rather than showing an empty box.
 series = report.get_profit_timeseries(since=report.range_cutoff("24h"))
 sparks = _build_sparklines(series)
-assert set(sparks) == {"gross", "broker_fees", "net", "fee_rate"}, sparks
+assert set(sparks) == {"gross", "broker_fees", "net", "found", "fee_rate"}, sparks
 assert _build_sparklines([]) == {}
-print("OK: builder covers all four metrics")
+print("OK: builder covers every card")
 
 print("=" * 72)
 print("Holdings and order health are NOT scoped by the range")

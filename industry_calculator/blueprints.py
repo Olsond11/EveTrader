@@ -919,7 +919,8 @@ def list_owned_bpos_with_invention_potential(character_id=None):
             cb.item_id, cb.type_id, bp_item.name AS blueprint_name,
             cb.location_id, st.name AS location_name,
             cb.character_id, c.name AS character_name,
-            cb.corporation_id, co.name AS corporation_name
+            cb.corporation_id, co.name AS corporation_name,
+            cb.material_efficiency
         FROM {source}
         JOIN items bp_item ON cb.type_id = bp_item.type_id
         JOIN sde_blueprint_products sbp
@@ -931,12 +932,19 @@ def list_owned_bpos_with_invention_potential(character_id=None):
         ORDER BY bp_item.name
     """, (*source_params, INVENTION_ACTIVITY_ID))
     rows = cur.fetchall()
+    at = {place: report.station_of(place) for place in {r[3] for r in rows}}
+    names = {}
+    for place in set(at.values()):
+        cur.execute("SELECT name FROM stations WHERE location_id = ?", (place,))
+        found = cur.fetchone()
+        names[place] = found[0] if found else None
     conn.close()
 
     return [
         {
             "item_id": r[0], "type_id": r[1], "blueprint_name": r[2],
-            "location_id": r[3], "location_name": r[4] or f"Location #{r[3]}",
+            "location_id": at[r[3]], "location_name": names[at[r[3]]] or f"Location #{at[r[3]]}",
+            "material_efficiency": r[9] or 0,
             **_blueprint_owner_fields(r[5], r[6], r[7], r[8]),
         }
         for r in rows
@@ -985,6 +993,64 @@ def invention_target_type_ids(owned_blueprint_type_ids):
 
 
 
+# Every blueprint he has, and every one those could be invented into.
+WITHIN_REACH = """
+    mine AS (SELECT type_id FROM character_blueprints
+             UNION SELECT type_id FROM corporation_blueprints),
+    reach AS (SELECT type_id FROM mine
+              UNION SELECT product_type_id FROM sde_blueprint_products
+                    WHERE activity_id = 8 AND blueprint_type_id IN (SELECT type_id FROM mine))"""
+
+
+def blueprints_without_times(all_there_are=False):
+    """
+    The ones of those whose job times aren't here: sde_import.import_times. Or of
+    all there are, for who looks at blueprints he doesn't have.
+    """
+    conn = get_connection()
+    found = [row[0] for row in conn.execute(f"""
+        WITH {WITHIN_REACH}
+        SELECT type_id FROM {"(SELECT DISTINCT blueprint_type_id AS type_id FROM sde_blueprint_products)" if all_there_are else "reach"}
+        WHERE type_id IN (SELECT blueprint_type_id FROM sde_blueprint_products)
+          AND type_id NOT IN (SELECT blueprint_type_id FROM sde_activity_times)
+        ORDER BY type_id""")]
+    conn.close()
+    return found
+
+
+def buildable_products():
+    """
+    The type_ids of everything his blueprints make, or could be invented
+    into and then make: what the Production lists have rows for.
+    """
+    conn = get_connection()
+    cur = conn.cursor()
+    cur.execute(f"""
+        WITH {WITHIN_REACH}
+        SELECT DISTINCT product_type_id FROM sde_blueprint_products
+        WHERE activity_id = ? AND blueprint_type_id IN (SELECT type_id FROM reach)
+    """, (MANUFACTURING_ACTIVITY_ID,))
+    found = {row[0] for row in cur.fetchall()}
+    conn.close()
+    return found
+
+
+def materials_within_reach():
+    """
+    The type_ids of what all of those are made of, and of what inventing them
+    takes: what people usually pay for one is what it counts at when nobody is
+    selling any (pricing.price_materials).
+    """
+    conn = get_connection()
+    found = {row[0] for row in conn.execute(f"""
+        WITH {WITHIN_REACH}
+        SELECT material_type_id FROM sde_blueprint_materials
+        WHERE activity_id IN (?, ?) AND blueprint_type_id IN (SELECT type_id FROM reach)
+    """, (MANUFACTURING_ACTIVITY_ID, INVENTION_ACTIVITY_ID))}
+    conn.close()
+    return found
+
+
 # ---------------------------------------------------------------------------
 # How many separate JOBS a batch really costs (JOB_COUNT_PLAN.md)
 # ---------------------------------------------------------------------------
@@ -1005,14 +1071,18 @@ def max_runs_per_job(cur, blueprint_type_id):
     return row[0] if row and row[0] else None
 
 
-def free_copy_runs(cur, blueprint_type_id, corp_ids=(), material_efficiency=None,
-                   character_id=None, in_use=None):
+def _free_blueprints(cur, blueprint_type_id, corp_ids=(), material_efficiency=None,
+                     character_id=None, in_use=None):
     """
-    (runs_per_free_copy, has_unlimited) for one blueprint type.
+    (runs_per_free_copy, has_unlimited, time_efficiency) for one blueprint type.
 
     "Free" means not installed in a job right now -- a copy in a job
     cannot start another one, and counting it would promise work he
     can't actually start (get_blueprint_item_ids_in_use).
+
+    time_efficiency is the TE a job on them can count on: the best original's,
+    or without one the worst copy's, since any of the copies may be next. None
+    when nothing is free.
 
     has_unlimited is True when he holds an ORIGINAL, or a copy with
     unlimited runs (ESI reports -1 for the rare never-expiring prize
@@ -1036,21 +1106,30 @@ def free_copy_runs(cur, blueprint_type_id, corp_ids=(), material_efficiency=None
     if material_efficiency is not None:
         where += " AND cb.material_efficiency = ?"
         args.append(material_efficiency)
-    cur.execute(f"SELECT cb.item_id, cb.quantity, cb.runs FROM {source} {where}", args)
+    cur.execute(f"SELECT cb.item_id, cb.quantity, cb.runs, cb.time_efficiency FROM {source} {where}", args)
     rows = cur.fetchall()
 
     if in_use is None:
         in_use = set(get_blueprint_item_ids_in_use(cur))
-    runs, has_unlimited = [], False
-    for item_id, quantity, copy_runs in rows:
+    runs, originals_te, copies_te = [], [], []
+    for item_id, quantity, copy_runs, time_efficiency in rows:
         if item_id in in_use:
             continue
         if is_blueprint_original(quantity) or copy_runs == -1:
-            has_unlimited = True
+            originals_te.append(time_efficiency or 0)
             continue
         if copy_runs and copy_runs > 0:
             runs.append(copy_runs)
-    return runs, has_unlimited
+            copies_te.append(time_efficiency or 0)
+    te = max(originals_te) if originals_te else min(copies_te, default=None)
+    return runs, bool(originals_te), te
+
+
+def free_copy_runs(cur, blueprint_type_id, corp_ids=(), material_efficiency=None,
+                   character_id=None, in_use=None):
+    """(runs_per_free_copy, has_unlimited): see _free_blueprints."""
+    return _free_blueprints(cur, blueprint_type_id, corp_ids, material_efficiency,
+                            character_id, in_use)[:2]
 
 
 def job_plan(cur, blueprint_type_id, runs_needed, corp_ids=(),
@@ -1067,7 +1146,7 @@ def job_plan(cur, blueprint_type_id, runs_needed, corp_ids=(),
     from . import job_count
 
     cap = max_runs_per_job(cur, blueprint_type_id)
-    runs, has_unlimited = free_copy_runs(
+    runs, has_unlimited, time_efficiency = _free_blueprints(
         cur, blueprint_type_id, corp_ids, material_efficiency, character_id,
         in_use=in_use)
     result = job_count.minimum_jobs(runs_needed, runs,
@@ -1076,6 +1155,7 @@ def job_plan(cur, blueprint_type_id, runs_needed, corp_ids=(),
     result["max_runs_per_job"] = cap
     result["has_unlimited"] = has_unlimited
     result["free_copies"] = len(runs)
+    result["time_efficiency"] = time_efficiency
     # The per-job run counts, not just how many jobs. Materials are
     # rounded up once per job, so this is what anything costing a build
     # has to iterate -- assembled here with the cap and the free copies

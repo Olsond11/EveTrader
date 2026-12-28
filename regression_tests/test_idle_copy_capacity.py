@@ -172,7 +172,7 @@ flaskapp.app.config["TESTING"] = True
 client = flaskapp.app.test_client()
 flat = " ".join(client.get("/plan").get_data(as_text=True).split())
 assert "5 copies in hand" in flat, flat[flat.find("Medium Core"):][:400]
-assert "5 more installs to use them" in flat, flat[flat.find("copies in hand"):][:300]
+assert "5 more jobs to use them" in flat, flat[flat.find("copies in hand"):][:300]
 print("   the plan line says it")
 
 print()

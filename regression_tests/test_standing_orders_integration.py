@@ -67,13 +67,15 @@ for type_id in (FULL, NO_BASIS, BUY_SIDE, NEVER_REPRICED):
     conn.execute("INSERT INTO market_history_sync (region_id, type_id, fetched_at) "
                  "VALUES (?,?,?)", (FORGE, type_id, time.time()))
 
-# Reprice history for FULL only -- so the drag column has a measured rate
-# for one item and an honest unknown for the others.
-for i in range(40):
-    stamp = (now - timedelta(days=20 - i * 20 / 39)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    conn.execute("INSERT INTO order_change_log (order_id, type_id, detected_at, "
-                 "old_price, new_price) VALUES (?,?,?,?,?)",
-                 (3001, FULL, stamp, 1201.0, 1200.0))
+# Twenty old orders for something else, each up for ten days and moved every day, are
+# enough to say what any order of his will take.
+stamp = lambda days: (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+for order_id in range(2000, 2020):
+    for day in range(11):
+        conn.execute("INSERT INTO order_change_log (order_id, type_id, detected_at, old_price, new_price, old_volume_remain, "
+                     "new_volume_remain, old_issued, new_issued, is_buy_order) VALUES (?,?,?,?,?,100,100,?,?,0)",
+                     (order_id, NO_HIST, stamp(40 - day), 1201.0 - day if day else None, 1200.0 - day,
+                      stamp(41 - day) if day else None, stamp(40 - day)))
 
 stamp_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
 orders = [
@@ -118,9 +120,7 @@ assert len(statuses) == 5, [s["name"] for s in statuses]
 
 full = by_name["Complete Widget"]["standing"]
 assert full["return_per_day"] is not None, full
-assert full["reprice_drag"] is not None, (
-    "this is the one item with a reprice log -- it has to get a measured "
-    "drag", full)
+assert full["reprice_drag"]["expected"] == 2, ("two and a half days to sell, at one a day", full)
 print(f"   complete  -> {full['return_per_day'] * 100:.3f}%/day after "
       f"~{full['reprice_drag']['expected']:.0f} reprices")
 
@@ -144,11 +144,8 @@ assert bid["return_per_day"] is None and "buy side" in bid["reason"], bid
 print(f"   buy order -> {bid['capital_locked']:,.0f} committed, no return claimed")
 
 untouched = by_name["Untouched Widget"]["standing"]
-assert untouched["reprice_drag"] is None or untouched["reprice_drag"]["source"] == "overall", (
-    "an item never repriced may fall back to the overall rate, but must not "
-    "invent one for itself", untouched["reprice_drag"])
-print(f"   never repriced -> drag "
-      f"{'from the overall rate' if untouched['reprice_drag'] else 'unknown'}")
+assert untouched["reprice_drag"]["expected"] == full["reprice_drag"]["expected"], (
+    "an item he has never repriced goes by the same orders as the others", untouched["reprice_drag"])
 
 print("=" * 72)
 print("1b. Two missing inputs are BOTH named, not just the first")
@@ -193,6 +190,7 @@ import app as flaskapp
 import app_routes.settings_and_orders  # noqa: F401
 import app_routes.character_data as cd
 flaskapp.get_or_refresh_character_data = lambda *a, **k: None
+cd.top_up_sales_figures = lambda: None      # asks EVE, in the background
 cd.get_or_refresh_character_data = lambda *a, **k: None
 flaskapp.app.config["TESTING"] = True
 client = flaskapp.app.test_client()

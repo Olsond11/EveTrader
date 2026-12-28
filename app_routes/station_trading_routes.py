@@ -32,8 +32,8 @@ from arbitrage_calculator import TRADE_HUBS
 from flask import jsonify
 from flask import render_template
 from flask import request
-import standing_orders
 import station_trading
+import time
 import app as _app
 
 
@@ -47,7 +47,8 @@ def station_trading_page():
     # BackgroundJob.snapshot_with's docstring for why that atomicity
     # matters here specifically.
     status, results, last_params = _app.STATION_SCAN_JOB.snapshot_with(lambda: dict(_app.LAST_STATION_SCAN_PARAMS))
-    last_hub_name = last_params["hub_name"]
+    # His own default until there has been a scan to go by.
+    last_hub_name = last_params["hub_name"] if status["status"] != "idle" else _app.get_default_hub()
     last_isk_budget = last_params["isk_budget"]
     last_min_margin_pct = last_params["min_margin_pct_pct"]
     last_min_daily_orders = last_params["min_daily_orders"]
@@ -65,14 +66,9 @@ def station_trading_page():
         max_jumps=last_max_jumps,
         max_units_days_of_volume=last_max_units_days_of_volume,
         include_standing=last_include_standing,
-        standing_limits={
-            "max_margin_pct": standing_orders.SLOW_MAX_MARGIN_PCT,
-            "max_volatility_pct": standing_orders.SLOW_MAX_VOLATILITY_PCT,
-            "max_fill_days": standing_orders.SLOW_MAX_FILL_DAYS,
-        },
         results=results,
         scan_status=status,
-        hub_cache_status=station_trading.get_hub_cache_status(),
+        prices_age=time.time() - results["prices_at"] if results and results.get("prices_at") else None,
     )
 
 

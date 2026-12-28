@@ -136,6 +136,12 @@ from .pricing import (
     _fill_sell_orders,
     price_materials,
     price_materials_cheapest_hub,
+    sale_price,
+    at_normal_price,
+    short_parts,
+    unpriced,
+    as_orders,
+    cheapest_original,
     price_materials_at_hubs,
     price_ore_option,
     estimate_install_cost,
@@ -154,6 +160,9 @@ from .blueprints import (
     get_buildable_now,
     list_owned_bpos_with_invention_potential,
     invention_target_type_ids,
+    buildable_products,
+    materials_within_reach,
+    blueprints_without_times,
 )
 from .skills import (
     MASS_PRODUCTION_SKILL_ID,
@@ -172,6 +181,8 @@ from .skills import (
     get_invention_materials,
     get_invention_probability,
 )
+from .job_time import job_seconds
+from . import decryptors
 from .costing import (
     cost_build_from_type,
     get_build_vs_buy,
@@ -181,7 +192,10 @@ from .costing import (
     get_invention_amortization,
 )
 from .opportunities import (
+    selling,
     scan_manufacturing_opportunities,
+    build_together,
+    cost_of_runs,
     combine_opportunities_by_blueprint,
     scan_potential_inventions,
     get_shopping_list,

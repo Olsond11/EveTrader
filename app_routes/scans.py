@@ -30,6 +30,9 @@ resolves to that one real, shared module object.
 """
 from arbitrage_calculator import MIN_PROFIT_MARGIN
 from arbitrage_calculator import TRADE_HUBS
+import build_plan
+import db
+import esi_client
 import market_browser
 import market_universe
 import market_volatility
@@ -37,6 +40,7 @@ from arbitrage_calculator import scan_hub_against_all
 import station_trading
 import threading
 import time
+import traceback
 import trade_timing
 import app as _app
 
@@ -99,7 +103,19 @@ def update_scan_progress(status, percent, step, message=None, total_steps=None, 
         _app.SCAN_PROGRESS["updated_at"] = now
 
 
-def start_background_scan(cargo_m3, origin_hub, target_hubs=None, min_profit_margin=MIN_PROFIT_MARGIN, security_levels=None, min_order_count=_app.DEFAULT_MIN_ORDER_COUNT, min_isk_depth=_app.DEFAULT_MIN_ISK_DEPTH, min_fill_value_isk=_app.DEFAULT_MIN_FILL_VALUE_ISK, hold_category_names=None, freight_mode=False, exit_mode=None, isk_budget=0.0, max_units_days_of_volume=None):
+def _in_background(work):
+    """
+    The same work, for a thread nobody is waiting on: it keeps its database
+    connections (db.reuse_connections) and stands in line for ESI's market
+    history instead of giving up on it (esi_client.willing_to_wait).
+    """
+    def run():
+        with db.reuse_connections(), esi_client.willing_to_wait():
+            return work()
+    return run
+
+
+def start_background_scan(cargo_m3, origin_hub, target_hubs=None, min_profit_margin=MIN_PROFIT_MARGIN, min_order_count=_app.DEFAULT_MIN_ORDER_COUNT, min_isk_depth=_app.DEFAULT_MIN_ISK_DEPTH, min_fill_value_isk=_app.DEFAULT_MIN_FILL_VALUE_ISK, hold_category_names=None, freight_mode=False, exit_mode=None, isk_budget=0.0, max_units_days_of_volume=None, both_ways=False):
     with _app.SCAN_LOCK:
         if _app.SCAN_PROGRESS.get("status") == "running":
             return False
@@ -107,8 +123,8 @@ def start_background_scan(cargo_m3, origin_hub, target_hubs=None, min_profit_mar
         _app.LAST_SCAN_PARAMS["origin_hub"] = origin_hub
         _app.LAST_SCAN_PARAMS["cargo_m3"] = cargo_m3
         _app.LAST_SCAN_PARAMS["target_hubs"] = list(target_hubs) if target_hubs is not None else None
+        _app.LAST_SCAN_PARAMS["both_ways"] = both_ways
         _app.LAST_SCAN_PARAMS["min_profit_margin_pct"] = min_profit_margin * 100
-        _app.LAST_SCAN_PARAMS["security_levels"] = list(security_levels) if security_levels is not None else None
         _app.LAST_SCAN_PARAMS["min_order_count"] = min_order_count
         _app.LAST_SCAN_PARAMS["min_isk_depth"] = min_isk_depth
         _app.LAST_SCAN_PARAMS["min_fill_value_isk"] = min_fill_value_isk
@@ -161,20 +177,24 @@ def start_background_scan(cargo_m3, origin_hub, target_hubs=None, min_profit_mar
             if hold_category_names:
                 type_id_filter = market_universe.build_allowed_type_ids(allowed_category_names=set(hold_category_names))
 
-            results = scan_hub_against_all(
-                origin_hub, cargo_m3, target_hubs=target_hubs, progress_callback=progress_callback,
-                min_profit_margin=min_profit_margin, security_levels=security_levels,
-                min_order_count=min_order_count, min_isk_depth=min_isk_depth, min_fill_value_isk=min_fill_value_isk,
-                type_id_filter=type_id_filter, freight_mode=freight_mode,
-                exit_mode=exit_mode or _app.DEFAULT_EXIT_MODE,
-                isk_budget=isk_budget,
-                max_units_days_of_volume=(_app.DEFAULT_MAX_UNITS_DAYS_OF_VOLUME
-                                          if max_units_days_of_volume is None else max_units_days_of_volume),
-            )
+            with db.reuse_connections(), esi_client.willing_to_wait():
+                results = scan_hub_against_all(
+                    origin_hub, cargo_m3, target_hubs=target_hubs, both_ways=both_ways, progress_callback=progress_callback,
+                    min_profit_margin=min_profit_margin,
+                    min_order_count=min_order_count, min_isk_depth=min_isk_depth,
+                    min_fill_value_isk=min_fill_value_isk,
+                    type_id_filter=type_id_filter, freight_mode=freight_mode,
+                    exit_mode=exit_mode or _app.DEFAULT_EXIT_MODE,
+                    isk_budget=isk_budget,
+                    max_units_days_of_volume=(
+                        _app.DEFAULT_MAX_UNITS_DAYS_OF_VOLUME
+                        if max_units_days_of_volume is None else max_units_days_of_volume),
+                )
             with _app.SCAN_LOCK:
                 _app.SCAN_RESULTS = results
             update_scan_progress("done", 100, "complete", "Scan complete")
         except Exception as exc:
+            traceback.print_exc()
             update_scan_progress("error", 100, "failed", f"Scan failed: {exc}")
             with _app.SCAN_LOCK:
                 _app.SCAN_RESULTS = None
@@ -188,8 +208,8 @@ def start_station_scan(hub_name, isk_budget, min_margin_pct, min_daily_orders, m
                        max_units_days_of_volume, include_standing=True):
     """
     Same "don't block the whole app on a market fetch" reasoning as
-    start_background_scan -- station_trading.get_or_build_full_hub_caches()
-    fetches a full region's order book on a cache miss, which is exactly
+    start_background_scan -- station_trading.get_or_build_hubs() fetches a
+    full region's order book on a cache miss, which is exactly
     the kind of multi-second-plus network call that made the Overview page
     hang before that got fixed for the hub-to-hub scanner earlier. Running
     it in a background thread + polling avoids repeating that mistake here.
@@ -219,11 +239,12 @@ def start_station_scan(hub_name, isk_budget, min_margin_pct, min_daily_orders, m
             min_daily_orders=min_daily_orders, max_jumps=max_jumps,
             max_units_days_of_volume=max_units_days_of_volume,
             include_standing=include_standing,
+            progress=_app.STATION_SCAN_JOB.say,
         )
 
     return _app.STATION_SCAN_JOB.start(
-        work,
-        running_message=f"Scanning {hub_name} station order book...",
+        _in_background(work),
+        running_message=f"Loading the prices at {hub_name}...",
         done_message_fn=lambda results: (
             f"Found {results['margin']['total_found']} margin trade(s), "
             f"{results['flips']['total_found']} instant flip(s), "
@@ -238,11 +259,18 @@ def start_station_scan(hub_name, isk_budget, min_margin_pct, min_daily_orders, m
 
 
 def start_opportunities_cache_warm():
+    def work():
+        station_trading.get_or_build_full_hub_caches(force_refresh=True)
+        try:
+            build_plan.work_out_prices()
+        except Exception:
+            traceback.print_exc()       # the prices are loaded all the same
+
     return _app.OPPORTUNITIES_WARM_JOB.start(
-        lambda: station_trading.get_or_build_full_hub_caches(force_refresh=True),
-        running_message="Warming market cache across all hubs (can take a minute)...",
-        done_message_fn=lambda _result: "Market cache refreshed.",
-        error_message_fn=lambda exc: f"Cache warm failed: {exc}",
+        _in_background(work),
+        running_message="Loading prices from all five hubs. This can take a minute...",
+        done_message_fn=lambda _result: "Prices loaded.",
+        error_message_fn=lambda exc: f"Prices couldn't be loaded: {exc}",
     )
 
 
@@ -257,7 +285,7 @@ def start_trends_item_cache_warm():
     anything, not just items you've personally traded before.
     """
     return _app.TRENDS_WARM_JOB.start(
-        lambda: market_browser.warm_full_item_cache(),
+        _in_background(market_browser.warm_full_item_cache),
         running_message="Loading the full item catalog so search can find anything tradeable (can take up to 30s)...",
         done_message_fn=lambda added: (
             f"Item catalog ready ({added} new items added)." if added
@@ -269,7 +297,7 @@ def start_trends_item_cache_warm():
 
 def start_movers_scan():
     return _app.MOVERS_JOB.start(
-        lambda: market_volatility.scan_top_movers(limit=20),
+        _in_background(lambda: market_volatility.scan_top_movers(limit=20)),
         running_message="Scanning curated event-linked items across all hubs (can take a few minutes on a cold cache)...",
         done_message_fn=lambda result: (
             f"Scanned {result['candidates_scored']} of {result['candidates_found']} "
@@ -284,7 +312,7 @@ def start_weekday_scan(hub, limit, market_days):
         return trade_timing.scan_weekday_patterns(hub, region_id, limit=limit, market_days=market_days)
 
     return _app.WEEKDAY_JOB.start(
-        work,
+        _in_background(work),
         running_message=f"Scanning your top {limit} traded items' weekday pricing at {hub}...",
         done_message_fn=lambda result: f"Scanned {len(result['results'])} item(s) at {hub}.",
     )

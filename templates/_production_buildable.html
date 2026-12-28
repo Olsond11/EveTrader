@@ -1,0 +1,85 @@
+{#
+   Buildable now: what can be started at one station with what is already
+   there (the maintainer, 2026-09-01: "show what I can manufacture with the items I
+   currently own"). Quantities only, so no hub and no prices.
+#}
+{% from "_macros.html" import info with context %}
+<div class="pane">
+    <div class="bar">
+        {% if buildable_locations %}
+        <form method="get" action="/production" id="production-form">
+            <input type="hidden" name="activity" value="buildable">
+            <label title="Only stations where {{ selected_production_character_name or 'this character' }} has blueprints.">Station
+                <select name="buildable_location_id" id="buildable_location_id" onchange="this.form.submit()">
+                    {% for loc in buildable_locations %}
+                    <option value="{{ loc.location_id }}" {{ "selected" if loc.location_id == selected_buildable_location_id else "" }}>{{ loc.location_name }}</option>
+                    {% endfor %}
+                </select>
+            </label>
+        </form>
+        {% endif %}
+        {# What is held back is counted, not dropped: a blueprint that vanishes
+           from a list you own reads as a sync failure. Being in a job is a
+           different reason from being short of something, so it is its own. #}
+        <span class="push muted">
+            {%- if buildable_results %}{{ buildable_results | length }} you can start now{% endif %}
+            {%- if buildable_short_count %}{{ ", " if buildable_results }}<span title="Opportunities can make a shopping list for these.">{{ buildable_short_count }} short of a material</span>{% endif %}
+            {%- if buildable_in_use and buildable_in_use.count %}{{ ", " if buildable_results or buildable_short_count }}<span title="{% if buildable_in_use.next_free %}The first is free {{ buildable_in_use.next_free[:16] | replace("T", " ") }}. {% endif %}{{ buildable_in_use.names | join(', ') }}">{{ buildable_in_use.count }} in a job</span>{% endif -%}
+        </span>
+        {% call info("Buildable now") %}
+Blueprints {{ (selected_production_character_name ~ " has") if selected_production_character_name else "the selected character has" }}
+        at {{ selected_buildable_location_name or "this station" }} with <strong>every material already there</strong> for at least
+        one run, so nothing has to be bought first.
+        <br><br>
+        What counts is that character's own stock at this station{% if include_corp_assets %}, and their corporation's hangar there
+        (Options, "Include corp hangar", is on){% else %}. Their corporation's hangar doesn't, because "Include corp hangar" under
+        Options is off{% endif %}. Material on another character or at another station is no use to a job here.
+        <br><br>
+        <strong>Max runs</strong> stops at whichever runs out first: the materials, or the runs left on a copy. Several copies of
+        the same blueprint at the same ME are one row with their runs added up. It is as current as the last refresh.
+        {% endcall %}
+    </div>
+    {% if not selected_production_character_id %}
+    <div class="empty"><p>Pick a character in the menu on the left to see what they can build right now.</p></div>
+    {% elif not selected_buildable_location_id %}
+    <div class="empty"><p>This character has no blueprints synced anywhere yet, so there is nothing to check.</p></div>
+    {% elif buildable_results %}
+    <div class="scroller">
+        <table class="list" data-sortable>
+            <thead>
+                <tr>
+                    <th>Item</th>
+                    <th class="txt">Blueprint</th>
+                    <th>ME</th>
+                    <th title="How many runs you could start with what is there.">Max runs</th>
+                    <th class="txt">Stops at</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for b in buildable_results %}
+                <tr>
+                    <td title="{{ b.blueprint_name }}">{{ b.product_name }}</td>
+                    <td class="txt muted"{% if b.combined_copies > 1 %} title="{{ b.combined_copies }} copies combined"{% endif %}>{{ "BPO" if b.is_bpo else "BPC" }}{% if b.combined_copies > 1 %} &times;{{ b.combined_copies }}{% endif %}</td>
+                    <td>{{ b.material_efficiency }}</td>
+                    <td class="good">{{ "{:,}".format(b.max_runs) }}</td>
+                    <td class="txt muted">
+                        {%- if b.limited_by == "materials" %}materials
+                        {%- elif b.limited_by == "blueprint_runs" %}{{ "Copy's" if b.combined_copies == 1 else "Copies'" }} {{ b.blueprint_runs_remaining }} runs left
+                        {%- else %}&mdash;{% endif %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% elif buildable_short_count %}
+    <div class="empty">
+        <p><strong>Nothing at this station can be built without buying something first.</strong></p>
+        <p>Try another station above, or let Opportunities make a shopping list of what is missing.</p>
+    </div>
+    {% else %}
+    <div class="empty">
+        <p><strong>This character owns no blueprints here that the app has a recipe for.</strong></p>
+        <p>Try another station above. If you have just got one, press Refresh on the Overview.</p>
+    </div>
+    {% endif %}
+</div>

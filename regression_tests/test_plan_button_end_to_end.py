@@ -86,6 +86,7 @@ import industry_calculator as ic
 ic.market_browser.get_item_order_book = lambda type_id, hub_name: {
     "best_sell": 1000.0, "best_buy": 900.0}
 ic.esi_client.fetch_industry_cost_indices = lambda: []
+test_support.block_market_prices()
 
 import app as flaskapp              # before app_routes: they import `app`
 import app_routes.production_routes  # noqa: F401
@@ -100,7 +101,7 @@ def line_items_of(page):
 
 
 def notice_of(page):
-    found = re.search(r'<div class="panel" style="margin-bottom: 16px;">(.*?)</div>',
+    found = re.search(r'</div>\s*<div class="note-box">(.*?)</div>',
                       page, re.S)
     return found.group(1).strip() if found else ""
 
@@ -190,7 +191,7 @@ assert "can't be added to the plan" in flat, (
     "its materials are priced into this list, but no plan line can be opened for "
     "it -- so the committed figure will run short by exactly this build. Saying "
     "nothing is how that goes unnoticed",
-    flat[flat.find("Add this build"):][:400])
+    flat[flat.find("Add to my build plan"):][:400])
 assert "won't count as committed" in flat, (
     "and the consequence has to be stated, not just the fact")
 print("   the page names it and says what it means for the committed figure")

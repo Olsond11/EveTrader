@@ -28,18 +28,25 @@ app.py registers itself in `sys.modules["app"]` before importing any of
 these files (see the comment there), so `import app as _app` here always
 resolves to that one real, shared module object.
 """
+import arbitrage_calculator
 from arbitrage_calculator import TRADE_HUBS
 import db
 import auth
 import app_identity
+import app_log
+import app_window
+import my_jobs
 import update_check
 from arbitrage_calculator import get_default_broker_fee_rate
 from arbitrage_calculator import get_default_sales_tax_rate
+import backups
+import undercut_check
 from undercut_check import get_order_statuses, get_orders_cache_status
 import hauler_config
 import industry_calculator
 from flask import jsonify
 import math
+import time
 from esi_client import open_market_details
 from flask import redirect
 from flask import render_template
@@ -51,6 +58,8 @@ from arbitrage_calculator import set_default_sales_tax_rate
 import market_universe
 import report
 import station_trading
+import unlisted
+import where_to_sell
 from flask import url_for
 import app as _app
 
@@ -187,10 +196,10 @@ def _market_venue_rows():
     Structures only, on purpose. An NPC station's broker fee is fully
     determined by Broker Relations and standings -- there is nothing to
     set, and offering a box would invite someone to override a number the
-    game already tells us exactly (the maintainer, 2026-10-21).
+    game already tells us exactly (the maintainer, 2026-10-21). The ones EVE has
+    charged a fee at are only named, in the last value returned:
+    "Dodixie 1.15%, Hek 1.37%".
     """
-    import arbitrage_calculator
-
     configured = {row["location_id"]: row for row in db.list_market_venues()}
 
     conn = db.get_connection()
@@ -206,30 +215,40 @@ def _market_venue_rows():
 
     _tax, skill_broker, _source = arbitrage_calculator.get_effective_fee_components()
 
+    charged = db.list_charged_broker_rates()
     rows = []
     for location_id in sorted(set(configured) | order_venues):
         entry = configured.get(location_id)
-        owner_rate = entry["broker_fee_rate"] if entry else None
+        name = market_universe.get_station_name(location_id) or f"Structure {location_id}"
         effective = arbitrage_calculator.get_broker_fee_rate_for(
             location_id, skill_broker_rate=skill_broker)
+
+        def percent(rate):
+            return "" if rate is None else _clean_settings_number(round(rate * 100, 4))
+
         rows.append({
             "location_id": location_id,
-            "name": market_universe.get_station_name(location_id) or f"Structure {location_id}",
-            "owner_rate_pct": _clean_settings_number(owner_rate * 100) if owner_rate is not None else "",
-            "effective_pct": _clean_settings_number(effective["rate"] * 100),
+            "name": name,
+            "owner_rate_pct": percent(effective["owner_rate"]),
+            "in_name_pct": percent(arbitrage_calculator.broker_rate_in_name(name)),
+            "charged_pct": percent(charged.get(location_id)),
+            "effective_pct": percent(effective["rate"]),
+            "source": effective["source"],
             "configured": entry is not None,
             "note": (entry or {}).get("note") or "",
         })
     rows.sort(key=lambda r: (not r["configured"], r["name"]))
-    return rows, _clean_settings_number(skill_broker * 100), _clean_settings_number(
-        arbitrage_calculator.SCC_BROKER_SURCHARGE * 100)
+    stations = sorted((undercut_check.short_station_name(market_universe.get_station_name(place)), rate)
+                      for place, rate in charged.items() if place < market_universe.STRUCTURE_ID_THRESHOLD)
+    return (rows, _clean_settings_number(skill_broker * 100),
+            _clean_settings_number(arbitrage_calculator.SCC_BROKER_SURCHARGE * 100),
+            ", ".join(f"{name} {rate * 100:.2f}%" for name, rate in stations))
 
 
-@_app.app.route("/settings", methods=["GET"])
-def settings():
-    market_venue_rows, skill_broker_pct, scc_surcharge_pct = _market_venue_rows()
+def _settings_values():
+    """The form's own fields, read back from where each one is stored."""
     hauler_rates = hauler_config.get_hauler_rates()
-    values = {
+    return {
         "hauler_max_cargo_m3": _clean_settings_number(hauler_rates["max_cargo_m3"]),
         "facility_tax_rate_pct": _clean_settings_number(industry_calculator.get_facility_tax_rate() * 100),
         "scc_surcharge_rate_pct": _clean_settings_number(industry_calculator.get_scc_surcharge_rate() * 100),
@@ -239,15 +258,52 @@ def settings():
         "undercut_tolerance_pct": _clean_settings_number(db.get_undercut_tolerance_pct()),
         "alert_respect_floor": db.get_alert_respect_floor(),
     }
-    return render_template(
-        "settings.html",
-        values=values,
+
+
+def _game_data_date():
+    """When the recipes were last downloaded, or None: nothing noted it before 2026-12-22."""
+    try:
+        when = float(db.get_setting("sde_imported_at", "") or 0)
+    except ValueError:
+        when = 0
+    return time.strftime("%d %B %Y", time.localtime(when)).lstrip("0") if when > 0 else None
+
+
+def _settings_context(values=None, error=None, saved=False):
+    """
+    EVERYTHING settings.html needs, in one place.
+
+    WHY THIS EXISTS (2026-12-12). There were two renders of this
+    template: the GET, and the re-render that shows a validation error
+    with the user's typed values preserved. The second hand-copied a
+    SUBSET of the first's context, so every panel added to this page
+    worked on the happy path and raised UndefinedError the moment anyone
+    typed a bad number -- a 500 on the one screen whose job is to explain
+    what went wrong. The log-file panel hit exactly that, and it was the
+    third thing this session to break the same way (see the Opportunities
+    band loop, and the update banner's context processor).
+
+    `values` is passed by the error path so the form echoes what was
+    typed rather than what is stored; the GET lets it default.
+    """
+    market_venue_rows, skill_broker_pct, scc_surcharge_pct, charged_stations = _market_venue_rows()
+    log_path, log_size = _log_path_display()
+    return dict(
+        values=values if values is not None else _settings_values(),
+        error=error if error is not None else request.args.get("error"),
+        saved=saved or request.args.get("saved") == "1",
         hub_names=list(TRADE_HUBS.keys()),
         refining_stations=_refining_station_rows(),
         market_venues=market_venue_rows,
         skill_broker_pct=skill_broker_pct,
+        charged_stations=charged_stations,
         scc_surcharge_pct=scc_surcharge_pct,
         refining_default_rate_pct=_clean_settings_number(db.DEFAULT_REFINING_BASE_RATE * 100),
+        open_in=db.get_setting(app_window.OPEN_IN_KEY, "window"),
+        window_unavailable=app_window.unavailable(),
+        tell_when_jobs_finish=my_jobs.is_telling(),
+        message_seconds=app_window.MESSAGE_SECONDS,
+        game_data_date=_game_data_date(),
         blueprint_costs=db.list_blueprint_acquisition_costs(),
         lp_isk_rate=_clean_settings_number(db.get_lp_isk_rate()),
         # The ID typed HERE, not the effective one -- the box has to show
@@ -261,10 +317,21 @@ def settings():
         esi_callback_url=auth.REDIRECT_URI,
         esi_scope_count=len(auth.SCOPES),
         update_check_enabled=update_check.is_enabled(),
-        error=request.args.get("error"),
-        saved=request.args.get("saved") == "1",
+        backup_on=backups.is_on(),
+        backup_folder=str(backups.folder()),
+        backup_error=backups.last_error(),
+        backups=backups.kept(),
+        backups_kept=(backups.KEEP_DAILY, backups.KEEP_MONTHLY),
+        log_path=log_path,
+        log_size=log_size,
+        log_name=app_log.LOG_FILENAME,
         active_page="settings",
     )
+
+
+@_app.app.route("/settings", methods=["GET"])
+def settings():
+    return render_template("settings.html", **_settings_context())
 
 
 @_app.app.route("/settings", methods=["POST"])
@@ -278,32 +345,27 @@ def settings_save():
     error, only write if all pass" pattern as _parse_settings_float above.
     """
     form = request.form
-    values = {
-        "hauler_max_cargo_m3": form.get("hauler_max_cargo_m3", ""),
-        "facility_tax_rate_pct": form.get("facility_tax_rate_pct", ""),
-        "scc_surcharge_rate_pct": form.get("scc_surcharge_rate_pct", ""),
-        "sales_tax_rate_pct": form.get("sales_tax_rate_pct", ""),
-        "broker_fee_rate_pct": form.get("broker_fee_rate_pct", ""),
-        "default_hub": form.get("default_hub", ""),
-        # These two came later than the rest of the form, so a POST that
-        # predates them (or any partial submit) must leave them alone
-        # rather than resetting them to a blank. An unchecked checkbox
-        # posts nothing at all, so the companion hidden field is what
-        # distinguishes "he turned it off" from "this form didn't ask".
-        "undercut_tolerance_pct": form.get(
-            "undercut_tolerance_pct",
-            _clean_settings_number(db.get_undercut_tolerance_pct())),
-        "alert_respect_floor": ("alert_respect_floor" in form
-                                if "alerts_submitted" in form
-                                else db.get_alert_respect_floor()),
-    }
+    # Start from what is stored, and take only what this form sent. There
+    # are two forms on the page that come here, each with its own button;
+    # a field the other one owns is not a field left blank.
+    #
+    # Until 2026-12-22 it was. Adding panels had split one form into two
+    # and left the only Save button in the second, so pressing it always
+    # answered "Hauler max cargo must be a number" and five more like it,
+    # and nothing on this page could be saved.
+    values = _settings_values()
+    values.update({name: form[name] for name in values if name in form})
+    if "alerts_submitted" in form:
+        # An unchecked checkbox posts nothing at all, so the companion
+        # hidden field is what says this form asked.
+        values["alert_respect_floor"] = "alert_respect_floor" in form
 
     errors = []
     hauler_max_cargo_m3 = _parse_settings_float(values["hauler_max_cargo_m3"], "Hauler max cargo (m3)", errors, allow_zero=False)
     facility_tax_rate_pct = _parse_settings_float(values["facility_tax_rate_pct"], "Facility tax rate %", errors)
     scc_surcharge_rate_pct = _parse_settings_float(values["scc_surcharge_rate_pct"], "SCC surcharge rate %", errors)
-    sales_tax_rate_pct = _parse_settings_float(values["sales_tax_rate_pct"], "Fallback sales tax rate %", errors)
-    broker_fee_rate_pct = _parse_settings_float(values["broker_fee_rate_pct"], "Fallback broker fee rate %", errors)
+    sales_tax_rate_pct = _parse_settings_float(values["sales_tax_rate_pct"], "Base sales tax rate %", errors)
+    broker_fee_rate_pct = _parse_settings_float(values["broker_fee_rate_pct"], "Base broker fee rate %", errors)
     undercut_tolerance_pct = _parse_settings_float(
         values["undercut_tolerance_pct"], "Undercut alert tolerance %", errors)
     if undercut_tolerance_pct is not None and not (0 <= undercut_tolerance_pct <= 50):
@@ -313,14 +375,11 @@ def settings_save():
         errors.append("Default trade hub must be one of the listed hubs.")
 
     if errors:
+        # Through the shared builder, so this path can never again be
+        # missing a variable the GET has -- see _settings_context.
         return render_template(
             "settings.html",
-            values=values,
-            hub_names=list(TRADE_HUBS.keys()),
-            error=" ".join(errors),
-            saved=False,
-            active_page="settings",
-        )
+            **_settings_context(values=values, error=" ".join(errors)))
 
     hauler_config.set_hauler_rates(
         max_cargo_m3=hauler_max_cargo_m3,
@@ -334,6 +393,39 @@ def settings_save():
     db.set_alert_respect_floor(values["alert_respect_floor"])
 
     return redirect(url_for("settings", saved="1"))
+
+
+def _backup_answer(work, said):
+    """Back to that part of Settings, with what it did or why it couldn't."""
+    try:
+        work()
+    except backups.CantBackUp as exc:
+        return redirect(url_for("settings", error=str(exc), _anchor="backups"))
+    return redirect(url_for("settings", backup=said, _anchor="backups"))
+
+
+@_app.app.route("/settings/backups", methods=["POST"])
+def settings_backups():
+    backups.set_on("on" in request.form)
+    return _backup_answer(lambda: backups.set_folder(request.form.get("folder")), "saved")
+
+
+@_app.app.route("/settings/backups/now", methods=["POST"])
+def settings_backups_now():
+    return _backup_answer(backups.make, "made")
+
+
+@_app.app.route("/settings/backups/put_back", methods=["POST"])
+def settings_backups_put_back():
+    """Not in the middle of a data refresh, which would write into it."""
+    def work():
+        if not _app._CHARACTER_DATA_LOCK.acquire(timeout=60):
+            raise backups.CantBackUp("The app is reading your data from EVE just now. Try again in a minute.")
+        try:
+            backups.put_back(request.form.get("name", ""))
+        finally:
+            _app._CHARACTER_DATA_LOCK.release()
+    return _backup_answer(work, "back")
 
 
 @_app.app.route("/orders")
@@ -355,7 +447,7 @@ def orders():
     # lock as everywhere else this is called, so this doesn't add any new
     # ESI load beyond what Overview already pays for -- it's a no-op if
     # something else already refreshed recently.
-    _app.get_or_refresh_character_data()
+    _app.refresh_in_background()
 
     # Which hubs to put beside each order, on top of its own location
     # (the maintainer, 2026-10-05). Resolved HERE rather than inside undercut_check
@@ -378,6 +470,8 @@ def orders():
     # query against character_industry_jobs, not an ESI call, so it's
     # cheap enough to run on every page view same as get_order_statuses.
     jobs_by_product_type_id = industry_calculator.get_active_jobs_by_product_type()
+    for status in statuses:
+        status["station_short"] = undercut_check.short_station_name(status.get("station_name"))
     return render_template(
         "orders.html",
         statuses=statuses,
@@ -392,6 +486,94 @@ def orders():
         all_hub_names=list(station_trading.HUB_STATIONS.keys()),
         active_page="orders",
     )
+
+
+def _unlisted_hub():
+    hub = request.args.get("hub")
+    return hub if hub in station_trading.HUB_STATIONS else _app.get_default_hub()
+
+
+@_app.app.route("/orders/unlisted")
+def orders_unlisted():
+    """What he could put up for sale and hasn't: unlisted.py."""
+    _app.refresh_in_background()
+    hub = _unlisted_hub()
+    return render_template(
+        "unlisted.html",
+        unlisted=unlisted.find(hub),
+        hub=hub,
+        hub_names=list(station_trading.HUB_STATIONS.keys()),
+        sold_days=unlisted.SOLD_DAYS,
+        soon_days=unlisted.SOON_DAYS,
+        active_page="orders",
+    )
+
+
+@_app.app.route("/orders/unlisted/summary")
+def orders_unlisted_summary():
+    """
+    How much of it there is, for the button on My Orders. Asked for by that
+    page once it is up: working it out takes a quarter of a second, and My
+    Orders is the page he opens all day.
+    """
+    found = unlisted.find(_unlisted_hub())
+    return jsonify({"lines": len(found["rows"]), "worth": found["worth"]})
+
+
+@_app.app.route("/orders/where")
+def orders_where():
+    """What he has to sell, at every hub he sells at: where_to_sell.py."""
+    _app.refresh_in_background()
+    return render_template(
+        "where_to_sell.html",
+        found=where_to_sell.compare(_app.get_default_hub()),
+        all_hub_names=list(station_trading.HUB_STATIONS.keys()),
+        hub_cache_status=station_trading.get_hub_cache_status(),
+        waiting_costs=where_to_sell.WAITING_COSTS,
+        active_page="orders",
+    )
+
+
+@_app.app.route("/orders/where/load")
+def orders_where_load():
+    """What to take to one hub in one trip: where_to_sell.load."""
+    hub = request.args.get("hub")
+    if hub not in market_universe.HUBS:
+        return redirect(url_for("orders_where"))
+    try:
+        m3 = float(request.args["m3"])
+        if 0 < m3 < 1e9:
+            where_to_sell.set_cargo_m3(m3)
+    except (KeyError, ValueError):
+        pass                            # the last one he filled in, then
+    if "leave" in request.args:
+        where_to_sell.set_not_going_by({int(s) for s in request.args["leave"].split(",") if s.isdigit()})
+    skip = {key for key in request.args.get("skip", "").split(",") if key}
+    m3 = where_to_sell.cargo_m3() or float(_app.LAST_SCAN_PARAMS["cargo_m3"])
+    home = _app.get_default_hub()
+    trip = where_to_sell.load(home, hub, m3, where_to_sell.not_going_by(), skip)
+    if trip is None:
+        return redirect(url_for("orders_where"))
+    _app.refresh_in_background()
+    conn = db.get_connection()
+    ships = [{"id": i, "name": name, "cargo_m3": size} for i, name, size in conn.execute(
+        "SELECT id, name, cargo_m3 FROM cargo_profiles ORDER BY name")]
+    conn.close()
+    return render_template(
+        "where_to_sell_load.html",
+        trip=trip, hub=hub, home=home, m3=m3, hub_station=market_universe.HUB_STATIONS[hub],
+        cargo_profiles=ships,
+        ship_cargo_presets=market_universe.resolve_ship_cargo_presets(character_id=db.get_primary_character_id()),
+        hub_cache_status=station_trading.get_hub_cache_status(),
+        active_page="orders",
+    )
+
+
+@_app.app.route("/orders/where/hubs", methods=["POST"])
+def orders_where_hubs():
+    """Which hubs that page compares. None ticked is an answer too."""
+    where_to_sell.set_hubs(request.form.getlist("hubs"))
+    return redirect(url_for("orders_where"))
 
 
 def _resolve_order_compare_hubs():
@@ -422,7 +604,7 @@ def settings_order_compare_hubs():
     chosen = [name for name in request.form.getlist("compare_hubs")
               if name in station_trading.HUB_STATIONS]
     db.set_order_compare_hubs(chosen)
-    return redirect(url_for("orders"))
+    return redirect(url_for("orders", **report.order_filter_from_referrer(request.referrer)))
 
 
 def _get_primary_token():
@@ -612,6 +794,35 @@ def settings_lp_rate():
     return redirect("/settings?saved=1")
 
 
+def _log_path_display():
+    """
+    (path as text, size in bytes or None) for the Settings panel.
+
+    Size is None when the file does not exist yet, which is a real state
+    on a first run -- the log is created at the next startup, not by
+    looking at this page. Any failure resolving it degrades to a readable
+    answer rather than a 500: a diagnostics panel that crashes the page
+    is a poor sort of diagnostics.
+    """
+    try:
+        path = app_log.log_path()
+    except Exception:
+        return "(unavailable)", None
+    try:
+        return str(path), path.stat().st_size
+    except OSError:
+        return str(path), None
+
+
+@_app.app.route("/settings/open_in", methods=["POST"])
+def settings_open_in():
+    """Its own window, or the browser. Read when the app starts: see app_window.why_not."""
+    choice = request.form.get("open_in")
+    if choice in ("window", "browser"):
+        db.set_setting(app_window.OPEN_IN_KEY, choice)
+    return redirect("/settings?saved=1")
+
+
 @_app.app.route("/settings/update_check", methods=["POST"])
 def settings_update_check():
     """
@@ -700,8 +911,8 @@ def settings_refining_station():
 @_app.app.route("/settings/market_venue", methods=["POST"])
 def settings_market_venue():
     """
-    Saves a structure's posted broker fee, or clears it back to the
-    skill-derived default.
+    Saves a structure's posted broker fee, or clears it: back to what EVE
+    last charged there, the rate in its name, or the skill-derived default.
 
     The rate entered is the OWNER'S posted rate -- what the structure
     advertises. The 0.5% SCC surcharge is added when the fee is computed,
@@ -716,13 +927,19 @@ def settings_market_venue():
     raw = (request.form.get("broker_fee_pct") or "").strip()
     if not raw:
         db.delete_market_venue(location_id)
-        return redirect(url_for("settings"))
-    try:
-        rate = float(raw.rstrip("%")) / 100.0
-    except ValueError:
-        return redirect(url_for("settings"))
-    if rate < 0:
+        return redirect(url_for("settings", saved="1"))
+    errors = []
+    rate = _parse_settings_float(raw.rstrip("% ").replace(",", "."), "The owner's rate", errors)
+    if errors:
+        return _settings_with_error(f"{errors[0]} Type it like 0.3. Nothing was changed.")
+    rate /= 100.0
+    note = (request.form.get("note") or "").strip() or None
+    # The box shows the rate the app found out. Saving that as it is isn't
+    # a rate of his own, and storing it would keep it after the owner
+    # changes it.
+    found_out, _source = arbitrage_calculator.owner_rate_without_typing(location_id)
+    if note is None and found_out is not None and abs(rate - found_out) < 1e-9:
         db.delete_market_venue(location_id)
-        return redirect(url_for("settings"))
-    db.set_market_venue(location_id, rate, note=(request.form.get("note") or None))
-    return redirect(url_for("settings"))
+    else:
+        db.set_market_venue(location_id, rate, note=note)
+    return redirect(url_for("settings", saved="1"))

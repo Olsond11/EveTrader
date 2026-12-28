@@ -56,6 +56,8 @@ mechanism from this backward-looking one.
 import traceback
 
 import industry_calculator as ic
+import market_history
+import market_universe
 import station_trading
 from db import get_connection
 
@@ -66,6 +68,38 @@ from db import get_connection
 # thing to do and has to stay recordable. The case this exists for was
 # 277x.
 MAX_COST_TO_ADJUSTED_RATIO = 25
+
+
+_JOBS = """
+    SELECT job_id, character_id AS who, blueprint_type_id, blueprint_id, product_type_id, runs, status,
+           start_date, end_date, facility_id, cost
+    FROM character_industry_jobs WHERE activity_id = 1 AND product_type_id IS NOT NULL
+    UNION ALL
+    SELECT job_id, installer_id, blueprint_type_id, blueprint_id, product_type_id, runs, status,
+           start_date, end_date, facility_id, cost
+    FROM corporation_industry_jobs WHERE activity_id = 1 AND product_type_id IS NOT NULL
+      AND job_id NOT IN (SELECT job_id FROM character_industry_jobs)
+    UNION ALL
+    -- EVE forgets a job after 90 days. What it made is still in the ledger.
+    SELECT -t.transaction_id, NULL, p.blueprint_type_id, NULL, t.type_id, t.quantity / p.quantity, 'delivered',
+           NULL, t.date, t.location_id, NULL
+    FROM transactions t JOIN sde_blueprint_products p ON p.product_type_id = t.type_id AND p.activity_id = 1
+    WHERE t.transaction_id < 0 AND -t.transaction_id NOT IN (SELECT job_id FROM character_industry_jobs)
+      AND -t.transaction_id NOT IN (SELECT job_id FROM corporation_industry_jobs)
+    GROUP BY t.transaction_id
+"""
+
+
+def all_jobs(cur):
+    """Every manufacturing job, his and the corp's, whatever has become of it."""
+    names = ("job_id", "who", "blueprint_type_id", "blueprint_id", "product_type_id", "runs", "status",
+             "start_date", "end_date", "facility_id", "cost")
+    return [dict(zip(names, row)) for row in cur.execute(_JOBS).fetchall()]
+
+
+def began(job):
+    """When it started, or as near as is known."""
+    return job["start_date"] or job["end_date"]
 
 
 def _get_product_qty_per_run(cur, blueprint_type_id, product_type_id):
@@ -132,6 +166,134 @@ def _resolve_material_efficiency(cur, blueprint_id):
     if row is None:
         return 0, False
     return row[0], True
+
+
+def parts_he_made(cur, type_id):
+    """
+    {job_id: (units, what they cost him)} for every job that took this item,
+    or {} when he never made any. Those he had oldest first, built or bought,
+    like everything in the ledger; a job that took more than he had says
+    fewer units than it needed.
+
+    A TECH 1 ITEM HE BUILT COUNTED AT ITS MARKET PRICE in the Tech 2 one it
+    went into, whatever building it had cost. The parts are in the corp
+    hangar, which price_materials leaves out for a finished job, and gone
+    from it by then anyway (the maintainer, 2026-12-25: "fix that"). So the ledger is
+    gone through instead: what was built and bought, less what was sold and
+    what each job took, in the order it happened.
+    """
+    events = [(date, 0, transaction_id, quantity, price) for transaction_id, date, quantity, price in cur.execute(
+        "SELECT transaction_id, date, quantity, unit_price FROM transactions WHERE type_id = ? AND is_buy = 1", (type_id,))]
+    if not any(transaction_id < 0 for _date, _kind, transaction_id, _quantity, _price in events):
+        return {}
+    events += [(date, 1, transaction_id, quantity, None) for transaction_id, date, quantity in cur.execute(
+        "SELECT transaction_id, date, quantity FROM transactions WHERE type_id = ? AND is_buy = 0", (type_id,))]
+    takes = {row[0] for row in cur.execute(
+        "SELECT blueprint_type_id FROM sde_blueprint_materials WHERE material_type_id = ? AND activity_id = 1", (type_id,))}
+    for job in all_jobs(cur):
+        if job["blueprint_type_id"] in takes and job["status"] != "cancelled":
+            me, _known = _resolve_material_efficiency(cur, job["blueprint_id"])
+            events += [(began(job), 2, job["job_id"], needed["quantity"], None)
+                       for needed in ic.get_material_requirements(job["blueprint_type_id"], job["runs"], me)
+                       if needed["type_id"] == type_id]
+    had, used = [], {}
+    for _date, kind, number, quantity, price in sorted(events, key=lambda event: event[:3]):
+        if kind == 0:
+            had.append([quantity, price])
+            continue
+        units, cost = 0, 0.0
+        while had and units < quantity:
+            taken = min(quantity - units, had[0][0])
+            units, cost = units + taken, cost + taken * had[0][1]
+            had[0][0] -= taken
+            if not had[0][0]:
+                had.pop(0)
+        if kind == 2:
+            used[number] = (units, cost)
+    return used
+
+
+def _with_his_own_parts(cur, lines, job_id, parts):
+    """
+    price_materials' lines with the parts he made at what they cost him, and
+    their total. `parts` keeps parts_he_made between calls, by type_id.
+    """
+    out = []
+    for line in lines:
+        type_id = line["type_id"]
+        if type_id not in parts:
+            parts[type_id] = parts_he_made(cur, type_id)
+        units, cost = parts[type_id].get(job_id, (0, 0.0))
+        if units:
+            rest = 1 - units / line["quantity"]
+            line = {**line, "line_cost": cost + line["line_cost"] * rest,
+                    **{k: line[k] * rest for k in ("qty_from_market", "qty_from_untracked_assets")}}
+            if not rest:
+                line.update(market_unavailable=False, untracked_price_unavailable=False)    # none of it was bought
+        out.append(line)
+    return out, sum(line["line_cost"] for line in out)
+
+
+def corrected_cost(cur, job, hub_name, parts):
+    """
+    What one unit of an old batch should be on record for, when what is there
+    is one of two mistakes made until 2026-12-25, and None otherwise: a
+    material that counted as free (is_counted_short), or parts he had made
+    at their market price (parts_he_made; `parts` as in _with_his_own_parts).
+
+    What the batch was priced at in those days isn't kept, so the second is
+    told by which it is nearer to: everything at the prices of the day, or
+    the same with his own parts at what they cost. A difference under 3% could
+    be anything, and is left alone.
+    """
+    cur.execute("SELECT quantity, quantity * unit_price FROM transactions WHERE transaction_id = ?", (-job["job_id"],))
+    row = cur.fetchone()
+    if row is None or job["cost"] is None:
+        return None
+    units, on_record = row
+    me, _known = _resolve_material_efficiency(cur, job["blueprint_id"])
+    needs = ic.get_material_requirements(job["blueprint_type_id"], job["runs"], me)
+    prices = market_history.usual_prices_before(
+        market_universe.HUBS.get(hub_name), [n["type_id"] for n in needs], job["end_date"][:10])
+    if any(n["type_id"] not in prices for n in needs):
+        return None
+    lines = [{**n, "line_cost": n["quantity"] * prices[n["type_id"]], "qty_from_market": 0, "qty_from_untracked_assets": 0}
+             for n in needs]
+    at_market = sum(line["line_cost"] for line in lines) + job["cost"]
+    with_his_own = _with_his_own_parts(cur, lines, job["job_id"], parts)[1] + job["cost"]
+    if is_counted_short(cur, job, hub_name):
+        return with_his_own / units
+    if (abs(at_market - with_his_own) > 0.03 * at_market
+            and abs(on_record - at_market) < abs(on_record - with_his_own)):
+        return (on_record - at_market + with_his_own) / units
+    return None
+
+
+def is_counted_short(cur, job, hub_name):
+    """
+    Whether the cost on record for a delivered job is less than its materials
+    can have cost: each at the lowest anybody paid for it in the two months
+    before, or the lowest the maintainer ever did. Then one of them had counted as free
+    (see sync_manufactured_lots). There were 13 such jobs on record.
+    """
+    cur.execute("SELECT quantity * unit_price FROM transactions WHERE transaction_id = ?", (-job["job_id"],))
+    on_record = cur.fetchone()
+    if on_record is None:
+        return False
+    # At the best ME there is, when it isn't known: this is about the least.
+    me, known = _resolve_material_efficiency(cur, job["blueprint_id"])
+    least = job["cost"] or 0.0
+    for needed in ic.get_material_requirements(job["blueprint_type_id"], job["runs"], me if known else 10):
+        cur.execute("""
+            SELECT MIN(price) FROM (
+                SELECT MIN(lowest_price) AS price FROM market_history
+                WHERE region_id = ? AND type_id = ? AND date BETWEEN date(?, '-60 days') AND date(?)
+                UNION ALL
+                SELECT MIN(unit_price) FROM transactions WHERE type_id = ? AND is_buy = 1 AND date <= ?)
+        """, (market_universe.HUBS.get(hub_name), needed["type_id"], job["end_date"], job["end_date"],
+              needed["type_id"], job["end_date"]))
+        least += needed["quantity"] * (cur.fetchone()[0] or 0.0)
+    return on_record[0] < least * 0.97
 
 
 def sync_manufactured_lots(hub_name):
@@ -263,6 +425,10 @@ def sync_manufactured_lots(hub_name):
               "cost-basis sanity check is OFF for this run")
         adjusted_prices = {}
     skipped_absurd_cost = 0
+    skipped_no_price = 0
+    # The oldest first, so that a part is on record before what it went into.
+    pending_jobs.sort(key=lambda row: row[5])
+    parts = {}
 
     try:
         for (job_id, blueprint_id, blueprint_type_id, product_type_id, runs, end_date,
@@ -326,9 +492,18 @@ def sync_manufactured_lots(hub_name):
             # Scoped to the job's OWN character, and corp stock excluded
             # outright rather than toggle-gated -- a corporation's material
             # isn't the maintainer's personal cost basis at any setting.
-            _, materials_cost = ic.price_materials(
+            lines, _total = ic.price_materials(
                 requirements, hub_name, hub_caches=hub_caches,
                 character_id=job_character_id, include_corp=False)
+            lines, materials_cost = _with_his_own_parts(cur, lines, job_id, parts)
+            # THEY COUNTED AS FREE UNTIL 2026-12-25, and what is stored here
+            # stays. While EVE was refusing price lookups on 2026-12-17, 200
+            # Warp Scrambler I went on record at 5,815 each: four of their
+            # minerals had no price that minute. They cost 72,000. What nobody
+            # is selling counts at what people have lately paid for it.
+            if ic.unpriced(lines):
+                skipped_no_price += 1       # the next refresh tries again
+                continue
 
             # job_cost is ESI's own real, actually-charged install cost for
             # this job -- ground truth. It's expected to always be present for
@@ -392,6 +567,7 @@ def sync_manufactured_lots(hub_name):
                 skipped_insert_failed += 1
                 continue
             created += 1
+            parts.pop(product_type_id, None)    # there are more of them now
 
         conn.commit()
     finally:
@@ -400,6 +576,7 @@ def sync_manufactured_lots(hub_name):
     return {
         "created": created,
         "skipped_absurd_cost": skipped_absurd_cost,
+        "skipped_no_price": skipped_no_price,
         "skipped_already_synced": skipped_already_synced,
         "skipped_no_recipe": skipped_no_recipe,
         "skipped_no_product_qty": skipped_no_product_qty,

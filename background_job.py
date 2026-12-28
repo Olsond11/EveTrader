@@ -41,6 +41,7 @@ start_trends_item_cache_warm for the real call sites):
 """
 import threading
 import time
+import traceback
 
 
 class BackgroundJob:
@@ -128,6 +129,8 @@ class BackgroundJob:
                     self._status["message"] = done_message_fn(result) if done_message_fn else "Done."
                     self._status["updated_at"] = time.time()
             except Exception as exc:
+                # The page gets one line of this. The log gets all of it.
+                traceback.print_exc()
                 with self._lock:
                     if clear_result_on_error:
                         self._result = None
@@ -140,6 +143,13 @@ class BackgroundJob:
         thread = threading.Thread(target=worker, daemon=True)
         thread.start()
         return True
+
+    def say(self, message):
+        """Replace the running message, for work that takes long enough to wonder about."""
+        with self._lock:
+            if self._status["status"] == "running":
+                self._status["message"] = message
+                self._status["updated_at"] = time.time()
 
     def snapshot(self):
         """

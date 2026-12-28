@@ -62,11 +62,14 @@ genuinely different things.
 
 import threading
 import time
+import traceback
 
+import market_history
 import market_universe
+import price_tick
 from db import get_connection
-from esi_client import fetch_item_names, store_items, fetch_market_history
-from arbitrage_calculator import TRADE_HUBS, get_effective_fee_components
+from esi_client import fetch_item_names, store_items
+from arbitrage_calculator import MAX_SANE_PRICE_RATIO, TRADE_HUBS, get_effective_fee_components
 
 # The 5 major trade hubs' own primary NPC trading station -- station
 # trading only cares about orders sitting at THIS specific station, not
@@ -81,10 +84,7 @@ from arbitrage_calculator import TRADE_HUBS, get_effective_fee_components
 # a hub is defined. This used to be its own list, which meant adding a
 # hub here and forgetting the region or system map elsewhere produced a
 # hub that worked on some screens and was silently missing from others.
-HUB_STATIONS = {name: ids["station"]
-                for name, ids in market_universe.TRADE_HUB_IDS.items()}
-
-MIN_ORDER_INCREMENT = 0.01  # ISK -- smallest amount you can outbid/undercut an existing order by
+HUB_STATIONS = market_universe.HUB_STATIONS
 
 # Station-local sanity filter -- deliberately much lighter than the
 # hub-to-hub scanner's region-wide MIN_ORDER_COUNT/MIN_ISK_DEPTH (see
@@ -94,8 +94,6 @@ MIN_ORDER_INCREMENT = 0.01  # ISK -- smallest amount you can outbid/undercut an 
 # from showing up as a fake "amazing" opportunity -- real data (order
 # count, volume remaining) is still surfaced on every result so you can
 # judge for yourself rather than trusting a hidden filter completely.
-MAX_SANE_PRICE_RATIO = 20
-
 DEFAULT_ISK_BUDGET = 50_000_000
 MARGIN_TOP_N = 50
 FLIP_TOP_N = 50
@@ -107,9 +105,9 @@ DEFAULT_MAX_JUMPS = 3
 # actual daily trade-history order_count (how many orders changed that
 # day -- closer to "how often does this actually happen" than raw volume,
 # which is skewed by unit price/size), averaged over the last
-# MARKET_HISTORY_LOOKBACK_DAYS ESI has data for. Checking real history
-# costs one ESI call per item (cached ~24h -- ESI's own history data only
-# refreshes once a day anyway), so LIQUIDITY_CHECK_POOL_MULTIPLIER bounds
+# MARKET_HISTORY_LOOKBACK_DAYS. Checking real history costs one ESI call
+# per item (kept for a week: see market_history.SCAN_MAX_AGE_SECONDS, and
+# 100 a minute is all ESI allows), so LIQUIDITY_CHECK_POOL_MULTIPLIER bounds
 # how many profitable candidates get checked on a full-catalog scan: the
 # cheap, already-in-hand station-local order-book depth ranks candidates
 # first (no extra ESI calls), and only the top slice of that ranking gets
@@ -117,7 +115,6 @@ DEFAULT_MAX_JUMPS = 3
 MIN_DAILY_ORDER_COUNT = 3.0
 LIQUIDITY_CHECK_POOL_MULTIPLIER = 4
 MARKET_HISTORY_LOOKBACK_DAYS = 7
-MARKET_HISTORY_CACHE_TTL_SECONDS = 24 * 60 * 60
 
 # Margin trades' "Max Units" used to be sized PURELY off isk_budget //
 # my_buy_price -- technically true (you could afford to place a buy order
@@ -147,6 +144,11 @@ DEFAULT_MAX_UNITS_DAYS_OF_VOLUME = 3.0
 # assumes whenever that feature's cache was the one expiring.
 _STATION_CACHE_TTL_SECONDS = 300
 _STATION_HUB_CACHE = {"expires_at": 0.0, "data": None}
+# How long the same orders are good enough to RANK by (the maintainer, 2026-12-23).
+# Production asked for the prices to be loaded again every five minutes, in
+# the middle of picking blueprints. What is worth building changes little in
+# an hour, and the page says how old they are. See peek_recent_hub_caches.
+RANKING_PRICES_MAX_AGE_SECONDS = 3600
 _VERIFIED_HUB_STATIONS = set()
 
 # Same reasoning as arbitrage_calculator._HUB_CACHE_LOCK: guards the
@@ -155,6 +157,11 @@ _VERIFIED_HUB_STATIONS = set()
 # tab triggers the same rebuild) can't both kick off the same expensive,
 # unfiltered, all-5-hub ESI fetch at once.
 _STATION_HUB_CACHE_LOCK = threading.Lock()
+
+# Hubs loaded without the others, for a scan that asked about only them:
+# {hub: {"expires_at": ..., "data": ...}}. NOT part of _STATION_HUB_CACHE,
+# which every other page takes to be all of them. See get_or_build_hubs.
+_SOME_HUBS = {}
 
 
 def _verify_hub_station(hub_name):
@@ -206,8 +213,55 @@ def get_or_build_full_hub_caches(force_refresh=False):
 
         hub_caches = market_universe.build_all_hub_caches(allowed_type_ids=None)
         _STATION_HUB_CACHE["data"] = hub_caches
-        _STATION_HUB_CACHE["expires_at"] = now + _STATION_CACHE_TTL_SECONDS
+        # From when the data ARRIVED. The scan takes a quarter of a minute
+        # and can take several, and counted from the start it could be
+        # stale the moment it was stored.
+        _STATION_HUB_CACHE["expires_at"] = time.time() + _STATION_CACHE_TTL_SECONDS
+        _SOME_HUBS.clear()          # all of it is in there now, and newer
         return hub_caches
+
+
+def get_or_build_hubs(hubs):
+    """
+    ({hub: orders}, when they go stale) for these hubs at least, loading no
+    others.
+
+    The maintainer, 2026-12-26: "If I am only comparing against 1 hub, it still seems
+    to scan all of the hubs". Dodixie against Hek is two of the seven, and
+    loading the rest was most of the thousand pages and all of The Forge.
+
+    What every page shares comes first: with that under five minutes old
+    there is nothing to load. Otherwise only these hubs are, and kept beside
+    it for the same five minutes, so the next hub he compares with costs one
+    more and not two. All of them is get_or_build_full_hub_caches' job,
+    which the other pages then have the use of.
+    """
+    if set(hubs) >= set(HUB_STATIONS):
+        return get_or_build_full_hub_caches(), _STATION_HUB_CACHE["expires_at"]
+    with _STATION_HUB_CACHE_LOCK:
+        everything = peek_full_hub_caches()
+        if everything is not None:
+            return everything, _STATION_HUB_CACHE["expires_at"]
+        now = time.time()
+        for hub in [hub for hub, held in _SOME_HUBS.items() if held["expires_at"] <= now]:
+            del _SOME_HUBS[hub]
+        missing = [hub for hub in hubs if hub not in _SOME_HUBS]
+        if missing:
+            loaded = market_universe.build_all_hub_caches(allowed_type_ids=None, hubs=missing)
+            expires_at = time.time() + _STATION_CACHE_TTL_SECONDS       # from when it arrived, as above
+            for hub, orders in loaded.items():
+                _SOME_HUBS[hub] = {"expires_at": expires_at, "data": orders}
+        return ({hub: _SOME_HUBS[hub]["data"] for hub in hubs},
+                min(_SOME_HUBS[hub]["expires_at"] for hub in hubs))
+
+
+def orders_at(hub_name):
+    """
+    {type_id: {"buy": [...], "sell": [...]}} at this hub's own trade station,
+    for a scan of that station. Loads that hub if it has to, and no other
+    (the maintainer, 2026-12-26, about both scanners: "yes please").
+    """
+    return _station_orders(get_or_build_hubs([hub_name])[0][hub_name], HUB_STATIONS[hub_name])
 
 
 def peek_full_hub_caches():
@@ -235,11 +289,37 @@ def peek_full_hub_caches():
     return None
 
 
+def _hub_cache_age():
+    """Seconds since the orders in _STATION_HUB_CACHE arrived, or None."""
+    if _STATION_HUB_CACHE["data"] is None:
+        return None
+    return max(0.0, time.time() - (_STATION_HUB_CACHE["expires_at"] - _STATION_CACHE_TTL_SECONDS))
+
+
+def peek_recent_hub_caches():
+    """
+    peek_full_hub_caches, but up to an hour old: for the lists on Production
+    that rank things to build, invent, buy or spend points on. Never fetches.
+
+    NOT for anything about to be acted on at the price shown. The undercut
+    checks and the shopping lists keep the five minutes: a few minutes can
+    change who has the best price, and a list is made to be bought from.
+    Whatever uses this has to say how old the prices are (get_hub_cache_status,
+    age_seconds).
+    """
+    fresh = peek_full_hub_caches()
+    if fresh is not None:
+        return fresh
+    age = _hub_cache_age()
+    if age is not None and age < RANKING_PRICES_MAX_AGE_SECONDS:
+        return _STATION_HUB_CACHE["data"]
+    return None
+
+
 def get_hub_cache_status():
     """
     Read-only snapshot of THIS module's own order-book cache freshness,
-    for the Station Trading page's "next scan will pull fresh prices
-    in..." countdown -- same shape and same reasoning as
+    for the pages on Production and My Orders -- same shape and reasoning as
     arbitrage_calculator.get_hub_cache_status, but reporting on
     _STATION_HUB_CACHE, which is a separate cache from the hub-to-hub
     scanner's (see get_or_build_full_hub_caches' docstring for why they're
@@ -253,8 +333,27 @@ def get_hub_cache_status():
         "has_data": has_data,
         "expires_at": expires_at,
         "seconds_remaining": seconds_remaining,
+        # None, not 0, when there is nothing: 0 is "this moment".
+        "age_seconds": _hub_cache_age(),
         "ttl_seconds": _STATION_CACHE_TTL_SECONDS,
     }
+
+
+def _orders_by_station(hub_cache, location_ids):
+    """
+    {location_id: {type_id: {"buy": [...], "sell": [...]}}} for each of
+    these stations, in ONE pass over the region. Quick Haul looks at every
+    station within a few jumps, dozens of them, and used to walk the whole
+    region's orders again for each.
+    """
+    result = {location_id: {} for location_id in location_ids}
+    for type_id, entry in hub_cache.items():
+        for side in ("buy", "sell"):
+            for order in entry[side]:
+                station = result.get(order["location_id"])
+                if station is not None:
+                    station.setdefault(type_id, {"buy": [], "sell": []})[side].append(order)
+    return result
 
 
 def _station_orders(hub_cache, location_id):
@@ -264,13 +363,7 @@ def _station_orders(hub_cache, location_id):
     {type_id: {"buy": [...], "sell": [...]}} -- only items with at least
     one order (either side) at this station are kept.
     """
-    result = {}
-    for type_id, entry in hub_cache.items():
-        buy_here = [o for o in entry["buy"] if o["location_id"] == location_id]
-        sell_here = [o for o in entry["sell"] if o["location_id"] == location_id]
-        if buy_here or sell_here:
-            result[type_id] = {"buy": buy_here, "sell": sell_here}
-    return result
+    return _orders_by_station(hub_cache, [location_id])[location_id]
 
 
 def _sanity_ok(best_buy, best_sell):
@@ -322,111 +415,79 @@ def _add_item_names(results):
 
 def _get_liquidity_stats(region_id, type_id):
     """
-    Returns (avg_daily_volume, avg_daily_orders) averaged over the most
-    recent MARKET_HISTORY_LOOKBACK_DAYS ESI has data for, using a
-    DB-backed cache with a ~24h TTL (ESI's own market-history data only
-    refreshes once a day, so there's no benefit checking more often).
-    (0.0, 0.0) if ESI has no history at all for this item in this region
-    (a brand new item, or one that's simply never traded there) -- that's
-    real "doesn't actually trade here" information, not a failure.
+    (units per day, orders per day) over the last MARKET_HISTORY_LOOKBACK_DAYS.
+    (0.0, 0.0) if nobody traded it: a real answer. None if ESI couldn't be
+    asked: not an answer, and not to be mistaken for the other one. That
+    mistake dropped every item past the hundredth from a first scan of a
+    station (see esi_client's note on the history limit).
     """
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute(
-        "SELECT avg_daily_volume, avg_daily_orders, fetched_at FROM market_history_cache WHERE region_id = ? AND type_id = ?",
-        (region_id, type_id),
-    )
-    row = cur.fetchone()
-    conn.close()
-    if row is not None and (time.time() - row[2]) < MARKET_HISTORY_CACHE_TTL_SECONDS:
-        return row[0], row[1]
-
     try:
-        history = fetch_market_history(region_id, type_id)
+        history = market_history.get_history(
+            region_id, type_id, days=MARKET_HISTORY_LOOKBACK_DAYS,
+            max_age=market_history.SCAN_MAX_AGE_SECONDS)
     except Exception:
-        # Best-effort, same reasoning as _add_item_names -- a history
-        # lookup hiccup on one item shouldn't take down the whole scan,
-        # it just falls back to "treat as zero liquidity" for this item
-        # this round (not cached as such, so a later scan can retry it).
-        history = None
-
-    if history:
-        recent = history[-MARKET_HISTORY_LOOKBACK_DAYS:]
-        avg_volume = sum(d["volume"] for d in recent) / len(recent)
-        avg_orders = sum(d["order_count"] for d in recent) / len(recent)
-    else:
-        avg_volume, avg_orders = 0.0, 0.0
-
-    if history is not None:
-        conn = get_connection()
-        cur = conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO market_history_cache (region_id, type_id, avg_daily_volume, avg_daily_orders, fetched_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(region_id, type_id) DO UPDATE SET
-                avg_daily_volume = excluded.avg_daily_volume,
-                avg_daily_orders = excluded.avg_daily_orders,
-                fetched_at = excluded.fetched_at
-            """,
-            (region_id, type_id, avg_volume, avg_orders, time.time()),
-        )
-        conn.commit()
-        conn.close()
-
-    return avg_volume, avg_orders
+        return None
+    return (market_history.per_day(history, MARKET_HISTORY_LOOKBACK_DAYS),
+            market_history.per_day(history, MARKET_HISTORY_LOOKBACK_DAYS, "order_count"))
 
 
-def _match_crossed_orders(buy_orders, sell_orders, tax_rate):
+def _match_crossed_orders(buy_orders, sell_orders, tax_rate, isk_budget=None):
     """
     Shared double-auction-crossing matcher used by both scan_instant_flips
     (same station) and scan_quick_haul (hub <-> a nearby station) --
     greedily pairs buy orders (highest price first) against sell orders
     (lowest price first) for as long as buying the next sell order and
-    selling into the next buy order is still profitable after sales tax.
-    Both lists are sorted, so once a pairing stops being profitable, every
-    remaining pairing would be too (buy price can only get lower, sell
-    price can only get higher from there) -- the match stops as soon as
-    that happens.
+    selling into the next buy order is still profitable after sales tax,
+    and still within isk_budget if one is given.
 
     Returns (total_units, total_cost, total_revenue) -- (0, 0.0, 0.0) if
-    nothing profitable to match. Caller is responsible for checking
-    there's anything to match at all first and for net-profit/isk_budget
-    math afterward -- this function only does the matching.
+    nothing profitable to match.
+
+    MINIMUM QUANTITIES (2026-12-22). A buy order can refuse sales smaller
+    than its min_volume, so it only counts if this trade can bring it that
+    many units; otherwise it is passed over and the units stay available
+    for the next one. It matters most exactly here: EVE matches crossed
+    orders at one station by itself, so a buy order that is still sitting
+    above a sell order is nearly always one that is refusing the quantity.
+    A high price with a minimum nobody can meet is also a common scam.
+
+    THE BUDGET IS SPENT HERE, unit by unit from the cheapest, rather than
+    by scaling a finished total down afterwards. Scaling divided the cost
+    by the budget and then rounded the units, so for a few expensive units
+    the quoted price per unit was wrong by up to half.
     """
-    if not buy_orders or not sell_orders:
-        return 0, 0.0, 0.0
+    sells = sorted(sell_orders, key=lambda o: o["price"])
+    left = [o["volume_remain"] for o in sells]
+    first = 0                   # sells before this one are used up
+    total_units, total_cost, total_revenue = 0, 0.0, 0.0
 
-    buy_orders = sorted(buy_orders, key=lambda o: o["price"], reverse=True)
-    sell_orders = sorted(sell_orders, key=lambda o: o["price"])
-
-    total_units = 0
-    total_cost = 0.0
-    total_revenue = 0.0
-    buy_idx = 0
-    sell_idx = 0
-    buy_remaining = buy_orders[0]["volume_remain"]
-    sell_remaining = sell_orders[0]["volume_remain"]
-
-    while buy_idx < len(buy_orders) and sell_idx < len(sell_orders):
-        buy_price = buy_orders[buy_idx]["price"]
-        sell_price = sell_orders[sell_idx]["price"]
-        if buy_price * (1 - tax_rate) <= sell_price:
-            break  # no more profitable pairs left -- both sides sorted, so nothing further works either
-        take = min(buy_remaining, sell_remaining)
-        total_units += take
-        total_cost += take * sell_price
-        total_revenue += take * buy_price
-        buy_remaining -= take
-        sell_remaining -= take
-        if buy_remaining <= 0:
-            buy_idx += 1
-            if buy_idx < len(buy_orders):
-                buy_remaining = buy_orders[buy_idx]["volume_remain"]
-        if sell_remaining <= 0:
-            sell_idx += 1
-            if sell_idx < len(sell_orders):
-                sell_remaining = sell_orders[sell_idx]["volume_remain"]
+    for buy in sorted(buy_orders, key=lambda o: o["price"], reverse=True):
+        worth_paying = buy["price"] * (1 - tax_rate)
+        if first >= len(sells) or sells[first]["price"] >= worth_paying:
+            break  # both sides are sorted, so nothing further works either
+        wanted = buy["volume_remain"]
+        units, cost, taken = 0, 0.0, {}
+        for i in range(first, len(sells)):
+            price = sells[i]["price"]
+            if units >= wanted or price >= worth_paying:
+                break
+            take = min(wanted - units, left[i])
+            if isk_budget is not None and price > 0:
+                take = min(take, int((isk_budget - total_cost - cost) // price))
+            if take <= 0:
+                break
+            taken[i] = take
+            units += take
+            cost += take * price
+        if units <= 0 or units < min(buy.get("min_volume") or 1, wanted):
+            continue
+        for i, take in taken.items():
+            left[i] -= take
+        while first < len(sells) and left[first] <= 0:
+            first += 1
+        total_units += units
+        total_cost += cost
+        total_revenue += units * buy["price"]
 
     return total_units, total_cost, total_revenue
 
@@ -466,8 +527,8 @@ def spread_candidates(station_cache, tax_rate, broker_rate, isk_budget,
         if not _sanity_ok(best_buy, best_sell):
             continue
 
-        my_buy_price = best_buy + MIN_ORDER_INCREMENT
-        my_sell_price = best_sell - MIN_ORDER_INCREMENT
+        my_buy_price = price_tick.next_above(best_buy)
+        my_sell_price = price_tick.next_below(best_sell)
         if my_buy_price >= my_sell_price:
             continue  # no room left between the two books for a new order on each side
 
@@ -499,7 +560,8 @@ def spread_candidates(station_cache, tax_rate, broker_rate, isk_budget,
 
 
 def scan_margin_trades(hub_name, isk_budget=DEFAULT_ISK_BUDGET, min_margin_pct=0.0, top_n=MARGIN_TOP_N,
-                        min_daily_orders=MIN_DAILY_ORDER_COUNT, max_units_days_of_volume=DEFAULT_MAX_UNITS_DAYS_OF_VOLUME):
+                        min_daily_orders=MIN_DAILY_ORDER_COUNT, max_units_days_of_volume=DEFAULT_MAX_UNITS_DAYS_OF_VOLUME,
+                        progress=None):
     """
     Passive/margin substrategy: outbid the current best buy order by one
     tick, undercut the current best sell order by one tick, and profit
@@ -527,9 +589,8 @@ def scan_margin_trades(hub_name, isk_budget=DEFAULT_ISK_BUDGET, min_margin_pct=0
     _verify_hub_station(hub_name)
     location_id = HUB_STATIONS[hub_name]
     region_id = TRADE_HUBS[hub_name]
-    hub_cache = get_or_build_full_hub_caches()[hub_name]
-    station_cache = _station_orders(hub_cache, location_id)
-    tax_rate, broker_rate, fee_rate_source = get_effective_fee_components()
+    station_cache = orders_at(hub_name)
+    tax_rate, broker_rate, fee_rate_source = get_effective_fee_components(location_id)
 
     results = spread_candidates(station_cache, tax_rate, broker_rate, isk_budget,
                                 min_margin_pct=min_margin_pct)
@@ -544,8 +605,15 @@ def scan_margin_trades(hub_name, isk_budget=DEFAULT_ISK_BUDGET, min_margin_pct=0
     liquidity_pool = depth_ranked[:pool_size]
 
     liquid_results = []
-    for r in liquidity_pool:
-        avg_volume, avg_orders = _get_liquidity_stats(region_id, r["type_id"])
+    not_checked = 0
+    for checked, r in enumerate(liquidity_pool):
+        if progress and checked and checked % 10 == 0:
+            progress(f"Checking how often each item trades: {checked} of {len(liquidity_pool)}...")
+        stats = _get_liquidity_stats(region_id, r["type_id"])
+        if stats is None:
+            not_checked += 1
+            continue
+        avg_volume, avg_orders = stats
         if avg_orders < min_daily_orders:
             continue
         r["avg_daily_volume"] = avg_volume
@@ -567,7 +635,8 @@ def scan_margin_trades(hub_name, isk_budget=DEFAULT_ISK_BUDGET, min_margin_pct=0
     liquid_results.sort(key=lambda r: r["margin_pct"], reverse=True)
     top = liquid_results[:top_n]
     _add_item_names(top)
-    return {"results": top, "total_found": len(liquid_results), "fee_rate_source": fee_rate_source}
+    return {"results": top, "total_found": len(liquid_results), "fee_rate_source": fee_rate_source,
+            "not_checked": not_checked}
 
 
 def scan_instant_flips(hub_name, isk_budget=DEFAULT_ISK_BUDGET, top_n=FLIP_TOP_N):
@@ -583,8 +652,7 @@ def scan_instant_flips(hub_name, isk_budget=DEFAULT_ISK_BUDGET, top_n=FLIP_TOP_N
     """
     _verify_hub_station(hub_name)
     location_id = HUB_STATIONS[hub_name]
-    hub_cache = get_or_build_full_hub_caches()[hub_name]
-    station_cache = _station_orders(hub_cache, location_id)
+    station_cache = orders_at(hub_name)
     tax_rate, _broker_rate, fee_rate_source = get_effective_fee_components()
 
     results = []
@@ -598,25 +666,14 @@ def scan_instant_flips(hub_name, isk_budget=DEFAULT_ISK_BUDGET, top_n=FLIP_TOP_N
         if best_buy * (1 - tax_rate) <= best_sell:
             continue  # not crossed (after tax) at all -- nothing to flip for this item
 
-        total_units, total_cost, total_revenue = _match_crossed_orders(entry["buy"], entry["sell"], tax_rate)
+        total_units, total_cost, total_revenue = _match_crossed_orders(
+            entry["buy"], entry["sell"], tax_rate, isk_budget)
         if total_units <= 0:
             continue
 
         net_profit = total_revenue - total_cost - (total_revenue * tax_rate)
         if net_profit <= 0:
             continue
-
-        # Unlike margin trading, an instant flip executes in full right
-        # now -- capital actually caps how much of it you can act on, so
-        # scale down to what isk_budget can actually afford.
-        if total_cost > isk_budget and total_cost > 0:
-            scale = isk_budget / total_cost
-            total_units = int(total_units * scale)
-            if total_units <= 0:
-                continue
-            total_cost *= scale
-            total_revenue *= scale
-            net_profit = total_revenue - total_cost - (total_revenue * tax_rate)
 
         results.append({
             "type_id": type_id,
@@ -655,22 +712,14 @@ def _try_add_quick_haul_result(results, type_id, nearby_location_id, jumps, buy_
     if best_buy * (1 - tax_rate) <= best_sell:
         return
 
-    total_units, total_cost, total_revenue = _match_crossed_orders(buy_orders, sell_orders, tax_rate)
+    total_units, total_cost, total_revenue = _match_crossed_orders(
+        buy_orders, sell_orders, tax_rate, isk_budget)
     if total_units <= 0:
         return
 
     net_profit = total_revenue - total_cost - (total_revenue * tax_rate)
     if net_profit <= 0:
         return
-
-    if total_cost > isk_budget and total_cost > 0:
-        scale = isk_budget / total_cost
-        total_units = int(total_units * scale)
-        if total_units <= 0:
-            return
-        total_cost *= scale
-        total_revenue *= scale
-        net_profit = total_revenue - total_cost - (total_revenue * tax_rate)
 
     results.append({
         "type_id": type_id,
@@ -749,16 +798,23 @@ def scan_quick_haul(hub_name, isk_budget=DEFAULT_ISK_BUDGET, max_jumps=DEFAULT_M
     station_system = dict(cur.fetchall())
     conn.close()
 
-    region_caches = {hub_region_id: get_or_build_full_hub_caches()[hub_name]}
     extra_regions = set()
     for sys_id in station_system.values():
         region_id = market_universe.get_system_region(sys_id)
         if region_id and region_id != hub_region_id:
             extra_regions.add(region_id)
+    # One of those can be another hub's: Oursulaert is a few jumps from
+    # Dodixie. That is kept for five minutes like any hub.
+    hubs = [hub_name] + [hub for hub, region_id in TRADE_HUBS.items() if region_id in extra_regions]
+    loaded, _stale_at = get_or_build_hubs(hubs)
+    region_caches = {TRADE_HUBS[hub]: loaded[hub] for hub in hubs}
+    extra_regions -= set(region_caches)
     if extra_regions:
         region_caches.update(market_universe.build_region_caches(extra_regions, allowed_type_ids=None))
 
     hub_station_cache = _station_orders(region_caches[hub_region_id], hub_location_id)
+    by_station = {region_id: _orders_by_station(cache, nearby_station_ids)
+                  for region_id, cache in region_caches.items()}
 
     results = []
     for location_id in nearby_station_ids:
@@ -766,11 +822,11 @@ def scan_quick_haul(hub_name, isk_budget=DEFAULT_ISK_BUDGET, max_jumps=DEFAULT_M
         if not sys_id:
             continue
         region_id = market_universe.get_system_region(sys_id)
-        region_cache = region_caches.get(region_id or hub_region_id)
+        region_cache = by_station.get(region_id or hub_region_id)
         if not region_cache:
             continue  # that extra region's order book failed to fetch -- skip this station this round
         jumps = nearby_systems.get(sys_id)
-        nearby_station_cache = _station_orders(region_cache, location_id)
+        nearby_station_cache = region_cache[location_id]
 
         for type_id, nearby_entry in nearby_station_cache.items():
             hub_entry = hub_station_cache.get(type_id)
@@ -798,25 +854,31 @@ def scan_quick_haul(hub_name, isk_budget=DEFAULT_ISK_BUDGET, max_jumps=DEFAULT_M
 def scan_station_trading(hub_name, isk_budget=DEFAULT_ISK_BUDGET, min_margin_pct=0.0,
                           min_daily_orders=MIN_DAILY_ORDER_COUNT, max_jumps=DEFAULT_MAX_JUMPS,
                           max_units_days_of_volume=DEFAULT_MAX_UNITS_DAYS_OF_VOLUME,
-                          include_standing=True):
+                          include_standing=True, progress=None):
     """
     Convenience wrapper -- runs the substrategies for one hub.
+    progress(message), if given, is told what it is waiting for.
 
     `include_standing` adds the slow-order screener (the maintainer, 2026-10-30,
     step 3). It is separable because it is the only one that can spend
     ESI calls of its own: up to standing_orders.SLOW_CANDIDATE_POOL
-    market-history lookups, each cached for a day, so a first run at a
-    new hub is noticeably slower than the ones after it.
+    market-history lookups. ESI answers 100 of those a minute, so a first
+    run at a new hub takes a few minutes; the answers then keep for a week.
 
     It is also the only substrategy allowed to fail without taking the
     scan with it. The other three are the page's reason to exist; this
     one is an addition, and a screener that errors should cost its own
     table, not the other three.
     """
+    _orders, stale_at = get_or_build_hubs([hub_name])
     out = {
+        # When the prices came in. The page used to say how old the shared
+        # ones were, which a button on another page can make new.
+        "prices_at": stale_at - _STATION_CACHE_TTL_SECONDS,
         "margin": scan_margin_trades(hub_name, isk_budget=isk_budget, min_margin_pct=min_margin_pct,
                                       min_daily_orders=min_daily_orders,
-                                      max_units_days_of_volume=max_units_days_of_volume),
+                                      max_units_days_of_volume=max_units_days_of_volume,
+                                      progress=progress),
         "flips": scan_instant_flips(hub_name, isk_budget=isk_budget),
         "haul": scan_quick_haul(hub_name, isk_budget=isk_budget, max_jumps=max_jumps),
         "standing": None,
@@ -825,8 +887,9 @@ def scan_station_trading(hub_name, isk_budget=DEFAULT_ISK_BUDGET, min_margin_pct
         import standing_orders
         try:
             out["standing"] = standing_orders.find_standing_candidates(
-                hub_name, isk_budget=isk_budget)
+                hub_name, isk_budget=isk_budget, progress=progress)
         except Exception as exc:
+            traceback.print_exc()
             # Named, not swallowed: an empty table and a broken one look
             # identical otherwise, and "no candidates" is a finding while
             # "it crashed" is a bug waiting to be ignored.

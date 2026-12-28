@@ -34,7 +34,9 @@ you already buy-order shows a paid price near the bid, so its saving
 comes out small on its own. Nothing has to be classified.
 """
 import db
-import market_universe
+import esi_client
+import market_share
+import price_tick
 import standing_orders
 
 # Ignore materials below this much total spend in the window. Not a
@@ -120,6 +122,11 @@ def purchases_by_type(window_days=DEFAULT_WINDOW_DAYS):
     The average is WEIGHTED by quantity, not a mean of the unit prices:
     one careless 1,000-unit purchase matters more than ten careful
     10-unit ones, and a plain average would hide exactly that.
+
+    BOUGHT, not built (2026-12-22). A finished job is stored as a purchase
+    at cost, under a negative transaction_id (manufactured_lots.py), so
+    the Tech 1 modules he makes for his Tech 2 jobs were on this list as
+    things he keeps buying, with advice to build them instead.
     """
     # The cutoff is computed here rather than through report's
     # range_cutoff, which only understands the Overview's fixed range
@@ -144,14 +151,15 @@ def purchases_by_type(window_days=DEFAULT_WINDOW_DAYS):
                 "SELECT t.type_id, COALESCE(i.name, 'type ' || t.type_id), "
                 "       SUM(t.quantity), SUM(t.quantity * t.unit_price), COUNT(*) "
                 "FROM transactions t LEFT JOIN items i ON t.type_id = i.type_id "
-                "WHERE t.is_buy = 1 AND t.date >= ? GROUP BY t.type_id",
+                "WHERE t.is_buy = 1 AND t.transaction_id > 0 AND t.date >= ? "
+                "GROUP BY t.type_id",
                 (since,)).fetchall()
         else:
             rows = conn.execute(
                 "SELECT t.type_id, COALESCE(i.name, 'type ' || t.type_id), "
                 "       SUM(t.quantity), SUM(t.quantity * t.unit_price), COUNT(*) "
                 "FROM transactions t LEFT JOIN items i ON t.type_id = i.type_id "
-                "WHERE t.is_buy = 1 GROUP BY t.type_id").fetchall()
+                "WHERE t.is_buy = 1 AND t.transaction_id > 0 GROUP BY t.type_id").fetchall()
     finally:
         conn.close()
 
@@ -189,7 +197,7 @@ def buy_order_opportunities(hub_name, window_days=DEFAULT_WINDOW_DAYS,
     station_trading._verify_hub_station(hub_name)
     location_id = station_trading.HUB_STATIONS[hub_name]
     region_id = TRADE_HUBS[hub_name]
-    share = standing_orders.get_market_share() if share is None else share
+    shares = market_share.measure() if share is None else None
 
     if hub_caches is None:
         hub_caches = station_trading.get_or_build_full_hub_caches()
@@ -220,6 +228,8 @@ def buy_order_opportunities(hub_name, window_days=DEFAULT_WINDOW_DAYS,
         for bought in by_spend[:HISTORY_SYNC_POOL]:
             try:
                 market_history.ensure_history_synced(region_id, bought["type_id"])
+            except esi_client.EsiRateLimited:
+                break      # every one after it would stand in the same queue
             except Exception:
                 continue   # one bad fetch is one unknown fill time, not a dead report
 
@@ -228,7 +238,7 @@ def buy_order_opportunities(hub_name, window_days=DEFAULT_WINDOW_DAYS,
         row = dict(bought)
         row.update({"best_bid": None, "target_price": None,
                     "saving_per_unit": None, "window_saving": None,
-                    "fill_days": None, "capital": None,
+                    "fill_days": None, "share_note": None, "capital": None,
                     "stockout_risk": None, "reason": None,
                     "one_off": bought["buys"] < MIN_PURCHASES_FOR_PATTERN})
 
@@ -244,7 +254,7 @@ def buy_order_opportunities(hub_name, window_days=DEFAULT_WINDOW_DAYS,
         # The optimistic read -- it assumes you win the bid -- so the
         # saving is a ceiling, and the fill estimate beside it is what
         # stops that being mistaken for a promise.
-        target = best_bid + station_trading.MIN_ORDER_INCREMENT
+        target = price_tick.next_above(best_bid)
         row["best_bid"] = best_bid
         row["target_price"] = target
         saving = bought["avg_unit_price"] - target
@@ -267,8 +277,13 @@ def buy_order_opportunities(hub_name, window_days=DEFAULT_WINDOW_DAYS,
         if volume is None:
             row["reason"] = row["reason"] or "no market history to judge fill time"
         else:
+            if shares is None:
+                mine = share
+            else:
+                found = market_share.share_for(region_id, type_id, True, shares)
+                mine, row["share_note"] = found["share"], market_share.in_words(found, True)
             row["fill_days"] = standing_orders.fill_days(
-                bought["quantity"], volume, share=share)
+                bought["quantity"], volume, share=mine)
             if row["fill_days"] is not None:
                 # The check that turns a saving into a decision: an
                 # order that takes longer to fill than the period it
@@ -283,7 +298,6 @@ def buy_order_opportunities(hub_name, window_days=DEFAULT_WINDOW_DAYS,
     return {
         "hub": hub_name,
         "window_days": window_days,
-        "share": share,
         "material_scope": material_scope,
         "results": results,
         "total_spend": sum(r["spend"] for r in results),

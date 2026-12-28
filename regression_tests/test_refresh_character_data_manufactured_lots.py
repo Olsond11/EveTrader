@@ -51,7 +51,7 @@ with open(tmp_prices.name, "w") as f:
 ic.MARKET_PRICES_CACHE_PATH = tmp_prices.name
 
 import station_trading as st
-st.peek_full_hub_caches = lambda: {"Jita": {400: {"liquid": True, "sell": [{"price": 100.0}], "buy": []}}}
+st.peek_full_hub_caches = lambda: {"Jita": {400: {"liquid": True, "sell": [{"price": 100.0, "volume_remain": 99999, "location_id": JITA_STATION}], "buy": []}}}
 st.get_hub_cache_status = lambda: {"has_data": True, "seconds_remaining": 200}
 
 import app as flaskapp
@@ -100,6 +100,10 @@ flaskapp.run_matching = counting_run_matching
 print("=" * 70)
 print("get_or_refresh_character_data -- full orchestration (single primary character)")
 print("=" * 70)
+flaskapp.set_default_hub("Jita")
+noted = []
+turned_out = sys.modules["turned_out"]
+turned_out.note_batches = lambda hub: noted.append((hub, len(run_matching_calls)))
 flaskapp.get_or_refresh_character_data(force_refresh=True)
 
 assert include_completed_calls == [True], include_completed_calls
@@ -107,6 +111,7 @@ print("OK: industry jobs fetched with include_completed=True")
 
 assert len(run_matching_calls) == 1, run_matching_calls
 print("OK: run_matching() called exactly once for the whole refresh")
+assert noted == [("Jita", 0)], "what to expect of a new job is noted, before the ledger is worked out"
 
 conn = db.get_connection()
 cur = conn.cursor()
@@ -121,6 +126,9 @@ conn.close()
 assert txn_row is not None, "synthetic transaction was never created during the refresh"
 type_id, quantity, unit_price, is_buy = txn_row
 assert type_id == 300 and quantity == 5 and is_buy == 1
+# 50 parts at 100 and the job's 1,000. Until 2026-12-25 the order above was at
+# no station, so the parts had no price, and this test passed at 200 each.
+assert unit_price == 1200.0, unit_price
 print(f"OK: synthetic manufactured-lot transaction created during refresh (unit_price={unit_price})")
 
 import report

@@ -1,0 +1,104 @@
+{# Material buying: which parts he buys would be cheaper on a buy order, and
+   which would be cheaper to build (the maintainer, 2026-11-03). #}
+{% from "_macros.html" import info with context %}
+{% from "_production_macros.html" import hub_select, prices_from, prices_needed with context %}
+{% set to_build = (material_buying.results if material_buying else []) | selectattr("build_window_saving") | selectattr("build_window_saving", "gt", 0) | selectattr("owns_blueprint", "equalto", false) | sort(attribute="build_window_saving", reverse=true) | list %}
+<div class="pane">
+    <div class="bar">
+        <form method="get" action="/production" id="production-form">
+            <input type="hidden" name="activity" value="material_buying">
+            {{ hub_select(hub_names, selected_hub) }}
+            <label>Last <input type="number" name="material_window_days" min="1" max="365" value="{{ material_window_days }}" onchange="this.form.submit()"> days</label>
+        </form>
+        {% if to_build %}
+        <div class="seg" role="tablist">
+            <button type="button" class="active" data-part="buy-orders">Use a buy order {{ material_buying.results[:30] | length }}</button>
+            <button type="button" data-part="cheaper-built">Build it yourself {{ to_build | length }}</button>
+        </div>
+        {% endif %}
+        {% if not cache_cold %}<span class="push">{{ prices_from(selected_hub, hub_cache_status) }}</span>{% else %}<span class="push"></span>{% endif %}
+        {% call info("Material buying") %}
+What a <strong>standing buy order</strong> would have saved on the materials you really bought, ranked by the total over
+        these days. That is the gap in price times how much you use, so a cheap part you buy all the time can beat an expensive
+        one you buy twice a year.
+        <br><br>
+        <strong>Look at how long it takes to fill.</strong> An order that fills slower than you use the material leaves the build
+        waiting, which costs more than it saves. Those say "too slow".
+        <br><br>
+        The saving is the most it could be: it assumes you outbid the best buy order by one step and stay there. Only materials
+        for blueprints you own or have run jobs with are counted.
+        <br><br>
+        <strong>Build it yourself</strong> is for parts whose blueprint you don't own. It is costed at ME 0 with every ingredient
+        bought, and leaves out the install cost. The blueprint's price is EVE's own reference figure, a guide and not an offer.
+        {% endcall %}
+    </div>
+    {% if error %}
+    {% elif cache_cold %}
+    {{ prices_needed("This compares what you paid with today's buy orders.", hub_cache_status) }}
+    {% elif not material_buying or not material_buying.results %}
+    <div class="empty">
+        <p><strong>Nothing bought in the last {{ material_window_days }} days is worth a buy order.</strong></p>
+        <p>Try more days above.</p>
+    </div>
+    {% else %}
+    <div class="stats">
+        <div class="stat"><small>Spent on materials</small><strong>{{ material_buying.total_spend | price }}</strong></div>
+        <div class="stat" title="If a buy order had got you all of it. Days to fill says how likely that is."><small>Buy orders could save up to</small><strong class="good">{{ material_buying.total_saving | price }}</strong></div>
+        <div class="stat"><small>Share of what you spent</small><strong>{{ "%.1f"|format(material_buying.total_saving / material_buying.total_spend * 100) if material_buying.total_spend else "0" }}%</strong></div>
+    </div>
+    {% if material_buying.material_scope == "sde" %}
+    <div class="note-box"><strong>No blueprints or industry jobs on record</strong>, so this counts anything any blueprint in EVE uses, including ships you bought to fly. Once your blueprints are in, it narrows to what you build with.</div>
+    {% endif %}
+    <div class="scroller" id="buy-orders">
+        <table class="list" data-sortable>
+            <thead>
+                <tr>
+                    <th>Material</th><th>Bought</th><th title="The average you paid for one.">You paid</th><th title="The best buy order at {{ selected_hub }} now.">Best bid</th>
+                    <th title="What you paid, less the best bid plus one step.">Save each</th>
+                    <th title="That, times as many as you could have got this way in these days.">Saved</th>
+                    <th title="How many days a buy order for that many would take to fill.">Days to fill</th>
+                    <th class="txt"></th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in material_buying.results[:30] %}
+                <tr class="{{ 'muted' if r.reason or r.stockout_risk else '' }}">
+                    <td>{{ r.name }}</td>
+                    <td>{{ "{:,}".format(r.quantity) }}</td>
+                    <td>{{ r.avg_unit_price | price }}</td>
+                    <td>{{ r.best_bid | price if r.best_bid else "&mdash;"|safe }}</td>
+                    <td>{{ r.saving_per_unit | price if r.saving_per_unit is not none else "&mdash;"|safe }}</td>
+                    <td class="{{ 'good' if (r.window_saving or 0) > 0 else 'muted' }}">{{ r.window_saving | price if r.window_saving is not none else "&mdash;"|safe }}</td>
+                    <td class="muted" data-sort="{{ r.fill_days if r.fill_days is not none else '' }}"{% if r.share_note %} title="Going by this: {{ r.share_note }}."{% endif %}>{% if r.fill_days is none %}&mdash;{% else %}{{ r.fill_days | days }}{% endif %}</td>
+                    <td class="txt muted stretch"{% if r.reason %} title="{{ r.reason }}"{% endif %}>{% if r.reason %}{{ r.reason }}{% elif r.stockout_risk %}<span class="bad">Too slow</span>, you used this in {{ material_window_days }}{% endif %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if to_build %}
+    <div class="scroller" id="cheaper-built" hidden>
+        <p class="answer">You buy these and don't own the blueprint. Building them would be cheaper.</p>
+        <table class="list" data-sortable>
+            <thead>
+                <tr><th>Material</th><th>You paid</th><th>Build for</th><th>Save each</th><th>Saved in {{ material_window_days }} days</th>
+                    <th>Blueprint</th><th title="How many days of building until the saving has paid for the blueprint.">Pays back in days</th></tr>
+            </thead>
+            <tbody>
+                {% for r in to_build %}
+                <tr>
+                    <td>{{ r.name }}</td>
+                    <td>{{ r.avg_unit_price | price }}</td>
+                    <td>{{ r.build_cost_per_unit | price }}</td>
+                    <td class="good">{{ r.build_saving_per_unit | price }}</td>
+                    <td class="good">{{ r.build_window_saving | price }}</td>
+                    <td class="muted">{{ r.blueprint_price | price if r.blueprint_price else r.build_reason }}</td>
+                    <td>{{ "{:,.0f}".format(r.payback_days) if r.payback_days is not none else "&mdash;"|safe }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+    {% endif %}
+</div>

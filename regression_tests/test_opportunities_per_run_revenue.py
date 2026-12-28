@@ -66,7 +66,7 @@ conn.execute("INSERT INTO stations (location_id, name, system_id, is_structure) 
 now = time.time()
 conn.execute("INSERT INTO characters (character_id, name, is_primary, is_active, added_at, corporation_id) "
              "VALUES (1001, 'Pilot Alpha', 1, 1, ?, ?)", (now, CORP))
-conn.execute("INSERT INTO corporations (corporation_id, name, ticker, fetched_at) VALUES (?, 'CidCo', 'CID', ?)", (CORP, now))
+conn.execute("INSERT INTO corporations (corporation_id, name, ticker, fetched_at) VALUES (?, 'Test Corp', 'CID', ?)", (CORP, now))
 conn.execute("INSERT INTO industry_cost_indices (system_id, activity_name, cost_index, fetched_at) VALUES (?, 'manufacturing', 0.0, ?)", (SYS, now))
 # ONE RUN MAKES 100 UNITS -- the whole point of case 1.
 conn.execute("INSERT INTO sde_blueprint_products (blueprint_type_id, activity_id, product_type_id, quantity, probability) "

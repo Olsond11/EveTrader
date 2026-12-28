@@ -76,8 +76,10 @@ st.get_hub_cache_status = lambda: {"has_data": False, "seconds_remaining": 0, "t
 import app as flaskapp
 flaskapp.app.config["TESTING"] = True
 flaskapp.get_or_refresh_character_data = lambda *a, **k: None
+import app_routes.character_data
+app_routes.character_data.top_up_sales_figures = lambda: None      # asks EVE, in the background
 import app_routes.report_and_holdings as rh
-rh.get_order_statuses = lambda: []
+rh.known_order_statuses = lambda: []
 
 client = flaskapp.app.test_client()
 
@@ -100,14 +102,14 @@ def split_panels(html):
 # that must survive the move -- long enough that a truncated extraction
 # can't accidentally still contain them.
 MOVED = [
-    ("/", "These four figures and the"),
+    ("/", "The figures along the top"),
     ("/", "Items used up outside the market"),
     ("/", "Breakeven is the price you'd need to sell above"),
-    ("/production?activity=manufacturing", "Cost calculator for"),
-    ("/settings", "Everything below is a real-world assumption"),
+    ("/production?activity=opportunities", "Every blueprint you own, ranked by what one run"),
+    ("/settings", "What the app can't find out by itself"),
     ("/trends", "Daily trade history for one item at one hub"),
-    ("/station-trading", "Three different plays, all scoped to ONE hub"),
-    ("/arbitrage", "A route is only shown if BOTH its buy and sell station"),
+    ("/station-trading", "Four ways to make ISK at one trade hub"),
+    ("/arbitrage", "Prices are the ones at the hubs' own trade stations"),
 ]
 
 print("=" * 72)
@@ -159,7 +161,7 @@ print("=" * 72)
 
 overview = pages["/"]
 _, outside = split_panels(overview)
-assert "All active orders are currently priced at" in outside, (
+assert "Nobody has beaten your prices." in outside, (
     "an EMPTY STATE was swept into a tooltip. 'Nothing to report' is the answer to the question the "
     "section asks -- hiding it behind an icon hides the result, not the explanation."
 )
@@ -276,13 +278,13 @@ print("=" * 72)
 # weren't just out of scope, two of them were the ANSWER -- "Dodixie is
 # 4.2M ISK cheaper overall". Explanations hide; results do not.
 RESULTS_STAY_INLINE = [
-    ("production.html", "ISK cheaper overall"),
+    ("_production_macros.html", "ISK cheaper overall"),
     # Renamed 2026-12-01 when the courier fee was removed: the section
     # still sources each material from its cheapest hub, it just no
     # longer subtracts a third-party haulage estimate. The GUARD is
     # unchanged -- this heading is a result, not an explanation, and must
     # stay inline -- only the text it looks for moved.
-    ("production.html", "Cheapest hub per material (materials only, transport not costed):"),
+    ("_production_macros.html", "Buying each material wherever it is cheapest comes to"),
     # REMOVED 2026-12-01, not weakened: the "est. hauler fees" figure no
     # longer exists anywhere, because the courier fee model was removed
     # at the maintainer's request -- he flies his own goods, so it priced a service
@@ -329,6 +331,7 @@ with sync_playwright() as p:
 
     # The Current Holdings one is the longest on this page -- the case most
     # likely to overflow the window.
+    page.click("[data-pane=holdings]")      # each list is a tab of its own now
     page.eval_on_selector_all(".info-dot", """dots => {
         const d = dots.find(x => (x.getAttribute('aria-label') || '').includes('Current Holdings'));
         if (d) d.click();
