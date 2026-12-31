@@ -86,7 +86,7 @@ The job slots of all your characters, one login at a time.
                         <tr>
                             {% set name = s.step.part.name if s.step.part else s.item.name %}
                             <td class="name"><div><span title="{{ name }}{% if s.step.part %}, a part for {{ s.item.name }}{% endif %}"><a href="/plan?added={{ s.item.id }}">{{ name }}</a>{% if s.step.part %} <span class="muted">for {{ s.item.name }}</span>{% endif %}</span></div></td>
-                            <td class="txt">{{ s.doing }}{% if s.activity_id == 8 %} <span class="muted"{% if s.decryptor %} title="One on every attempt."{% endif %}>{{ "with " ~ s.decryptor if s.decryptor else "with no decryptor" }}</span>{% endif %}</td>
+                            <td class="txt">{{ s.doing }}{% if s.activity_id == 8 %} <span class="muted"{% if s.decryptor %} title="One on every attempt."{% endif %}>{% if s.step.decryptor_to_pick %}<a href="/plan?added={{ s.item.id }}" title="Price now on the Build Plan picks the one that is worth its price.">decryptor still to be picked</a>{% else %}{{ "with " ~ s.decryptor if s.decryptor else "with no decryptor" }}{% endif %}</span>{% endif %}</td>
                             <td>{{ s.jobs }}</td><td>{{ "{:,}".format(s.runs) }}</td>
                             <td>{% if s.seconds is none %}<span class="muted" title="The app doesn't have EVE's time for this blueprint yet. It asks for it when it starts.">&mdash;</span>{% else %}{{ s.seconds | how_long }}{% endif %}</td>
                             <td class="txt muted" title="{{ places.get(s.item.effective_location_id, "") }}">{{ places.get(s.item.effective_location_id, "") | short_station }}</td>
@@ -153,26 +153,6 @@ The job slots of all your characters, one login at a time.
             try { sessionStorage.setItem(KEY, b.dataset.login); } catch (e) { /* not kept */ }
         }));
     })();
-
-    // The times count on while the page is open, and point at one for the
-    // time on his own clock. When a job ends the page is shown again, with it
-    // among the ones to collect.
-    (function () {
-        const cells = Array.from(document.querySelectorAll('[data-ends]'));
-        const said = { weekday: 'short', hour: 'numeric', minute: '2-digit' };
-        cells.forEach(function (cell) {
-            const ends = new Date(cell.dataset.ends * 1000);
-            const far = Math.abs(ends - Date.now()) > 6 * 86400000;
-            cell.title = (ends > Date.now() ? 'Ends ' : 'Ended ') + ends.toLocaleString([], far ? { month: 'short', day: 'numeric', ...said } : said);
-        });
-        const running = cells.filter((cell) => cell.dataset.ends * 1000 > Date.now());
-        setInterval(function () {
-            cells.forEach(function (cell) {
-                const left = cell.dataset.ends - Date.now() / 1000;
-                cell.textContent = left > 0 ? 'in ' + howLong(left) : howLong(-left) + ' ago';
-            });
-            if (running.some((cell) => cell.dataset.ends * 1000 <= Date.now())) { window.location.reload(); }
-        }, 20000);
-    })();
 </script>
+{% include "_count_down.html" %}
 {% endblock %}

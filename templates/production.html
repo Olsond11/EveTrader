@@ -39,6 +39,7 @@
         .picker .others { margin: 0; padding: 9px 12px 5px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
         a.plain { color: inherit; text-decoration: none; }
         a.plain:hover { color: var(--accent); }
+        #view-table .bar .find { flex: 1 1 100px; min-width: 100px; max-width: 180px; }
         .left-out { flex: none; margin: 0; padding: 7px 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
         .left-out span[title] { border-bottom: 1px dotted var(--line); cursor: help; }
         .list.short { width: auto; min-width: 260px; }
@@ -49,16 +50,18 @@
         @media (max-width: 1320px) { .list .spare { display: none; } }
         /* The boxes say it by themselves, and the bar stays one line. */
         @media (max-width: 1500px) { #view-table #production-form label { font-size: 0; } #view-table #production-form select { font-size: 14px; } }
+        @media (max-width: 1420px) { #view-table :is(.bar, #production-form) { column-gap: 8px; } #view-table #production-form select { font-size: 13px; padding-left: 7px; padding-right: 2px; } }
         @media (max-width: 1320px) { #view-table #find-item { width: 140px; } }
         @media (max-width: 1600px) { .list .mixed { display: none; } }
-        @media (max-width: 1180px) { #view-table .others-in :is(.low, td.name .tag ~ .tag) { display: none; } }
+        @media (max-width: 1400px) { #view-table .others-in :is(.low, td.name .tag ~ .tag) { display: none; } }
         /* Its tip has them all. */
         @media (max-width: 1430px) { .list td.who { max-width: 130px; overflow: hidden; text-overflow: ellipsis; } }
         @media (max-width: 1430px) { :is(#potential-inventions-form, .invents) .spare { display: none; } }
         @media (max-width: 1640px) { .list .extra { display: none; } }
+        /* Eleven tabs on one line, as long as they fit. */
+        @media (max-width: 1500px) { .view-tabs a { padding-left: 8px; padding-right: 8px; } }
+        @media (max-width: 1420px) { .view-tabs a { padding-left: 5px; padding-right: 5px; } .view-tabs .gap { margin: 0 5px; } }
         @media (max-width: 1240px) {
-            .view-tabs a { padding-left: 7px; padding-right: 7px; }
-            .view-tabs .gap { margin: 0 5px; }
             .list th, .list td { padding-left: 6px; padding-right: 6px; }
             .job { grid-template-columns: 240px minmax(0, 1fr); }
         }
@@ -106,7 +109,7 @@
                     </form>
                     {% endif %}
                     <form method="post" action="/settings/use_decryptors" id="use-decryptors-form">
-                        <label title="On What to start and Potential inventions. One is used up on every attempt, so it is only counted in when each unit you sell would earn at least a tenth more with it.">
+                        <label title="On What to start, Potential inventions and the Build Plan. One is used up on every attempt, so it is only counted in when each unit you sell would earn at least a tenth more with it.">
                             <input type="checkbox" name="use_decryptors" {{ "checked" if use_decryptors else "" }} onchange="this.form.submit()">
                             Use a decryptor when it pays
                         </label>
@@ -153,6 +156,7 @@
                 {{ tab("potential_inventions", "Potential inventions") }}
                 {{ tab("buildable", "Buildable now") }}
                 <span class="gap"></span>
+                {{ tab("blueprints", "My blueprints") }}
                 {{ tab("manufacturing", "Manufacture") }}
                 {{ tab("me", "ME research") }}
                 {{ tab("te", "TE research") }}
@@ -165,12 +169,14 @@
                         "opportunities": "_production_opportunities.html",
                         "potential_inventions": "_production_inventions.html",
                         "buildable": "_production_buildable.html",
+                        "blueprints": "_production_blueprints.html",
                         "material_buying": "_production_material_buying.html",
                         "lp_store": "_production_lp_store.html"}.get(activity, "_production_job.html") %}
         </div>
 {% endblock %}
 {% block extra_scripts %}
 {% include "_load_prices.html" %}
+{% if activity == "blueprints" %}{% include "_sortable.html" %}{% include "_count_down.html" %}{% endif %}
 <script>
     // The figures on an Opportunities row follow its Runs box (the maintainer,
     // 2026-08-28). They are the row's own one-run figures multiplied up, not

@@ -24,10 +24,20 @@ answer in a different direction:
     them stops the page shouting "build more" at something already in
     the oven.
 
-SALES RATE comes from his own wallet: units sold per day over the last
-30 days, falling back to 90 when 30 holds too few sales to mean
-anything. Which window was used is reported, because "0.4 a day" from
-two sales and from sixty are very different claims.
+SALES RATE comes from his own wallet and his own orders: units sold in
+the last 30 days, falling back to 90 when 30 holds too few sales to mean
+anything, over THE DAYS HE HAD IT UP FOR SALE in them. Which window was
+used is reported, because "0.4 a day" from two sales and from sixty are
+very different claims.
+
+It was over all 30 until 2026-12-28. The maintainer: "It looks off to me, days to
+sell should only count days it was actually listed to sell." The middle one
+of his items had been up on 11 of them: 199 Warp Scrambler I were gone in 12
+days, and this said 6.6 a day. Held against what he sold in the week after,
+at 1,074 moments since October, it was a factor of 4.1 out in the middle and
+nearly always too low. By the days it was up that is 2.2, and as often too
+high as too low, also for what was up a day or two. (By the hour is worse:
+2.4, and too high. What is gone in an hour is gone for that day.)
 
 LEAD TIME is from starting the first job to collecting the last. A Tech 2
 item's chain is copy + invent + manufacture, which is days, where the
@@ -45,6 +55,7 @@ import datetime
 import statistics
 
 import db
+import market_share
 from db import get_connection
 
 SALES_WINDOW_DAYS = 30
@@ -130,10 +141,33 @@ def _cutoff(days_ago):
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def days_for_sale(cur, type_id, window):
+    """
+    On how many of the last `window` days he had a sell order up for it, or sold
+    any: one that came and went between two refreshes left nothing else. There is
+    no telling about the days before the app kept track of his orders, so those
+    count, up to the last sale when he has none up now.
+    """
+    now = datetime.datetime.now(datetime.timezone.utc)
+    first = now - datetime.timedelta(days=window)
+    orders, since = db.remembered(("when for sale",), lambda: market_share.when_for_sale(cur.connection, now))
+    days = {datetime.date.fromisoformat(day) for day, in cur.execute(
+        "SELECT DISTINCT substr(date, 1, 10) FROM transactions WHERE type_id = ? AND is_buy = 0 AND date >= ?",
+        (type_id, _cutoff(window)))}
+    unknown = since.date() if _listed(cur, type_id) or not days else min(since.date(), max(days))
+    for began, ended in [(first.date(), unknown)] + [(a.date(), z.date()) for a, z in orders.get(type_id, ())]:
+        day = max(began, first.date())
+        while day <= ended:
+            days.add(day)
+            day += datetime.timedelta(days=1)
+    return min(window, len(days))           # today and the first one are both in there
+
+
 def sales_rate(cur, type_id):
     """
-    {"per_day", "units", "sales", "window_days", "is_fallback"} for one
-    item, from his own sell transactions.
+    {"per_day", "units", "sales", "window_days", "days_for_sale", "is_fallback"}
+    for one item, from his own sell transactions. per_day is over the days he
+    had it for sale.
 
     Returns per_day 0.0 with sales 0 when he has never sold it -- a
     perfectly good answer meaning "nothing is draining this", not an
@@ -153,11 +187,13 @@ def sales_rate(cur, type_id):
         if long_sales > sales:
             sales, units, last_sale = long_sales, long_units, long_last
             window, fallback = SALES_FALLBACK_WINDOW_DAYS, True
+    days = days_for_sale(cur, type_id, window)
     return {
-        "per_day": units / window if units else 0.0,
+        "per_day": units / days if units else 0.0,
         "units": units,
         "sales": sales,
         "window_days": window,
+        "days_for_sale": days,
         "is_fallback": fallback,
         "last_sale": last_sale,
         # Whether this still looks like a LIVE line rather than a
@@ -173,20 +209,13 @@ def sales_rate(cur, type_id):
 
 def how_fast(cur, type_id):
     """
-    sales_rate, unless he has sold none for a month because he had none for
-    sale (2026-12-26). That says nothing about how fast it goes. Then it is how
-    fast it went while he had it: from its first sale in the last
-    SALES_FALLBACK_WINDOW_DAYS to its last, over a month at the least, so that
-    one good weekend isn't a rate. "none_for_sale" is the day of that last sale,
-    and otherwise None.
+    sales_rate, and "none_for_sale": the day of the last sale of something he
+    has sold none of for a month because he had none for sale (2026-12-26), which
+    says nothing about how fast it goes. Otherwise None.
     """
-    rate = {**sales_rate(cur, type_id), "none_for_sale": None}
-    if rate["is_live"] or rate["sales"] < MIN_SALES_FOR_SHORT_WINDOW or _listed(cur, type_id):
-        return rate
-    first, last = (datetime.date.fromisoformat(day[:10]) for day in cur.execute(
-        "SELECT MIN(date), MAX(date) FROM transactions WHERE type_id = ? AND is_buy = 0 AND date >= ?",
-        (type_id, _cutoff(rate["window_days"]))).fetchone())
-    return {**rate, "per_day": rate["units"] / max(SALES_WINDOW_DAYS, (last - first).days), "none_for_sale": last.isoformat()}
+    rate = sales_rate(cur, type_id)
+    ran_out = not rate["is_live"] and rate["sales"] >= MIN_SALES_FOR_SHORT_WINDOW and not _listed(cur, type_id)
+    return {**rate, "none_for_sale": rate["last_sale"][:10] if ran_out else None}
 
 
 def _listed(cur, type_id):

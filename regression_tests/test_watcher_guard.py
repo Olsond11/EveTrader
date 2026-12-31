@@ -73,7 +73,7 @@ def run_case(label, env_value):
     # No market scan among them: the arbitrage alert watcher scanned every
     # hub every five minutes whether or not anyone was looking, and was
     # removed on 2026-12-22.
-    expected = {"character_data_watcher", "check_now", "finished_jobs_watcher"}
+    expected = {"character_data_watcher", "_keep_looking", "finished_jobs_watcher"}
     assert set(started_targets) == expected, (
         f"expected {sorted(expected)} started on import, got {sorted(started_targets)}")
     assert len(started_targets) == len(expected), (
@@ -153,7 +153,7 @@ targets_c = run_main_case(
 # opens the browser, which the plain-import case does not. That asymmetry
 # is deliberate -- a test suite importing app.py must not launch a window
 # -- so it is worth pinning rather than counting past.
-expected_main = {"character_data_watcher", "check_now", "finished_jobs_watcher",
+expected_main = {"character_data_watcher", "_keep_looking", "finished_jobs_watcher",
                  "open_browser_when_ready", "watch_for_close"}
 assert set(targets_c) == expected_main, (
     f"production run (debug=False, no reloader) must start {sorted(expected_main)}, "

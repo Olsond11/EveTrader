@@ -498,6 +498,7 @@ def run_schema_migrations():
     add_column_if_missing("corporations", "sync_failures", "INTEGER")
     add_column_if_missing("build_plan_items", "build_location_id", "INTEGER")
     add_column_if_missing("build_plan_items", "decryptor", "TEXT")
+    add_column_if_missing("build_plan_items", "decryptor_to_pick", "INTEGER NOT NULL DEFAULT 0")
     add_column_if_missing("build_plan_items", "sell_hub", "TEXT")
     add_column_if_missing("build_plan_items", "own_use", "INTEGER NOT NULL DEFAULT 0")
 

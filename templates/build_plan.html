@@ -93,6 +93,11 @@ Nobody is selling {{ e.none_for_sale | join(" or ") }} at {{ e.hub_name }} right
 {% endif %}
 {% endmacro %}
 
+{# What a rate rests on: restock.sales_rate. #}
+{% macro sold_in(rate) -%}
+{{ "{:,}".format(rate.units) }} in {{ rate.sales }} sale{{ "s" if rate.sales != 1 }}, on the {{ rate.days_for_sale }} day{{ "s" if rate.days_for_sale != 1 }} of the last {{ rate.window_days }} that you had it up for sale.
+{%- endmacro %}
+
 {% macro priced_ago(e) %}
 {%- set mins = ((e.age_seconds or 0) / 60) | round | int -%}
 {{ "just now" if mins < 1 else (mins ~ " min ago" if mins < 90 else (((mins / 60) | round | int) ~ " hours ago" if mins < 2880 else (mins // 1440) ~ " days ago")) }}
@@ -277,7 +282,7 @@ What you mean to build, and how far along you are.
                             <div class="stat"><small>Done</small><strong class="{{ 'good' if item.complete else '' }}">{{ "{:,}".format(item.done) }} <small>of {{ "{:,}".format(item.target_quantity) }}</small></strong></div>
                             <div class="stat"><small>In jobs</small><strong>{{ "{:,}".format(item.in_flight) }}</strong></div>
                             <div class="stat"><small>Still to start</small><strong>{{ "{:,}".format(item.remaining) }}</strong></div>
-                            <div class="stat"><small>You sell</small><strong>{% if r.days_of_cover is none %}&mdash;{% else %}{{ "%.1f"|format(r.rate.per_day) }} <small>a day</small>{% endif %}</strong></div>
+                            <div class="stat"{% if r.days_of_cover is not none %} title="{{ sold_in(r.rate) }}"{% endif %}><small>You sell</small><strong>{% if r.days_of_cover is none %}&mdash;{% else %}{{ "%.1f"|format(r.rate.per_day) }} <small>a day</small>{% endif %}</strong></div>
                             <div class="stat" title="{{ "{:,}".format(r.position.on_hand) }} in the hangar, {{ "{:,}".format(r.position.listed) }} on the market, {{ "{:,}".format(r.position.in_flight) }} in jobs."><small>You have</small><strong>{{ "{:,}".format(r.position.total) }}{% if r.days_of_cover is not none %} <small>{{ "%.1f"|format(r.days_of_cover) }} days</small>{% endif %}</strong></div>
                         </div>
                         <div class="scroller">
@@ -350,7 +355,7 @@ What you mean to build, and how far along you are.
                                 {% else %}
                                 <strong>{{ "Start building now." if r.should_start else "Stock is fine." }}</strong>
                                 You {{ "sold" if r.rate.none_for_sale else "sell" }} {{ "%.1f"|format(r.rate.per_day) }} a day
-                                {%- if r.rate.none_for_sale %} while you had any for sale, until {{ r.rate.none_for_sale }},{% endif %} and have {{ "{:,}".format(r.position.total) }} left, which is
+                                {%- if r.rate.none_for_sale %} while you had any for sale, until {{ r.rate.none_for_sale }},{% else %} when you have it up for sale,{% endif %} and have {{ "{:,}".format(r.position.total) }} left, which is
                                 <strong>{{ "%.1f"|format(r.days_of_cover) }} days</strong>. {{ takes }}
                                 {% if r.suggested_quantity %}Build <strong>{{ "{:,}".format(r.suggested_quantity) }}</strong> to have {{ r.target_cover_days | int }} days again.{% endif %}
                                 {% endif %}
@@ -402,9 +407,10 @@ What you mean to build, and how far along you are.
                                 </select>
                             </label>
                             {% if item.decryptor or item.steps | selectattr("activity_id", "equalto", 8) | list %}
-                            <label title="One is used up on each attempt. It changes the chance and what a copy comes out as, so how many attempts it takes.">Invent with
+                            <label title="One is used up on each attempt. It changes the chance and what a copy comes out as, so how many attempts it takes. &quot;The best one&quot; is the one that makes each unit you sell earn at least a tenth more, or none when none does.">Invent with
                                 <select name="decryptor" class="short">
-                                    <option value="">no decryptor</option>
+                                    <option value="best" {{ "selected" if item.decryptor_to_pick else "" }}>the best one</option>
+                                    <option value="" {{ "selected" if not item.decryptor and not item.decryptor_to_pick else "" }}>no decryptor</option>
                                     {% for key, d in decryptors.items() %}
                                     <option value="{{ key }}" {{ "selected" if key == item.decryptor else "" }}>{{ d.name | replace(" Decryptor", "") }}</option>
                                     {% endfor %}
@@ -445,6 +451,9 @@ What you mean to build, and how far along you are.
                     {% call info("the running-low list") %}
 Only what you have <strong>built</strong> before, and only what needs starting <strong>now</strong>.
                     <br><br>
+                    <strong>You sell a day</strong> is what you sold in the last 30 days, or 90 when that was fewer than three times, over the days
+                    you had it up for sale. <strong>Days left</strong> is how long all you have would last at that.
+                    <br><br>
                     <strong>None for sale</strong> is on something you sold in the last 90 days, though not in the last 30, because you had none up. It is
                     here if building it would still make money, or if the prices are more than a day old and so can't say.
                     <br><br>
@@ -455,6 +464,8 @@ Only what you have <strong>built</strong> before, and only what needs starting <
                     It looks at the {{ top_earners_limit | default(15) }} that earned you the most in the last {{ top_earners_window_days | default(90) }} days. That is where
                     it looks, not how many it has to find. Something you built but haven't sold in that time isn't among them yet.
                     <br><br>
+                    <strong>A green tag like "Parity"</strong> is on something you'd have to invent first: the decryptor that is worth its price for it.
+                    <br><br>
                     <strong>Part sold out</strong> means nobody is selling one of its materials at {{ price_hub }} right now. It counts at what people
                     have lately paid for it.
                     <br><br>
@@ -462,15 +473,16 @@ Only what you have <strong>built</strong> before, and only what needs starting <
                     {% endcall %}</div>
                 {% if suggestions %}
                 <div class="scroller"><table class="list" data-sortable>
-                    <thead><tr><th>Item</th><th title="At every hub together. What you have none of for sale counts for as long as you did.">You sell a day</th><th title="In the hangar, on the market and in jobs.">Left</th><th class="days">Days left</th>
+                    <thead><tr><th>Item</th><th title="On a day that you have it up for sale, at every hub together.">You sell a day</th><th title="In the hangar, on the market and in jobs.">Left</th><th class="days">Days left</th>
                         <th class="earned" title="What you earned on it in the last {{ top_earners_window_days | default(90) }} days.">Earned</th><th>To build</th>
                         <th title="What one sells for at {{ price_hub }}, the hub you price at.">At {{ price_hub }}</th>
                         <th class="txt" title="The hub it earns the most at, out of the ones you ticked on Where to sell, and what one sells for there. In green when that isn't {{ price_hub }}: point at it for how much more.">Sell at</th><th class="txt" title="What the number under To build would make, or lose, after fees.">Worth it now?</th><th></th></tr></thead>
                     <tbody>
                     {% for s in suggestions %}
                     <tr>
-                        <td title="{{ s.name }}"><strong>{{ s.name }}</strong>{% if s.ran_out %} <span class="tag" title="You have none up for sale. The last one sold on {{ s.ran_out }}.">none for sale</span>{% endif %}</td>
-                        <td title="{{ s.restock.rate.sales }} sales in {{ s.restock.rate.window_days }} days{% if s.ran_out %}, the last on {{ s.ran_out }}{% endif %}.">{{ "%.1f"|format(s.restock.rate.per_day) }}</td>
+                        <td title="{{ s.name }}"><strong>{{ s.name }}</strong>{% if s.ran_out %} <span class="tag" title="You have none up for sale. The last one sold on {{ s.ran_out }}.">none for sale</span>{% endif %}
+                            {%- if s.decryptor %} <span class="tag good" title="You'd have to invent more of its blueprint. A {{ decryptors[s.decryptor].name }} on every attempt is worth its price, and is counted in here. It goes onto your plan with it.">{{ decryptors[s.decryptor].name | replace(" Decryptor", "") }}</span>{% endif %}</td>
+                        <td title="{{ sold_in(s.restock.rate) }}{% if s.ran_out %} The last on {{ s.ran_out }}.{% endif %}">{{ "%.1f"|format(s.restock.rate.per_day) }}</td>
                         <td>{{ "{:,}".format(s.restock.position.total) }}</td>
                         <td class="bad days">{{ "%.1f"|format(s.restock.days_of_cover) if s.restock.days_of_cover is not none else "&mdash;"|safe }}</td>
                         <td class="earned">{% if s.net_profit %}{{ s.net_profit | price }}{% else %}&mdash;{% endif %}</td>
@@ -484,6 +496,7 @@ Only what you have <strong>built</strong> before, and only what needs starting <
                             <input type="hidden" name="product_type_id" value="{{ s.product_type_id }}">
                             <input type="hidden" name="target_quantity" value="{{ s.restock.suggested_quantity }}">
                             {% if s.sell_hub %}<input type="hidden" name="sell_hub" value="{{ s.sell_hub }}">{% endif %}
+                            {% if s.decryptor %}<input type="hidden" name="decryptor" value="{{ s.decryptor }}">{% endif %}
                             <button type="submit" class="action-btn">Plan {{ "{:,}".format(s.restock.suggested_quantity) }}</button>
                         </form></td>
                     </tr>
@@ -520,6 +533,7 @@ Only what you have <strong>built</strong> before, and only what needs starting <
                 {% set thin = scope.held_out | selectattr("reason", "equalto", "too_thin") | list %}
                 {% set quiet = scope.held_out | selectattr("reason", "equalto", "not_selling") | list %}
                 {% set losing = scope.held_out | selectattr("reason", "equalto", "at_a_loss") | list %}
+                {% set used_up = scope.held_out | selectattr("reason", "equalto", "no_blueprint") | list %}
                 {% set nochain = scope.held_out | selectattr("reason", "equalto", "no_chain") | list %}
                 <div class="foot">Not on this list, {{ scope.held_out | length }} of your top {{ scope.funnel.pool }}. Point at one for the figures.
                     <ul>
@@ -527,6 +541,7 @@ Only what you have <strong>built</strong> before, and only what needs starting <
                         {% if thin %}<li>{{ thin | length }} {{ 'sells' if thin | length == 1 else 'sell' }} too seldom to tell how fast: {{ names(thin) }}</li>{% endif %}
                         {% if quiet %}<li>{{ quiet | length }} without a sale in the last 30 days: {{ names(quiet) }}</li>{% endif %}
                         {% if losing %}<li>{{ losing | length }} you have none of for sale would lose money now: {{ names(losing) }}</li>{% endif %}
+                        {% if used_up %}<li>{{ used_up | length }} {{ "is" if used_up | length == 1 else "are" }} running low, but you have no blueprint for {{ "it" if used_up | length == 1 else "them" }} any more: {{ names(used_up) }}</li>{% endif %}
                         {% if nochain %}<li>{{ nochain | length }} {{ 'has' if nochain | length == 1 else 'have' }} no blueprint the app can follow, so it can't say what to start: {{ names(nochain) }}</li>{% endif %}
                     </ul>
                 </div>

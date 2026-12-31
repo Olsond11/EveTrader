@@ -38,6 +38,7 @@ import industry_calculator
 import esi_client
 import market_history
 import market_universe
+import my_blueprints
 import parts_to_make
 from flask import jsonify
 from flask import redirect
@@ -239,18 +240,22 @@ def _ranked_opportunities(hub, opp_sort, opp_limit, character_id, left_out=None)
     edit away from quietly disagreeing with what the user is looking at.
 
     With blueprints_to_get.shown(), also or only the ones he doesn't have.
-    left_out, a dict, then gets how many of those aren't among the rows.
+    left_out, a dict, then gets how many of those aren't among the rows, and
+    always how many of his own blueprints_to_get.tech() hides ("mine").
     """
-    shown = blueprints_to_get.shown()
+    shown, tech, hidden = blueprints_to_get.shown(), blueprints_to_get.tech(), 0
     opportunities = []
     if shown != blueprints_to_get.OTHERS:
         opportunities = industry_calculator.scan_manufacturing_opportunities(
             hub, exclude_abyssal=_app.is_abyssal_excluded(), character_id=character_id)
         if opportunities is None:
             return None, [], opp_limit
-        opportunities = industry_calculator.combine_opportunities_by_blueprint(opportunities)
+        opportunities, hidden = blueprints_to_get.of_that_tech(
+            industry_calculator.combine_opportunities_by_blueprint(opportunities), tech)
+    if left_out is not None:
+        left_out["mine"] = hidden
     if shown != blueprints_to_get.MINE:
-        others, not_among_them = blueprints_to_get.rows(hub, character_id)
+        others, not_among_them = blueprints_to_get.rows(hub, character_id, tech)
         if others is None:
             return None, [], opp_limit
         opportunities += others
@@ -263,6 +268,8 @@ def _ranked_opportunities(hub, opp_sort, opp_limit, character_id, left_out=None)
     # page reports what it found rather than what fits on screen.
     band_counts = _band_counts(opportunities)
     opportunities, opp_limit = _first(opportunities, opp_limit)
+    if shown != blueprints_to_get.MINE:
+        blueprints_to_get.note_today(opportunities, hub, character_id)
     return opportunities, band_counts, opp_limit
 
 
@@ -339,7 +346,10 @@ def _render_production_opportunities(hub, opp_sort, opp_limit, shopping_list=Non
         opportunities=opportunities,
         opportunity_band_counts=opportunity_band_counts,
         blueprints_shown=blueprints_to_get.shown(),
-        others_left_out=left_out,
+        blueprints_tech=blueprints_to_get.tech(),
+        left_out=left_out,
+        normal_price_needs=market_history.NORMAL_PRICE_NEEDS,
+        bulk_day=market_history.BULK_DAY,
         sellability_order=standing_orders.SELLABILITY_ORDER,
         cache_cold=cache_cold,
         opp_sort=opp_sort,
@@ -649,6 +659,24 @@ def _render_production_buildable(selected_location_id, error=None):
         corp_sync_health=_corp_sync_health_context(selected_character_id),
         error=error,
     )
+
+
+def _render_production_blueprints(hub, view):
+    """ "My blueprints": see my_blueprints.py. What is in a job is as old as the last refresh, as on Jobs."""
+    _app.refresh_in_background()
+    characters, selected_character_id, selected_character_name = _production_character_context()
+    return render_template(
+        "production.html",
+        **_production_context_defaults(
+            activity="blueprints",
+            selected_hub=hub,
+            job_slots=_get_job_slots_for_active_characters(selected_character_id),
+            my_blueprints=my_blueprints.listing(view, exclude_abyssal=_app.is_abyssal_excluded()),
+            blueprint_views=my_blueprints.VIEWS,
+            production_characters=characters,
+            selected_production_character_id=selected_character_id,
+            selected_production_character_name=selected_character_name,
+            corp_sync_health=_corp_sync_health_context(selected_character_id)))
 
 
 def _production_context_defaults(**overrides):
@@ -1158,7 +1186,7 @@ def _render_production_material_buying(hub, window_days):
 # shown under the short one, so Back and a reload stay on what was on screen.
 _LAST_VIEW = {"args": {"activity": "opportunities"}}
 # Said once, or work somebody asked for once.
-_NOT_REMEMBERED = {"rank", "weeks", "blueprints", "lp_refresh_failed", "lp_runs_error", "lp_add_error"}
+_NOT_REMEMBERED = {"rank", "weeks", "blueprints", "tech", "lp_refresh_failed", "lp_runs_error", "lp_add_error"}
 
 
 @_app.app.route("/production")
@@ -1231,6 +1259,7 @@ def production():
     activity = request.args.get("activity", "manufacturing")
     if blueprints_to_get.set_shown(request.args.get("blueprints")):
         _app.start_times_import_if_needed()     # how long those take to make
+    blueprints_to_get.set_tech(request.args.get("tech"))
     if activity == "start":
         if request.args.get("weeks", "").isdigit():
             parts_to_make.set_weeks(int(request.args["weeks"]))
@@ -1265,6 +1294,8 @@ def production():
     if activity == "buildable":
         buildable_location_id = request.args.get("buildable_location_id", type=int)
         return _render_production_buildable(buildable_location_id)
+    if activity == "blueprints":
+        return _render_production_blueprints(hub, request.args.get("show"))
     if activity == "material_buying":
         try:
             window_days = int(request.args.get("material_window_days", 30))
@@ -1322,6 +1353,14 @@ def production():
     shown = blueprints_to_get.shown() if activity == "manufacturing" else blueprints_to_get.MINE
     if shown == blueprints_to_get.OTHERS:
         owned_blueprints = []
+    other_blueprints = [] if shown == blueprints_to_get.MINE else blueprints_to_get.names()
+    tech, hidden = blueprints_to_get.ANY_TECH, 0
+    if activity == "manufacturing":
+        tech = blueprints_to_get.tech()
+        by_type = lambda row: row["type_id"]
+        owned_blueprints, of_his = blueprints_to_get.of_that_tech(owned_blueprints, tech, by_type)
+        other_blueprints, of_others = blueprints_to_get.of_that_tech(other_blueprints, tech, by_type)
+        hidden = of_his + of_others
 
     result = None
     error = None
@@ -1377,7 +1416,9 @@ def production():
         job_slots=_get_job_slots_for_active_characters(selected_character_id),
         owned_blueprints=owned_blueprints,
         blueprints_shown=shown,
-        other_blueprints=[] if shown == blueprints_to_get.MINE else blueprints_to_get.names(),
+        blueprints_tech=tech,
+        blueprints_hidden=hidden,
+        other_blueprints=other_blueprints,
         selected_blueprint_item_id=blueprint_item_id,
         runs=runs,
         attempts=attempts,

@@ -219,6 +219,21 @@ def _his_orders(conn, now):
     return orders
 
 
+def when_for_sale(conn, now=None):
+    """
+    ({type_id: [(from, until)]}, since when) -- when he had a sell order up for
+    each thing, anywhere. Of what was before the second nothing is known, and
+    without a single order on record that is now.
+    """
+    now = now or datetime.now(timezone.utc)
+    found = defaultdict(list)
+    for order in _his_orders(conn, now):
+        if not order["is_buy"]:
+            found[order["type_id"]].append((order["began"], order["ended"]))
+    since = conn.execute("SELECT MIN(detected_at) FROM order_change_log").fetchone()[0]
+    return dict(found), _when(since) if since else now
+
+
 def _work_out(now=None):
     """
     {"items": {(region_id, type_id, is_buy): [each order's share, oldest first]},

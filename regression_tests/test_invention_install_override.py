@@ -96,14 +96,9 @@ no_index_with_override = ic.get_invention_amortization(200, "Jita", JITA_SYSTEM,
 assert no_index_with_override["invention_cost_is_unknown"] is False, no_index_with_override
 assert no_index_with_override["install_cost_per_attempt"] == 500.0
 print("OK: an override rescues a row whose install-cost estimate can't be resolved at all")
-# restore BOTH cost index rows for the rest of this test -- sync_industry_cost_indices
-# (triggered by get_cost_index's auto-refresh when the invention row above was
-# deleted) does a full DELETE FROM industry_cost_indices before re-inserting
-# whatever esi_client.fetch_industry_cost_indices returns (mocked to [] above),
-# which wipes the manufacturing row too, not just the invention one.
+# restore the cost index row for the rest of this test
 now2 = time.time()
 conn = db.get_connection()
-conn.execute("INSERT INTO industry_cost_indices (system_id, activity_name, cost_index, fetched_at) VALUES (?, 'manufacturing', 0.05, ?)", (JITA_SYSTEM, now2))
 conn.execute("INSERT INTO industry_cost_indices (system_id, activity_name, cost_index, fetched_at) VALUES (?, 'invention', 0.02, ?)", (JITA_SYSTEM, now2))
 conn.commit()
 conn.close()

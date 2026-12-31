@@ -254,4 +254,169 @@ assert "Added to your build plan: Shot II x1,000 for Hek.</div>" in page and 'na
 assert '<td class="txt">Manufacture</td>' in flat(client.get("/jobs")), "the gun he has copies for, with nothing to say about decryptors"
 print("   and straight from the table")
 
+print("=" * 72)
+print("5. What he adds himself gets the best one too")
+print("=" * 72)
+# 2026-12-29. A line from Running low, the Add box or a shopping list was to be
+# invented without one, whatever would have paid.
+from industry_calculator import build_economics
+import restock
+for table in ("build_plan_items", "build_economics_cache", "character_blueprints"):
+    conn.execute(f"DELETE FROM {table}")
+conn.executemany("INSERT INTO character_blueprints (item_id, character_id, type_id, location_id, quantity, material_efficiency, time_efficiency, runs) "
+                 "VALUES (?, ?, 100, ?, ?, 10, 20, ?)", [(8001, ANN, HOME, -1, -1), (9001, ANN, HOME, -2, 50)])
+conn.commit()
+warm = st.peek_recent_hub_caches
+cold = lambda *a, **k: None
+line = lambda: build_plan.get_plan(with_suggestions=False)[-1]
+state = lambda: (line()["decryptor"], line()["decryptor_to_pick"])
+
+
+def add(**more):
+    conn.execute("DELETE FROM build_plan_items")
+    conn.commit()
+    client.post("/plan/add", data={"product_type_id": 300, "target_quantity": 8, **more})
+    return state()
+
+
+on_sale({PARITY: 20000.0, SYMMETRY: 5000.0})
+assert add() == ("parity", False)
+assert add(decryptor="symmetry") == ("symmetry", False), "Running low has said which already"
+assert add(decryptor="nonsense") == ("parity", False)
+on_sale({PROCESS: 9450.0})
+assert add() == (None, False), "none is worth it, and that is an answer"
+on_sale({PARITY: 20000.0})
+build_plan.work_out_prices("Dodixie")
+assert state() == (None, False), "which stays, like anything he picks himself"
+client.post("/plan/update", data={"item_id": line()["id"], "decryptor": "best"})
+assert state() == ("parity", False), "until he asks for the best one"
+client.post("/plan/update", data={"item_id": line()["id"], "decryptor": ""})
+build_plan.work_out_prices("Dodixie")
+assert state() == (None, False), "and without is without"
+d.set_used(False)
+assert add() == (None, False), "he doesn't want them"
+client.post("/plan/update", data={"item_id": line()["id"], "decryptor": "best"})
+assert state() == ("parity", False), "but here he does"
+d.set_used(True)
+build_plan.add_from_build([{"product_type_id": 301, "quantity": 4, "decryptor": None}, {"product_type_id": 302, "quantity": 50}])
+assert [(i["name"], i["decryptor"], i["decryptor_to_pick"]) for i in build_plan.get_plan(with_suggestions=False)[1:]] == [
+    ("Gun II", None, False), ("Shot II", None, True)], "decided, and not: nobody is selling a shot, so it can't be told"
+conn.execute("DELETE FROM build_plan_items")
+conn.commit()
+build_plan.add_from_build([{"product_type_id": 300, "quantity": 8}])
+assert state() == ("parity", False)
+print("   as soon as it is on the plan, unless he says which")
+
+st.peek_recent_hub_caches = st.peek_full_hub_caches = cold
+assert add() == (None, True) and line()["steps"][0]["detail"].endswith("usable copies, the best decryptor, picked once prices are loaded, on the 50 T1 copy runs you already hold")
+html = flat(client.get("/plan"))
+assert '<option value="best" selected>the best one</option> <option value="" >no decryptor</option>' in html
+assert "decryptor still to be picked</a>" in flat(client.get("/jobs")) and "with no decryptor" not in flat(client.get("/jobs"))
+st.peek_recent_hub_caches = st.peek_full_hub_caches = warm
+build_plan.work_out_prices("Dodixie")
+assert state() == ("parity", False) and near(db.get_build_economics([300], "Dodixie")[300]["per_unit_margin"], 213000), "loading the prices on any page"
+assert '<option value="best" >the best one</option>' in flat(client.get("/plan"))
+st.peek_recent_hub_caches = st.peek_full_hub_caches = cold
+add()
+asked, real = [], ic.market_browser.get_item_order_book
+ic.market_browser.get_item_order_book = lambda type_id, hub, **k: asked.append(type_id) or (1 / 0 if type_id == SYMMETRY else real(type_id, hub, **k))
+client.post("/plan/price", data={"price_hub": "Dodixie"})
+assert state() == (None, True) and SYMMETRY in asked, "one that couldn't be looked up isn't one that isn't for sale"
+ic.market_browser.get_item_order_book = real
+client.post("/plan/price", data={"price_hub": "Dodixie"})
+assert state() == ("parity", False), "Price now asks for what it needs"
+st.peek_recent_hub_caches = st.peek_full_hub_caches = warm
+print("   or as soon as there are prices to pick by")
+
+build_plan.add_item(300, 8, decryptor=build_plan.BEST)
+build_plan.add_item(400, 8, decryptor=build_plan.BEST)      # nothing that is invented
+real, build_economics.best_decryptor = build_economics.best_decryptor, lambda *a, **k: 1 / 0
+build_plan.pick_decryptors()
+assert build_plan.get_plan(with_suggestions=False)[1]["decryptor_to_pick"], "a fault in it is no reason to lose the line"
+build_economics.best_decryptor = real
+conn.execute("INSERT INTO character_blueprints (item_id, character_id, type_id, location_id, quantity, material_efficiency, time_efficiency, runs) "
+             "VALUES (8002, ?, 200, ?, -2, 2, 4, 20)", (ANN, HOME))
+conn.commit()
+build_plan.pick_decryptors()
+two = lambda: build_plan.get_plan(with_suggestions=False)[1]
+assert two()["decryptor_to_pick"], "he has the copies, so there is nothing to invent"
+build_plan.update_item(two()["id"], target_quantity=30)
+build_plan.pick_decryptors()
+assert two()["decryptor"] == "parity" and not two()["decryptor_to_pick"], "until he wants more than those can make"
+real, asked = build_plan.get_plan, []
+build_plan.get_plan = lambda *a, **k: asked.append(1) or real(*a, **k)
+build_plan.pick_decryptors()
+assert not asked, "with only the part left there is nothing to look at"
+build_plan.get_plan = real
+conn.execute("DELETE FROM character_blueprints WHERE item_id = 8002")
+cur = conn.cursor()
+best = lambda **k: build_economics.best_decryptor(cur, 300, "Dodixie", **{"hub_caches": warm(), "location_id": HOME, **k})
+on_sale({PARITY: 20000.0})
+assert best() == (True, "parity") and build_economics.best_decryptor(cur, 400, "Dodixie", hub_caches=warm()) == (True, None)
+on_sale({PARITY: 110000.0})
+assert best() == (True, "parity") and best(sell_hub="Hek") == (False, None), "183,000 to 52,000; and nobody sells one at Hek"
+on_sale({PROCESS: 5000.0, 302: 600.0})
+assert build_economics.best_decryptor(cur, 302, "Dodixie", hub_caches=warm(), location_id=HOME) == (True, "process"), (
+    "over the ten runs of a copy: 9,000 a run without, 12,409 with")
+book.pop(400)
+assert best() == (False, None), "with no price for the part"
+print("   and when there is something to invent")
+
+print("=" * 72)
+print("6. Running low says it")
+print("=" * 72)
+import datetime
+for table in ("build_plan_items", "build_economics_cache"):
+    conn.execute(f"DELETE FROM {table}")
+now = datetime.datetime.now(datetime.timezone.utc)
+ago = lambda days: (now - datetime.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+conn.execute("INSERT INTO character_industry_jobs (job_id, character_id, activity_id, blueprint_id, blueprint_type_id, product_type_id, runs, status, "
+             "start_date, end_date, facility_id, cost) VALUES (50, ?, 1, 200, 200, 300, 1, 'delivered', '2026-10-01T00:00:00Z', '2026-10-01T04:00:00Z', ?, 0)", (ANN, HOME))
+for back in range(1, 16):
+    conn.executemany("INSERT INTO transactions (transaction_id, date, type_id, quantity, unit_price, is_buy, location_id) VALUES (?, ?, 300, 4, 1.0, ?, ?)",
+                     [(back * 2, ago(back), 0, HOME), (back * 2 + 1, ago(back), 1, HOME)])
+    conn.execute("INSERT INTO flips (type_id, buy_transaction_id, sell_transaction_id, quantity, gross_profit, fees_total, net_profit, closed_date) "
+                 "VALUES (300, ?, ?, 4, 1.0, 0, 1.0, ?)", (back * 2 + 1, back * 2, ago(back)))
+conn.commit()
+restock.set_target_cover_days(7)
+
+
+def low():
+    row, = build_plan.restock_scope(price_hub="Dodixie")["suggestions"]
+    return row
+
+
+on_sale({PARITY: 20000.0, SYMMETRY: 5000.0})
+r = low()
+assert r["to_invent"] and r["decryptor"] == "parity" and near(r["economics"]["per_unit_margin"], 213000), r
+worked_out = lambda: db.get_build_economics([300], "Dodixie")[300]["computed_at"]
+before = worked_out()
+assert low()["decryptor"] == "parity" and worked_out() == before, "once it knows which, there is nothing to work out again"
+steps_of, real = [], build_plan._new_batch
+build_plan._new_batch = lambda *a: steps_of.append(real(*a)["steps"]) or real(*a)
+low()
+build_plan._new_batch = real
+assert [s["decryptor"] for s in steps_of[0] if s["activity_id"] == 8] == ["parity"], "how long a batch takes is with it"
+pane = flat(client.get("/plan")).split('id="pane-low"')[1]
+assert '<input type="hidden" name="decryptor" value="parity">' in pane and "A Parity Decryptor on every attempt is worth its price" in pane and ">Parity</span>" in pane
+on_sale({PROCESS: 9450.0})
+conn.execute("UPDATE build_economics_cache SET computed_at = 1000")
+conn.commit()
+r = low()
+assert r["decryptor"] is None and near(r["economics"]["per_unit_margin"], 52000), "not at today's prices"
+assert r["economics"]["material_cost"] == 98000, "at the ME an invented copy has"
+on_sale({PARITY: 20000.0})
+d.set_used(False)
+conn.execute("UPDATE build_economics_cache SET computed_at = 1000")
+conn.commit()
+assert low()["decryptor"] is None
+d.set_used(True)
+assert low()["decryptor"] == "parity"
+conn.execute("INSERT INTO character_blueprints (item_id, character_id, type_id, location_id, quantity, material_efficiency, time_efficiency, runs) "
+             "VALUES (8002, ?, 200, ?, -2, 2, 4, 200)", (ANN, HOME))
+conn.commit()
+r = low()
+assert not r["to_invent"] and r["decryptor"] is None and 'name="decryptor" value' not in flat(client.get("/plan")).split('id="pane-low"')[1], "he has copies for all of them"
+print("   and the line it makes has it")
+
 print("\nALL CASES PASSED")

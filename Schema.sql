@@ -729,6 +729,9 @@ CREATE TABLE IF NOT EXISTS build_plan_items (
     -- The decryptor to invent it with, a key of industry_calculator's
     -- DECRYPTORS, or NULL for none (2026-12-24).
     decryptor           TEXT,
+    -- 1 while the best one has yet to be picked, for want of prices to pick by
+    -- (2026-12-29): build_plan.pick_decryptors.
+    decryptor_to_pick   INTEGER NOT NULL DEFAULT 0,
     -- The hub it is made for, by name (2026-12-25), when that is another than
     -- the one the Build Plan prices at. NULL is that one.
     sell_hub            TEXT,

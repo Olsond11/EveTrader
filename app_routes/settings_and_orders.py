@@ -269,6 +269,11 @@ def _game_data_date():
     return time.strftime("%d %B %Y", time.localtime(when)).lstrip("0") if when > 0 else None
 
 
+def _update_looked_at():
+    looked = update_check.state()["checked_at"]
+    return time.strftime("%b %d, %Y at %H:%M", time.localtime(looked)) if looked else None
+
+
 def _settings_context(values=None, error=None, saved=False):
     """
     EVERYTHING settings.html needs, in one place.
@@ -317,6 +322,7 @@ def _settings_context(values=None, error=None, saved=False):
         esi_callback_url=auth.REDIRECT_URI,
         esi_scope_count=len(auth.SCOPES),
         update_check_enabled=update_check.is_enabled(),
+        update_looked_at=_update_looked_at(),
         backup_on=backups.is_on(),
         backup_folder=str(backups.folder()),
         backup_error=backups.last_error(),
@@ -831,7 +837,13 @@ def settings_update_check():
     An unchecked checkbox sends no field at all, which is why this reads
     presence rather than a value -- the usual HTML form trap, and the
     reason a missing field here means OFF rather than "leave it alone".
+
+    Or, from its second button, look now. The maintainer, 2026-12-28, had put a release
+    out and started the app ten minutes before it was due to look again.
     """
+    if request.form.get("now"):
+        update_check.check_now(force=True)
+        return redirect("/settings?looked=1")
     update_check.set_enabled(bool(request.form.get("update_check_enabled")))
     return redirect("/settings?saved=1")
 

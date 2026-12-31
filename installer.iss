@@ -24,7 +24,7 @@
 ; about the install is handled here.
 
 #define MyAppName "EVE Trader"
-#define MyAppVersion "0.6.2"
+#define MyAppVersion "0.6.4"
 #define MyAppExeName "EveTrader.exe"
 
 [Setup]

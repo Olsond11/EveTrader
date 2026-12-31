@@ -47,6 +47,12 @@ What the app can't find out by itself: your station's tax rate, where you usuall
             {% endcall %}</h1></div>
         {% if saved %}<div class="good-box" role="status">Settings saved.</div>{% endif %}
         {% if request.args.get("shown") == "1" %}<div class="good-box" role="status">It is in the bottom right corner of the screen this window is on, for {{ message_seconds }} seconds.</div>{% endif %}
+        {# What it says when there is one is base.html's, right above this. #}
+        {% if request.args.get("looked") == "1" and not update_state.newer %}
+        {% if update_state.error %}<div class="warn-box" role="alert">Couldn't ask GitHub for the newest version. Try again in a while.</div>
+        {% elif update_state.latest %}<div class="good-box" role="status">You have the newest version.</div>
+        {% else %}<div class="warn-box" role="status">There is no version to download on the project's page.</div>{% endif %}
+        {% endif %}
         {% set said = {"saved": "Settings saved.", "made": "Made a copy.",
                        "back": "Everything is back as it was then. Now close EVE Trader and start it again, before you do anything else."}.get(request.args.get("backup")) %}
         {% if said %}<div class="good-box" role="status">{{ said }}</div>{% endif %}
@@ -305,9 +311,10 @@ Used when Production works out if buying compressed ore and refining it beats bu
                 </form>
                 <form method="post" action="/settings/update_check" class="field">
                     <label for="update_check_enabled">Check for new versions</label>
-                    <span title="One request a day to the project's public releases page. It sends nothing about you or your characters; the site sees your IP, as any web request does.">
+                    <span title="One request to the project's public releases page. It sends nothing about you or your characters; the site sees your IP, as any web request does.">
                         <input type="checkbox" name="update_check_enabled" id="update_check_enabled" value="1" {{ "checked" if update_check_enabled else "" }}>
-                        <button type="submit" class="btn">Save</button></span>
+                        <button type="submit" class="btn">Save</button>
+                        <button type="submit" class="btn" name="now" value="1">Check now</button></span>
                     <small>You have version <strong>{{ app_version }}</strong>.
                         {% set _u = update_state | default({}) %}
                         {% if _u.get('newer') %}
@@ -319,10 +326,13 @@ Used when Production works out if buying compressed ore and refining it beats bu
                             The last check didn't get through ({{ _u.get('error') }}). Nothing is wrong with the app.
                         {% elif _u.get('latest') %}
                             {{ _u.get('latest') }} is the newest release, so you're up to date.
+                        {% elif update_looked_at %}
+                            There was no version to download on the project's page.
                         {% else %}
                             Nothing has been checked yet.
                         {% endif %}
-                        Once a day, and it only shows a link. You download and run the installer yourself, and it keeps your data.</small>
+                        {% if update_looked_at %}Last checked {{ update_looked_at }}.{% endif %}
+                        By itself it checks once a day while it is open, and it only shows a link. You download and run the installer yourself, and it keeps your data.</small>
                 </form>
                 <div class="field">
                     <span>Game data</span>

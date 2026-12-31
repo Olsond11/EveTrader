@@ -58,7 +58,7 @@ Plus: revert-test new behaviour, confirm no test reaches the network,
 and confirm new files decode as cp1252.
 
 **Count the test files first, every time.** `run_all.py` reports what it
-found, not what exists: the suite is currently **213 files**, and a run
+found, not what exists: the suite is currently **220 files**, and a run
 reporting materially fewer means the copy being tested is incomplete, not
 that everything passed.
 
@@ -69,6 +69,12 @@ and nothing caught them, because the files that would have caught them
 were not there. The number that matters is the TOTAL, not the failures:
 `0 failed` out of a suite missing 100 files is worse than useless,
 because it reads exactly like success.
+
+**Once more as if on the maintainer's PC in the evening:** `TZ=America/New_York`, at an
+hour when the date there and in UTC differ (19:00 to midnight). EVE's days are
+UTC. On 2026-12-30 at 19:43 publish.py refused over two tests that counted back
+from `date.today()`, and every run in a cloud session had been in UTC. In a test
+a day is `datetime.now(timezone.utc)`.
 
 Two further things that run only in some environments, and so go quiet
 rather than red when they are absent:
@@ -266,6 +272,76 @@ Supporting machinery, all in `esi_client.py`:
 
 ## Recently completed
 
+- **THREE MONTHS OF PRICES FOR THE BLUEPRINTS HE DOESN'T HAVE** (2026-12-30, 0.6.4).
+  The maintainer: "are you able to determine which BPOs I should buy that I don't have for the
+  most profit?" The list that is for that ranked by today's prices, and had a thing
+  on top that lost money for a month and made 80% on one day. Asked whether it should
+  go by three months of prices: "yes". `blueprints_to_get._usual_rows`.
+  * TRIED ON THE PAST before picking (18 months of Dodixie prices, 1,081 blueprints,
+    11 days half a month apart, what each made in the 30 and 60 days after). The ten
+    best by ISK a day, up to 500M: at the prices of the day 2.1B and promised 4.4B;
+    the middle of 90 days 2.5B and 3.3B; that or the last 30 days, whichever is less,
+    2.5B and 2.9B. Also letting the last five days pull it down: 2.4B. Holding bulk
+    days to four ordinary ones was worth a tenth by itself.
+  * The daily highs are the lowest sell order of the day (1.00 of it in the middle
+    case, for 589 items), so the two lists can be held side by side.
+  * A material last looked up in October counted at its price of October. Nothing asked
+    for those. `wants_history` does now, and `normal_price` has none after 45 days.
+  * test_when_eve_is_down still wrote a file twice within one tick of Windows' clock:
+    one run in two failed there, so publish.py could have refused again. In the app now
+    (`_save_adjusted_prices_cache`), not in the test.
+  * A page of them takes about half a second longer: the scan runs twice, and once
+    more at today's prices for the rows on the page.
+- **MY BLUEPRINTS, AND THREE SMALL ONES** (2026-12-29, 0.6.4). The maintainer: "Can you give me
+  a list of all the BPOs I own and their research levels?" He got a spreadsheet, and
+  then yes to a page of it, with three things off the list of what was not done.
+  * `my_blueprints.py`, Production > My blueprints. What a blueprint is in comes from
+    `my_jobs.in_slots`; the times that count on are `_count_down.html`, which was
+    part of jobs.html. It turned up six blueprints out of that winter's event that no
+    page had ever mentioned: EVE's data here is older than they are.
+  * A line he adds himself gets the best decryptor (HOW_IT_WORKS). Held against
+    Potential inventions for all 152 things he can invent: the same one every time.
+  * The daily look for a new version goes on while the app is open.
+  * What to start has what nobody sells at the picked hub: 14 blueprints more on his
+    data, 6 of them named as not worth taking anywhere. Running low the same.
+  * NOT DONE: Opportunities and Potential inventions still skip those, silently.
+- **THE DAYS HE HAD IT FOR SALE** (2026-12-28, 0.6.3). The maintainer, about how many he
+  sells a day and the days of stock left: "It looks off to me, days to sell should
+  only count days it was actually listed to sell." It was units over the last 30
+  days, and the middle one of his items had been up on 11 of them.
+  * `market_share.when_for_sale` has when each order was up, out of
+    order_change_log. `restock.days_for_sale` counts the calendar days.
+  * HELD AGAINST WHAT HE SOLD in the week after, at 1,074 moments since October:
+    4.1 times out in the middle and 0.46 of it, now 2.2 times and 1.15. Tried and
+    worse: by the hour, a floor of 3 or 7 days, halfway between the two.
+  * On his list it went from 3 to 7 to start now, with batches up to twice the size.
+- **A BUG TEST OF 0.6.0 TO 0.6.3** (2026-12-28). "Can you do a thorough bug test on
+  the last few releases?" His log since Dec 26: no error. Then 1,152 pages, 975 odd
+  addresses, every form with odd values, a new install, a 0.1.0 database, 60 pages
+  in a browser at three sizes, and the build cost of 1,199 blueprints worked out by
+  other code. What it found:
+  * With EVE down and yesterday's adjusted prices just run out, every page of
+    Production ended in an error. The last ones do now (`pricing._ask_eve`), and an
+    empty list from EVE no longer wipes the ones there are.
+  * Running low told him to build 31 of a thing whose one copy he had used up in
+    October. It says he has no blueprint now, and never more than the runs there are.
+  * Putting a backup back also put back which folder they go to.
+  * What the pages say of one thing is the same everywhere: Opportunities,
+    Manufacture and the ones he doesn't have, for 593 blueprints.
+- **WITHOUT TECH 2** (2026-12-28, 0.6.3). The maintainer: "With the last blueprint addition,
+  can you add a way to filter out tech 2 BPCs when needed?" Any tech / No Tech 2 /
+  Only Tech 2, next to whose blueprints, on Opportunities and Manufacture. For his
+  own as well, kept like the other one ("blueprints_tech"), and the page says how
+  many it hides. Tech 2 is what is invented from a blueprint: not Tech 3, which
+  comes from relics, and not the components, which have originals.
+  * The names of a dozen ships at the end of Manufacture's list were in Chinese:
+    special editions of the server there. Gone, with the other editions.
+- **CHECK NOW** (2026-12-28, 0.6.3), Settings > The app. The maintainer had 0.6.2 out on
+  GitHub, restarted the app at 15:23 and saw no banner. The last look was 15:33
+  the day before, so it wasn't due for ten more minutes.
+  * The button always asks, also with the daily look switched off, and leaves
+    that switch alone. Settings says when it last looked, after a restart too.
+  * A 404 now takes back a release seen before. It used to go on offering it.
 - **WHY publish.py KEPT REFUSING** (2026-12-28). Three tests that passed here
   failed on the maintainer's PC, so nothing had gone to GitHub since Dec 11. Nothing was
   wrong with the app.
@@ -388,8 +464,6 @@ Supporting machinery, all in `esi_client.py`:
   * The list has a Jobs part, and a decryptor's own line says what it is for.
     Jobs and the Build Plan name it on the invention, or say there is none. For
     one that is running nobody can say: EVE's list of jobs doesn't.
-  * NOT DONE: a line added from Running low or the Add box has no decryptor
-    until he picks one, whatever would pay.
 
 - **RUNNING LOW, AT EVERY HUB, AND WHAT HE HAS NONE OF** (2026-12-26, "yes",
   still 0.6.0).
@@ -526,9 +600,6 @@ Supporting machinery, all in `esi_client.py`:
     of `also`). That is up to about 480 items at each of his other hubs, after
     everything else in the queue of 40 a refresh, so it takes days to fill.
     Until then they are under "whose sales aren't looked up yet".
-  * NOT DONE: an item nobody sells at the picked hub right now has no row, 16 of
-    481, and so isn't offered for another. Running low on the Build Plan still
-    goes by one hub.
 
 - **A HAUL LIST, NEW HUBS, AND BACKUPS** (2026-12-25, evening, "Yes" to three
   things off the list, still 0.6.0).
@@ -1316,7 +1387,10 @@ Ordered by what seemed to matter most.
 
 1. **Do the two new hubs actually command a premium?** My Orders -> Where to
    sell answers it for what he builds, once their sales figures are in
-   (2026-12-25). For everything else the measurement is Production ->
+   (2026-12-25). At Jita he got 3.3% of what trades in his first 11 orders, against
+   the 10.4% the app assumes of a new place (2026-12-30): it may be three times too
+   hopeful about Amarr and Rens too, where he has never sold and his plan has four
+   lines for. For everything else the measurement is Production ->
    Opportunities with the hub set to one of the new ones. Three
    outcomes: rows appear; empty (the scanners' order-count and ISK-depth
    floors are rejecting the hub, and want to be per-hub); or a cold
@@ -1328,10 +1402,9 @@ Ordered by what seemed to matter most.
    reload-only.~~ Done 2026-12-25.
 3. **Unknown whether the public contract scan ever finished.** One run
    of `--contracts-scan` will say.
-4. **What is on GitHub is behind this folder.** Needs a `publish.py` run
-   and a push.
-   The steps and the release notes for 0.6.2 are written, in
-   `Claude outputs/Release 0.6.2.md`. The maintainer does the publishing.
+4. **0.6.2 went to GitHub on 2026-12-28.** 0.6.3 was never put out: 0.6.4 has it
+   all. The steps and the notes to paste are in `Claude outputs/Release 0.6.4.md`.
+   The maintainer does the publishing.
 5. Older deferred items: the repair overstatement line; unmatched sales with no cost
    basis on record; pairing buy and sell for round-trip margin;
    scheduling the digest; refactoring the three older Production tabs

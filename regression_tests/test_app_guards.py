@@ -9,6 +9,7 @@ test_support.install_stubs()
 test_support.new_scratch_db()
 
 import db
+import restock
 db.run_schema_migrations()
 
 import app as flaskapp
@@ -28,6 +29,8 @@ print("2. Numbers that aren't")
 for value in ("inf", "-Infinity", "nan", "1e400", "9" * 30):
     assert client.post("/plan/cover_days", data={"target_cover_days": value}).status_code == 400, value
 assert client.post("/plan/cover_days", data={"target_cover_days": "7.5"}).status_code == 302
+for value in ("0", "-3", "366", "x", ""):
+    assert client.post("/plan/cover_days", data={"target_cover_days": value}).status_code == 302 and restock.get_target_cover_days() == 7.5, value
 assert client.get("/plan").status_code == 200
 page = client.post("/settings", data={"hauler_max_cargo_m3": "inf"}).get_data(as_text=True)
 assert "Hauler max cargo" in page, "Settings says which box it was"

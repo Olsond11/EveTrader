@@ -98,8 +98,8 @@ for bp, prod in [(BP_SELLS, PROD_SELLS), (BP_DEAD, PROD_DEAD),
 #   PROD_DEAD    a sync row, NO history rows -> "no recorded sales"
 #   PROD_UNKNOWN nothing at all              -> "not checked"
 for day in range(1, 31):
-    # Counted back from today: only the last 30 days are looked at.
-    date = (datetime.date.today() - datetime.timedelta(days=day)).isoformat()
+    # Counted back from today, by EVE's clock: only the last 30 days are looked at.
+    date = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=day)).date().isoformat()
     conn.execute("INSERT INTO market_history (region_id, type_id, date, average_price, "
                  "highest_price, lowest_price, order_count, volume) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                  (JITA_REGION, PROD_SELLS, date, 110.0, 120.0, 100.0, 40, 500))
@@ -242,9 +242,10 @@ check("the counts sum to the number of rows scanned",
       f"{sum(counts.values())} counted vs {len(rows)} rows -- the page says 'nothing is hidden' "
       "on the strength of this")
 check("bands are listed in display order, not alphabetically",
-      [b for b, _c in band_counts][:3] == [standing_orders.SELLABILITY_SELLS,
-                                           standing_orders.SELLABILITY_UNCHECKED,
-                                           standing_orders.SELLABILITY_NO_SALES],
+      [b for b, _c in band_counts] == [standing_orders.SELLABILITY_SELLS,
+                                       standing_orders.SELLABILITY_SELDOM,
+                                       standing_orders.SELLABILITY_UNCHECKED,
+                                       standing_orders.SELLABILITY_NO_SALES],
       f"got {[b for b, _c in band_counts]} -- alphabetical order would lead with "
       "'no recorded sales', which is the one thing that must not head this table")
 # A band this module has never heard of must still be counted, or the

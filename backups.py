@@ -226,6 +226,7 @@ def put_back(name):
     """
     if name not in {one["name"] for one in kept()}:
         raise CantBackUp("That copy isn't in the folder any more.")
+    where, daily = db.get_setting(FOLDER_SETTING_KEY, ""), is_on()
     with _ONE_AT_A_TIME, _scratch() as scratch:
         old = scratch / INSIDE
         try:
@@ -261,3 +262,7 @@ def put_back(name):
             if live is not None:
                 live.close()
     db.run_schema_migrations()              # it may be from an older version
+    # Where they go isn't part of what was: the copy just made would drop off
+    # the list with the folder that is in.
+    db.set_setting(FOLDER_SETTING_KEY, where)
+    set_on(daily)

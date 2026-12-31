@@ -7,6 +7,7 @@ neither what he had nor what he wanted.
 import datetime
 import os
 import sqlite3
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -140,6 +141,17 @@ conn.close()
 backups.put_back(undo[0]["name"])
 conn = db.get_connection()
 assert has() == 2 and db.get_setting("kept_setting") == "now", "and back again"
+moved = Path(tempfile.mkdtemp())
+(HERE / kept).replace(moved / kept)
+backups.set_folder(str(moved)), backups.set_on(False)
+conn.close()
+backups.put_back(kept)
+assert backups.folder() == moved and not backups.is_on() and sorted(one["before"] for one in backups.kept()) == [False, True], (
+    "where they go is not part of it: the one to undo it with would be off the list")
+backups.put_back(next(one["name"] for one in backups.kept() if one["before"]))
+(moved / kept).replace(HERE / kept)
+backups.set_folder(""), backups.set_on(True)
+conn = db.get_connection()
 print("OK: everything as it was, and that can be undone")
 
 

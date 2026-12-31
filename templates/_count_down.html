@@ -1,0 +1,28 @@
+{# Times that count on while the page is open: any element with data-ends, in
+   seconds since 1970. Jobs had this to itself until My blueprints needed it
+   (2026-12-29). howLong is base.html's. #}
+<script>
+    // Point at one for the time on his own clock. When a job ends the page is
+    // shown again, with it among the ones to collect.
+    (function () {
+        const cells = Array.from(document.querySelectorAll('[data-ends]'));
+        const said = { weekday: 'short', hour: 'numeric', minute: '2-digit' };
+        function tell() {
+            cells.forEach(function (cell) {
+                const left = cell.dataset.ends - Date.now() / 1000;
+                cell.textContent = left > 0 ? 'in ' + howLong(left) : howLong(-left) + ' ago';
+            });
+        }
+        cells.forEach(function (cell) {
+            const ends = new Date(cell.dataset.ends * 1000);
+            const far = Math.abs(ends - Date.now()) > 6 * 86400000;
+            cell.title = (ends > Date.now() ? 'Ends ' : 'Ended ') + ends.toLocaleString([], far ? { month: 'short', day: 'numeric', ...said } : said);
+        });
+        const running = cells.filter((cell) => cell.dataset.ends * 1000 > Date.now());
+        tell();
+        setInterval(function () {
+            tell();
+            if (running.some((cell) => cell.dataset.ends * 1000 <= Date.now())) { window.location.reload(); }
+        }, 20000);
+    })();
+</script>

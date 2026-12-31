@@ -132,6 +132,27 @@ at("Dodixie", 1, 0.4 * M, 10), at("Hek", 1, 1.0 * M, 0.1)
 r, _have = pick(1, 0.5 * M)
 assert r["sell_hub"] == "Dodixie" and not w.pays(r) and not r["unchecked"], "one every three weeks: under a million in seven days"
 print("   what only pays elsewhere is made for elsewhere")
+# 2026-12-29: what nobody sells at the hub at the top had no row at all.
+SCAN = ic.scan_manufacturing_opportunities
+BOOKS["Dodixie"].pop(1), at("Hek", 1, 1.0 * M, 10)
+bare = lambda cost: {"product_type_id": 1, "product_name": "Thing 1", "units_per_run": 1, "build_cost": cost, "none_here": True,
+                     **ic.selling("Hek", 1, BOOKS["Hek"][1], 1, cost, market_share.measure())}
+nothing = {"on_hand": 0, "listed": 0, "in_flight": 0, "total": 0}
+only = lambda cost: w.at_best_hub("Dodixie", 7)(bare(cost), nothing, 1, cost)[0]
+r = only(0.5 * M)
+assert r["sell_hub"] == "Hek" and r["instead"]["price"] is None and r["instead"]["home_a_week"] is None and near(r["instead"]["a_week"], 35 * 0.39 * M), r["instead"]
+r = only(0.87 * M)
+assert r["instead"] is None and not r["unchecked"], "it makes less than 5% there, and there is no here"
+assert only(0.86 * M)["instead"] is None, "3.4% neither"
+at("Hek", 1, 1.0 * M, None)
+r = only(0.5 * M)
+assert r["instead"] is None and r["unchecked"], "nobody knows whether it sells there"
+out = {"planned": [], "unchecked": [], "none_here": []}
+assert w.not_for_here(out, r, False) and w.not_for_here(out, r, True) and w.not_for_here(out, {**r, "unchecked": False}, False)
+assert out == {"planned": ["Thing 1"], "unchecked": ["Thing 1"], "none_here": ["Thing 1"]}, out
+at("Hek", 1, 1.0 * M, 10)
+assert not w.not_for_here(out, only(0.5 * M), True) and not w.not_for_here(out, {"product_name": "x", "instead": None}, True)
+print("   and so is what nobody sells here")
 
 print("=" * 72)
 print("3. What nobody looked up, and flukes")
@@ -257,6 +278,27 @@ r, = out["rows"]
 assert r["sell_hub"] == "Hek" and wanted == [35] and near(r["batch_earns"], 8 * 0.5 * 10 * 0.835 * M), (r["sell_hub"], wanted, r["batch_earns"])
 assert (mu.HUB_STATIONS["Hek"], 1) in repriced and (mu.HUB_STATIONS["Hek"], 10) not in repriced, "repricing goes by a run at a time, as on Potential inventions"
 print("   the same hub for the runs, the attempts and what they earn")
+real, asked = ic.scan_manufacturing_opportunities, []
+elsewhere = lambda cost: {**built(2, cost), "none_here": True, **ic.selling("Hek", 2, BOOKS["Hek"][2], 1, cost, market_share.measure())}
+ic.scan_manufacturing_opportunities = lambda *a, **k: asked.append(k["other_hubs"]) or [elsewhere(1.4 * M), built(3, 0.5 * M)]
+out = w.choose("Dodixie", character_id=ANN)
+assert out["none_here"] == ["Launcher"] and [r["product_name"] for r in out["rows"]] == ["Probe"], out["none_here"]
+ic.scan_manufacturing_opportunities = lambda *a, **k: asked.append(k["other_hubs"]) or [elsewhere(0.5 * M), built(3, 0.5 * M)]
+out = w.choose("Dodixie", character_id=ANN)
+assert {r["product_name"]: r["sell_hub"] for r in out["rows"]} == {"Launcher": "Hek", "Probe": "Dodixie"} and out["none_here"] == []
+w.set_other_hubs(False)
+w.choose("Dodixie", character_id=ANN)
+w.set_other_hubs(True)
+assert asked == [["Jita", "Hek"], ["Jita", "Hek"], []], asked
+ic.scan_manufacturing_opportunities = real
+real, inventing = ic.scan_potential_inventions, []
+one, = real()
+ic.scan_potential_inventions = lambda *a, **k: inventing.append(k["other_hubs"]) or [
+    {**one, "none_here": True, **ic.selling("Hek", 2, BOOKS["Hek"][2], 10, 14.0 * M, market_share.measure(), one_run=1), "total_build_cost": 14.0 * M}]
+out = what_to_invent.choose("Dodixie", character_id=ANN)
+assert out["none_here"] == ["Launcher II"] and out["rows"] == out["more"] == [] and inventing == [["Jita", "Hek"]]
+ic.scan_potential_inventions = real
+print("   with what nobody sells here among them, or named under the list")
 
 print("=" * 72)
 print("6. The page, and onto the Build Plan")
@@ -303,6 +345,15 @@ assert "plan_hub_3" not in button and "Nowhere" not in button, "nothing for a hu
 html = flat(client.post("/production/shopping_list/plan", data={**form, "plan_product": ["2:4:Launcher", "3:4:Probe"], "plan_hub_2": "Hek", "plan_hub_3": "Nowhere"}))
 assert "Added to your build plan: Launcher x4 for Hek, Probe x4." in html, "and it says so"
 assert {line["product_type_id"]: line["sell_hub"] for line in build_plan.get_plan(with_suggestions=False)} == {2: "Hek", 3: None}
+real = ic.scan_manufacturing_opportunities
+ic.scan_manufacturing_opportunities = lambda *a, **k: [elsewhere(0.5 * M), {**elsewhere(1.4 * M), "product_type_id": 1, "product_name": "Dud", "blueprint_type_id": 1001}]
+conn.execute("DELETE FROM build_plan_items")
+conn.commit()
+html = get()
+assert "It sells for 1,500,000 at Hek, and nobody is selling any at Dodixie. What 7 days would sell there earns about 29,225,000. The materials" in html
+assert '<span title="Dud.">1 that nobody sells at Dodixie, not worth taking elsewhere</span>' in html
+ic.scan_manufacturing_opportunities = real
+build_plan.add_item(2, 4, sell_hub="Hek"), build_plan.add_item(3, 4)
 print("   with the number for each, its fees, and the hub kept on the way")
 
 print("=" * 72)
@@ -344,6 +395,13 @@ real, so.repricing_at = so.repricing_at, lambda hub, *a: asked.append(hub) or 0.
 one(sell_hub="Hek")
 assert asked == ["Hek"]
 so.repricing_at = real
+gone = BOOKS["Dodixie"].pop(2)
+assert SCAN("Dodixie", character_id=ANN) == [] and SCAN("Dodixie", character_id=ANN, other_hubs=["Jita"]) == []
+r, = SCAN("Dodixie", character_id=ANN, other_hubs=["Jita", "Hek"])
+assert r["none_here"] and r["sell_price"] == 1.5 * M and r["sell_fee_rate"] == 0.10 and near(r["build_cost"], 0.5 * M) and near(r["net_margin"], 0.835 * M), r
+BOOKS["Dodixie"][2] = gone
+r, = SCAN("Dodixie", character_id=ANN, other_hubs=["Jita", "Hek"])
+assert not r["none_here"] and r["sell_price"] == 3.0 * M, "here first, when there is a price here"
 print("   the sale at the one, the materials at the other")
 
 print("=" * 72)
@@ -485,6 +543,19 @@ conn.execute("UPDATE build_economics_cache SET computed_at = 1000")
 conn.commit()
 assert build_plan.restock_suggestions()[0]["sell_hub"] == "Hek" and of()["computed_at"] == 1000, "nor does the Overview work anything out"
 assert low()["sell_hub"] is None
+gone = BOOKS["Dodixie"].pop(2)
+at("Hek", 2, 1.5 * M, 10)
+conn.execute("DELETE FROM build_economics_cache")
+conn.commit()
+r = low()
+assert r["sell_hub"] == "Hek" and near(r["economics"]["per_unit_margin"], 0.835 * M) and r["economics"]["home_price"] is None, ("nobody sells any at Dodixie", r)
+assert r["picked"]["instead"]["price"] is None and r["restock"]["suggested_quantity"] == 14
+pane = flat(client.get("/plan")).split('id="pane-low"')[1]
+assert "It sells for 1,500,000 at Hek, and nobody is selling any at Dodixie." in pane and 'title="The app has no price for it at Dodixie.' in pane
+at("Hek", 2, 0.5 * M, 10)
+r = low()
+assert r["sell_hub"] is None and not r["economics"]["priced"] and r["economics"]["reason"].endswith("at Dodixie"), ("at Hek it isn't worth it", r["economics"])
+BOOKS["Dodixie"][2] = gone
 at("Dodixie", 2, 0.4 * M, 10), at("Hek", 2, 0.4 * M, 10)
 conn.execute("DELETE FROM build_economics_cache")
 conn.commit()
@@ -530,24 +601,27 @@ assert asked == [{"price_hub": "Dodixie", "allow_live": True}], ("Price now is f
 print("   the last answer while prices are old, and never a page without the list")
 
 conn.execute("DELETE FROM build_economics_cache")
-sold(range(40, 80), 3)                  # 120 in 39 days, and then nothing
+sold(range(40, 80), 3)                  # 120 in 40 days, and then nothing
+conn.execute("INSERT INTO order_change_log (order_id, type_id, detected_at, new_price, new_volume_remain, new_issued, is_buy_order) VALUES (77, 1, ?, 5, 5, ?, 1)", (ago(95), ago(95)))
+conn.commit()
 r = low()
-assert r["ran_out"] == ago(40)[:10] and near(r["restock"]["rate"]["per_day"] * 39, 120), r["restock"]["rate"]
-assert r["restock"]["suggested_quantity"] == 22, "a week of what he sold while he had them"
+assert r["ran_out"] == ago(40)[:10] and near(r["restock"]["rate"]["per_day"] * 40, 120), r["restock"]["rate"]
+assert r["restock"]["suggested_quantity"] == 21, "a week of what he sold while he had them"
 batch = build_plan._new_batch(conn.cursor(), 2, (), HOME)
-assert [step["runs"] for step in batch["steps"]] == [22]
+assert [step["runs"] for step in batch["steps"]] == [21]
 conn.execute("INSERT OR REPLACE INTO sde_activity_times (blueprint_type_id, activity_id, seconds) VALUES (1002, 1, 3600)")
 conn.commit()
-assert round(low()["restock"]["lead_time"]["days"] * 24, 3) == 22, "and how long that takes is for as many"
+assert round(low()["restock"]["lead_time"]["days"] * 24, 3) == 21, "and how long that takes is for as many"
 pane = flat(client.get("/plan")).split('id="pane-low"')[1]
-assert f'The last one sold on {ago(40)[:10]}.">none for sale</span>' in pane and f"40 sales in 90 days, the last on {ago(40)[:10]}." in pane
-build_plan.add_item(2, 22)
+assert f'The last one sold on {ago(40)[:10]}.">none for sale</span>' in pane and f"120 in 40 sales, on the 40 days of the last 90 that you had it up for sale. The last on {ago(40)[:10]}." in pane
+build_plan.add_item(2, 21)
 line, = build_plan.get_plan()
 assert line["restock"]["rate"] == r["restock"]["rate"], "and the same once it is on the plan"
-assert f"You sold 3.1 a day while you had any for sale, until {ago(40)[:10]}, and have 0 left" in flat(client.get("/plan"))
+assert f"You sold 3.0 a day while you had any for sale, until {ago(40)[:10]}, and have 0 left" in flat(client.get("/plan"))
 conn.execute("DELETE FROM build_plan_items")
+conn.execute("DELETE FROM order_change_log WHERE order_id = 77")
 sold((35, 36, 37), 30)
-assert low()["restock"]["rate"]["per_day"] == 3.0, "one good weekend is not thirty a day"
+assert low()["restock"]["rate"]["per_day"] == 90 / 56, "nothing says when he had them up, so one good weekend is not thirty a day"
 sold(range(31, 71), 3)
 assert low()["ran_out"], "a month and a day"
 at("Dodixie", 2, 0.4 * M, 10)
@@ -613,7 +687,7 @@ stored(12.4 * 86400, 0.4 * M)
 r = low()
 assert r["economics"]["underwater"] and r["ran_out"], "twelve days on, they don't say what it would do now"
 pane = lambda: flat(client.get("/plan")).split('id="pane-low"')[1].split("</tbody>")[0]
-assert "loses 2,728,000 (" in pane() and "The prices are old, some from 12 days ago.</strong></p>" in pane() and "Dodixie prices, 12 days ago</span>" in pane(), pane()
+assert "loses 1,736,000 (" in pane() and "The prices are old, some from 12 days ago.</strong></p>" in pane() and "Dodixie prices, 12 days ago</span>" in pane(), pane()
 assert [r["product_type_id"] for r in build_plan.restock_suggestions()] == [2], "and the same on the Overview"
 stored(23 * 3600, 1.0 * M)
 assert "makes" in pane() and "The prices are old" not in pane(), "today's needn't"

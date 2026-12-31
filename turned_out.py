@@ -112,9 +112,7 @@ def _expect(cur, job, hub_name, me, hub_caches=None, sell_hub=None):
     # The job that makes a part is in what the part costs, as in the ledger.
     parts = sum(part["install_cost"] for part in found["built_parts"])
     return {
-        # sale_price weighs what is asked against what people pay TODAY,
-        # which nobody knew then: the price that went in is the one.
-        "price": (found.get("asking_price") if then else None) or found["sell_price"],
+        "price": found["sell_price"],
         # Of what it sells for, what EVE takes: repricing the order as well.
         "fee_rate": found["fee_rate"] + found["repricing"] / (units * found["sell_price"]),
         "materials": (found["material_cost"] + parts) / units,

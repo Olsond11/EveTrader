@@ -62,7 +62,32 @@ from .constants import (
 _ADJUSTED = {"file": None, "built_at": 0, "prices": None}
 
 
-def _load_adjusted_prices_cache():
+# What EVE didn't answer when it was asked, and when that was. The two figures
+# every job fee is made of are asked for from inside a page, by hundreds of rows
+# in turn. Until 2026-12-28 an EVE that was down when yesterday's had just run
+# out took all of Production with it. The last ones do until it answers: they
+# move by a few per cent in a week.
+_NO_ANSWER = {}
+ASK_AGAIN_SECONDS = 5 * 60
+
+
+def _ask_eve(what, fetch):
+    """fetch(), or None when EVE doesn't answer, or didn't ASK_AGAIN_SECONDS ago."""
+    if time.time() - _NO_ANSWER.get(what, 0) < ASK_AGAIN_SECONDS:
+        return None
+    try:
+        found = fetch()
+        if not found:
+            raise ValueError("it gave an empty list")       # a day of those would be a day without fees
+    except (requests.RequestException, ValueError) as exc:
+        _NO_ANSWER[what] = time.time()
+        print(f"EVE didn't answer about the {what}, so the last ones are used: {exc}")
+        return None
+    _NO_ANSWER.pop(what, None)
+    return found
+
+
+def _load_adjusted_prices_cache(any_age=False):
     path = _ic.MARKET_PRICES_CACHE_PATH
     try:
         stat = os.stat(path)
@@ -74,7 +99,7 @@ def _load_adjusted_prices_cache():
                              prices={int(k): v for k, v in cached["adjusted_price_by_type_id"].items()})
     except (json.JSONDecodeError, OSError):
         return None
-    if time.time() - _ADJUSTED["built_at"] > MARKET_PRICES_CACHE_TTL_SECONDS:
+    if not any_age and time.time() - _ADJUSTED["built_at"] > MARKET_PRICES_CACHE_TTL_SECONDS:
         return None
     return _ADJUSTED["prices"]
 
@@ -85,6 +110,9 @@ def _save_adjusted_prices_cache(adjusted_price_by_type_id):
             "built_at": time.time(),
             "adjusted_price_by_type_id": adjusted_price_by_type_id,
         }, f)
+    # On Windows two files written in the same hundredth of a second have the
+    # same time, and this one can be the size of the last.
+    _ADJUSTED["file"] = None
 
 
 def get_adjusted_prices(force_refresh=False):
@@ -92,14 +120,17 @@ def get_adjusted_prices(force_refresh=False):
     {type_id: adjusted_price} for every tradeable item, refreshed at most
     once every MARKET_PRICES_CACHE_TTL_SECONDS. adjusted_price (NOT live
     market price) is what CCP's own job-cost formula uses for EIV -- see
-    module docstring.
+    module docstring. The last ones there were when EVE doesn't answer, and
+    none at all when there weren't any: then no job fee is known.
     """
     if not force_refresh:
         cached = _load_adjusted_prices_cache()
         if cached is not None:
             return cached
 
-    rows = esi_client.fetch_market_prices()
+    rows = _ask_eve("adjusted prices", esi_client.fetch_market_prices)
+    if rows is None:
+        return _load_adjusted_prices_cache(any_age=True) or {}
     adjusted_price_by_type_id = {
         r["type_id"]: r["adjusted_price"] for r in rows if r.get("adjusted_price") is not None
     }
@@ -132,6 +163,9 @@ def sync_industry_cost_indices():
         for ci in entry.get("cost_indices", []):
             rows_to_insert.append((system_id, ci["activity"], ci["cost_index"], fetched_at))
 
+    if not rows_to_insert:
+        conn.close()
+        return 0                        # keep the ones there are
     cur.execute("DELETE FROM industry_cost_indices")
     cur.executemany(
         "INSERT INTO industry_cost_indices (system_id, activity_name, cost_index, fetched_at) VALUES (?, ?, ?, ?)",
@@ -145,11 +179,10 @@ def sync_industry_cost_indices():
 def get_cost_index(system_id, activity_name="manufacturing", max_age_seconds=COST_INDEX_MAX_AGE_SECONDS):
     """
     Cached cost_index for one system+activity, auto-refreshing the WHOLE
-    table first if what's cached (for this system) is missing or older
-    than max_age_seconds. Returns None if the system genuinely has no
-    cost index on record for this activity even after a refresh -- a
-    real, valid answer (not every system supports every activity), not a
-    failure.
+    table first if it is older than max_age_seconds. When EVE doesn't
+    answer, the old one does. Returns None if the system has no cost index
+    on record for this activity -- a real, valid answer (not every system
+    supports every activity), not a failure.
     """
     conn = get_connection()
     cur = conn.cursor()
@@ -158,12 +191,15 @@ def get_cost_index(system_id, activity_name="manufacturing", max_age_seconds=COS
         (system_id, activity_name),
     )
     row = cur.fetchone()
+    # The table comes in one go. A system that isn't in a fresh one isn't in
+    # the next one either, and asking for each of its rows was a megabyte each.
+    fetched_at = row[1] if row else cur.execute("SELECT MAX(fetched_at) FROM industry_cost_indices").fetchone()[0]
     conn.close()
 
-    if row is not None and (time.time() - row[1]) <= max_age_seconds:
-        return row[0]
+    if fetched_at is not None and time.time() - fetched_at <= max_age_seconds:
+        return row[0] if row else None
 
-    sync_industry_cost_indices()
+    _ask_eve("cost indices", _ic.sync_industry_cost_indices)
 
     conn = get_connection()
     cur = conn.cursor()
@@ -210,13 +246,16 @@ def sale_price(sell_orders, hub_name, type_id):
     The lowest sell order at the hub's own station, unless people have lately
     been paying a good deal less than that: see market_history.price_to_expect.
     `asking` is then that lowest order, for the page to say so, and otherwise
-    None. (None, None) when nobody is selling any.
+    None. (None, None) when nobody is selling any. An order out of as_orders has
+    what people did pay, and there is nothing to weigh it against.
 
     EVERY PAGE THAT PRICES SOMETHING TO SELL AFTER BUILDING IT ASKS HERE.
     Buying is another matter: what a material costs is what they ask for it.
     """
     orders = _sell_orders_at_hub_station(sell_orders or [], hub_name)
     lowest = min((o["price"] for o in orders), default=None)
+    if any(o.get("paid") for o in orders):
+        return lowest, None
     return market_history.price_to_expect(
         market_universe.HUBS.get(hub_name), type_id, lowest)
 
@@ -644,7 +683,7 @@ def as_orders(prices, hub_name):
     """{type_id: price} in the shape the market is kept in, one endless order of each, for the days that aren't today."""
     station = market_universe.HUB_STATIONS.get(hub_name)
     return {hub_name: {type_id: {"liquid": True, "buy": [], "sell": [
-        {"price": price, "volume_remain": 10 ** 12, "location_id": station}]}
+        {"price": price, "volume_remain": 10 ** 12, "location_id": station, "paid": True}]}
         for type_id, price in prices.items()}}
 
 

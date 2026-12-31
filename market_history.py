@@ -207,16 +207,50 @@ def price_to_expect(region_id, type_id, asking):
 # traded in there, and how far above it counts as unusually high.
 NORMAL_PRICE_DAYS = 90
 NORMAL_PRICE_NEEDS = 15
+# What nobody has looked up for longer than this says nothing about now.
+NORMAL_PRICE_KEEPS = 45 * 24 * 60 * 60
 UNUSUALLY_HIGH = 1.30
 
 
-def normal_price(region_id, type_id):
+def out_of_date(region_id, type_id):
+    """Whether what is stored of it is too old to say what is normal."""
+    _rows, asked_at = _known(region_id, type_id)
+    return asked_at is not None and time.time() - asked_at > NORMAL_PRICE_KEEPS
+
+
+def normal_price(region_id, type_id, days=NORMAL_PRICE_DAYS, at_least=NORMAL_PRICE_NEEDS):
     """
     The middle one of the daily highs of the last three months: usual_price over
-    a longer time. None when it hardly traded in them.
+    a longer time. None when it hardly traded in them, or when they are over:
+    the Armor Plates in a rig were 25,000 when they were last looked up, in
+    October 2026, and 44,000 in December.
     """
-    highs = [row["highest"] for row in peek_history(region_id, type_id, days=NORMAL_PRICE_DAYS) or [] if row.get("highest")]
-    return statistics.median(highs) if len(highs) >= NORMAL_PRICE_NEEDS else None
+    if out_of_date(region_id, type_id):
+        return None
+    highs = [row["highest"] for row in peek_history(region_id, type_id, days=days) or [] if row.get("highest")]
+    return statistics.median(highs) if len(highs) >= at_least else None
+
+
+# A day counts for no more than this many ordinary ones.
+BULK_DAY = 4
+
+
+def steady_volume(region_id, type_id):
+    """
+    How many sell in a day over the last three months, a day of bulk sales
+    counting for BULK_DAY of the middle one of the days it traded on. None when
+    none did, or nobody has looked.
+
+    113,312 Tungsten Carbide Armor Plates went at Dodixie on 13 December 2026,
+    and 1,170 on an ordinary day. The next buyer of a hundred thousand is no
+    reason to get a blueprint.
+    """
+    volumes = [row.get("volume") or 0 for row in peek_history(region_id, type_id, days=NORMAL_PRICE_DAYS) or []]
+    traded = [volume for volume in volumes if volume]
+    if not traded:
+        return None
+    most = BULK_DAY * statistics.median(traded)
+    return sum(min(volume, most) for volume in volumes) / NORMAL_PRICE_DAYS
 
 
 def normal_price_if_high(region_id, type_id, price):
@@ -253,12 +287,16 @@ def peek_history(region_id, type_id, days=365):
     volume is a perfectly good basis for "is this item worth carrying",
     and refusing it would put us straight back to fetching.
     """
-    # A list asks for each item three times over: what it sells for, how much
-    # of it sells, and what is normal.
-    rows, synced = remembered(("history", region_id, type_id), lambda: _stored(region_id, type_id))
+    rows, synced = _known(region_id, type_id)
     if not rows and synced is None:
         return None
     return _last_days(rows, days, synced)
+
+
+def _known(region_id, type_id):
+    """_stored, once a page: a list asks for each item three times over, what it
+    sells for, how much of it sells, and what is normal."""
+    return remembered(("history", region_id, type_id), lambda: _stored(region_id, type_id))
 
 
 def _stored(region_id, type_id):

@@ -276,6 +276,40 @@ assert suggestions["Widget"]["restock"]["suggested_quantity"] == expected_quanti
 print(f"   sold out, the Widget appears: build "
       f"{suggestions['Widget']['restock']['suggested_quantity']}")
 
+# A copy runs out. He was told to build 31 of a thing whose one copy he had used
+# up two months before (2026-12-28).
+def with_blueprint(sql, *params):
+    """(how many it says to build, why it isn't on the list) with that done to his blueprint for the Widget."""
+    conn = db.get_connection()
+    before = conn.execute("SELECT * FROM character_blueprints").fetchall()
+    conn.execute(sql, params)
+    conn.commit()
+    scope = build_plan.restock_scope()
+    conn.execute("DELETE FROM character_blueprints")
+    conn.executemany(f"INSERT INTO character_blueprints VALUES ({','.join('?' * len(before[0]))})", before)
+    conn.commit()
+    conn.close()
+    return ([s["restock"]["suggested_quantity"] for s in scope["suggestions"]],
+            [(h["reason"], h["detail"]) for h in scope["held_out"] if h["name"] == "Widget"])
+
+
+assert with_blueprint("UPDATE character_blueprints SET quantity = -2, runs = 5") == ([5], []), "no more than the copy has runs for"
+assert with_blueprint("UPDATE character_blueprints SET quantity = -2, runs = 500") == ([expected_quantity], [])
+assert with_blueprint("UPDATE character_blueprints SET quantity = -2, runs = -1") == ([expected_quantity], []), "one that never runs out"
+assert with_blueprint("DELETE FROM character_blueprints") == ([], [
+    ("no_blueprint", "0.0 days of stock left, but you have no blueprint for it any more")]), with_blueprint("DELETE FROM character_blueprints")
+conn = db.get_connection()
+runs = lambda type_id: build_plan._runs_there_are(conn.cursor(), type_id)
+assert runs(T2_ITEM) is None, "he has what it is invented from"
+conn.execute("DELETE FROM character_blueprints")
+assert runs(T2_ITEM) == 0
+conn.execute("INSERT INTO character_blueprints (item_id, character_id, type_id, location_id, quantity, material_efficiency, time_efficiency, runs) "
+             "VALUES (9002, ?, ?, ?, -2, 2, 4, 7)", (CHAR, T2_BP, AUFAY))
+assert runs(T2_ITEM) == 7, "the copies he invented before the other one went"
+conn.rollback()
+conn.close()
+print("   and no more than his copies have runs for, or it says he has none")
+
 # ...and once it's planned, it belongs to the plan, not the suggestions.
 build_plan.add_item(T1_ITEM, expected_quantity)
 suggestions = {s["name"]: s for s in build_plan.restock_suggestions()}
@@ -285,6 +319,87 @@ assert "Widget" not in suggestions, (
 planned = {i["name"]: i for i in build_plan.get_plan()}
 assert planned["Widget"]["restock"]["should_start"], planned["Widget"]["restock"]
 print("   added to the plan, it leaves the suggestions and the plan row says start now")
+
+print("=" * 72)
+print("6. Only the days he had it up for sale")
+print("=" * 72)
+# The maintainer, 2026-12-28: "days to sell should only count days it was actually listed
+# to sell." 199 of a thing went in 12 days, and it said 6.6 a day.
+conn = db.get_connection()
+cur = conn.cursor()
+utc = datetime.timezone.utc
+noon = datetime.datetime.now(utc).replace(hour=12, minute=0, second=0, microsecond=0)
+back = lambda days: noon - datetime.timedelta(days=days)
+THING = 900
+conn.execute("INSERT INTO items (type_id, name) VALUES (?, 'Thing')", (THING,))
+conn.execute("DELETE FROM order_change_log")
+conn.commit()
+orders = iter(range(1000, 2000))
+tickets = iter(range(500000, 600000))
+
+
+def up(began, ended, units, sold=None, type_id=THING, is_buy=0, price=100.0):
+    """An order that was up from `began` to `ended` days ago, None for still up, and sold that many of its units at the end."""
+    order_id, sold = next(orders), units if sold is None else sold
+    conn.execute("INSERT INTO order_change_log (order_id, type_id, detected_at, new_price, new_volume_remain, new_issued, is_buy_order, region_id, gone_at) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, 10000032, ?)",
+                 (order_id, type_id, back(began).isoformat(), price, units, back(began).isoformat(), is_buy, None if ended is None else back(ended).isoformat()))
+    if ended is None:
+        conn.execute("INSERT INTO character_orders (order_id, type_id, is_buy_order, price, location_id, region_id, volume_remain, issued) "
+                     "VALUES (?, ?, ?, ?, 60011866, 10000032, ?, ?)", (order_id, type_id, is_buy, price, units - sold, back(began).isoformat()))
+    if sold:
+        sell(ended or 0.01, sold, type_id, price)
+    conn.commit()
+
+
+def sell(days_ago, units, type_id=THING, price=100.0):
+    conn.execute("INSERT INTO transactions (transaction_id, date, type_id, quantity, unit_price, is_buy, location_id) VALUES (?, ?, ?, ?, ?, 0, 60011866)",
+                 (next(tickets), back(days_ago).strftime("%Y-%m-%dT%H:%M:%SZ"), type_id, units, price))
+    conn.commit()
+
+
+def afresh():
+    for table in ("order_change_log", "character_orders", "transactions"):
+        conn.execute(f"DELETE FROM {table} WHERE type_id = ?", (THING,))
+    conn.commit()
+
+
+up(95, 94, 5, type_id=T1_ITEM)                          # so its record goes back that far
+how = lambda: restock.how_fast(cur, THING)
+up(28, 25, 60), up(14, 9, 100, price=101.0), sell(26, 10)
+rate = how()
+assert (rate["days_for_sale"], rate["units"], rate["window_days"]) == (4 + 6, 170, 30) and rate["per_day"] == 17.0, rate
+up(12, 8, 30, price=102.0)
+assert how()["days_for_sale"] == 11, ("two at once are one day, and only the last of them is more", how())
+up(20, 5, 40, 0, is_buy=1, price=50.0)
+assert how()["days_for_sale"] == 11, "wanting to buy it is not having it for sale"
+sell(3, 8), sell(3.1, 2)
+assert how()["days_for_sale"] == 12 and how()["per_day"] == 210 / 12, "one that came and went between two refreshes was up that day"
+up(1, None, 50, 0, price=103.0)
+assert how()["days_for_sale"] == 14, "one that hasn't sold a thing was up all the same, until today"
+up(60, 29.5, 10, 0, price=104.0)
+assert how()["days_for_sale"] == 14 + 2, ("of what was before the window only the end counts", how())
+print("   not the ones he had none, and overlapping orders once")
+afresh()
+up(70, 50, 30), up(49, 48, 10, price=101.0)
+rate = how()
+assert rate["window_days"] == 90 and rate["days_for_sale"] == 21 + 2 and rate["none_for_sale"] is None, ("two sales are no rate", rate)
+sell(45, 6)
+rate = how()
+assert rate["days_for_sale"] == 24 and rate["per_day"] == 46 / 24 and rate["none_for_sale"] == back(45).date().isoformat(), rate
+afresh()
+up(29, None, 100, 0), sell(20, 30), sell(10, 30), sell(2, 30)
+assert how()["days_for_sale"] == 30 and how()["per_day"] == 3.0, "always up is the plain 30 days"
+conn.execute("DELETE FROM order_change_log")
+conn.commit()
+assert how()["days_for_sale"] == 30, "no record of any order: every day counts, as it used to"
+conn.execute("DELETE FROM character_orders WHERE type_id = ?", (THING,))
+conn.commit()
+assert how()["days_for_sale"] == 29, ("up to the last sale, when he has none up now", how())
+cover = restock.restock_status(cur, THING, (), in_flight=60)
+assert cover["days_of_cover"] == 60 / (90 / 29), "and what he has lasts as long as that says"
+conn.close()
+print("   over 90 days too, and all of them where there is no telling")
 
 print()
 print("ALL CASES PASSED")

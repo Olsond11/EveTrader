@@ -6,13 +6,18 @@
    the margins were off the right-hand edge of the screen.
 #}
 {% from "_macros.html" import info, rates_from with context %}
-{% from "_production_macros.html" import blueprints_select, earns_a_day, earns_a_day_title, high_price_tag, hub_select, overpriced_tag, pays_back, prices_from, prices_needed, shopping_list_pane, short_tag, sold_per_day, parts_tag, parts_rule, to_get_title with context %}
+{% from "_production_macros.html" import blueprints_select, earns_a_day, earns_a_day_title, high_price_tag, hub_select, overpriced_tag, pays_back, prices_from, prices_needed, shopping_list_pane, short_tag, sold_per_day, parts_tag, parts_rule, tech_select, to_get_title, today_tag with context %}
 
 {# Where the blueprint is, only when that tells the rows apart. #}
 {% set many_places = (opportunities or []) | rejectattr("to_get") | map(attribute="location_names_display") | unique | list | length > 1 %}
 {# Blueprints he doesn't have, among his own or by themselves. #}
 {% set others = blueprints_shown | default("mine") != "mine" %}
 {% set only_others = blueprints_shown | default("mine") == "others" %}
+{# What the choice of tech hides, in words. #}
+{% set out = left_out | default({}) %}
+{% set hidden -%}
+{% if out.mine or out.tech %}{{ "Tech 2 is" if blueprints_tech == "not2" else "What isn't Tech 2 is" }} hidden: {% if out.mine %}{{ "{:,}".format(out.mine) }} of yours{% endif %}{{ " and " if out.mine and out.tech }}{% if out.tech %}{{ "{:,}".format(out.tech) }} you have no blueprint for{% endif %}.{% endif %}
+{%- endset %}
 {% set columns = 11 + (1 if many_places else 0) + (1 if others else 0) - (3 if only_others else 0) %}
 {% if shopping_list %}{{ shopping_list_pane(shopping_list, "build") }}{% endif %}
 
@@ -36,6 +41,7 @@
                 </select>
             </label>
             {{ blueprints_select(blueprints_shown | default("mine")) }}
+            {{ tech_select(blueprints_tech | default("any")) }}
             {{ hub_select(hub_names, selected_hub) }}
         </form>
         <input type="search" class="find" id="find-item" placeholder="Find an item" aria-label="Find an item in this list">
@@ -43,13 +49,18 @@
         {% if not cache_cold %}<span class="push">{{ prices_from(selected_hub, hub_cache_status) }}</span>{% endif %}
         {% call info("Opportunities") %}
 Every blueprint you own, ranked by what one run of it would earn at {{ selected_hub }}. Next to Show you can pick
-        <strong>All blueprints</strong>, to have the ones you don't have too, or <strong>Not mine</strong>, for only those.
+        <strong>All blueprints</strong>, to have the ones you don't have too, or <strong>Not mine</strong>, for only those. Next to that you can
+        leave Tech 2 out, or have only that. Both stay as you set them, and Manufacture's list goes by them too.
         {% if others %}
         <br><br>
-        <strong>One you don't have</strong> is shown when it would make money and somebody is selling it in the region of a trade hub. It counts as an
-        original researched to ME 10; a new one isn't, and makes less until then. The materials are at today's prices, also what you have
+        <strong>One you don't have</strong> is shown when it usually makes money and somebody is selling it in the region of a trade hub. It counts as an
+        original researched to ME 10; a new one isn't, and makes less until then. The materials count at what they sell for, also what you have
         already. A Tech 2 item has no original to buy: the price is that of the Tech 1 blueprint you'd invent it from, and the build cost
         has the invention in it. What you could invent already is on Potential inventions.
+        <br><br>
+        Its figures go by <strong>the last three months</strong> and not by today, so that one dear day can't put a bad blueprint on top. Every price is the
+        middle one of those three months, or of the last month when that leaves you less. A day of bulk sales counts for no more than
+        {{ bulk_day }} ordinary ones. Point at a margin to see what it would be today. The blueprints you have go by today's prices.
         <br><br>
         <strong>Paid back in</strong> is how long until the blueprint and its research have earned their price, at what sells in a day and is usually
         yours, or at what one job at a time can make if that is less. It doesn't count how long the research takes.
@@ -65,11 +76,13 @@ Every blueprint you own, ranked by what one run of it would earn at {{ selected_
         for 30% or more above its normal price of the last three months. Nothing is counted differently for that.
         <br><br>
         <strong>What sells comes first.</strong> Rows are grouped by whether the item sells at all, and ranked inside each
-        group. Slow items are never hidden, they are lower down.
+        group. Slow items are never hidden, they are lower down.{% if others %} One you don't have that sold on fewer than {{ normal_price_needs }} days of the last three
+        months is under <strong>Hardly sells</strong>. There is no saying what that usually brings, so it goes by today's prices.{% endif %}
         <br><br>
         <strong>ISK/day</strong> is what an item would earn you in a day if you always had it up for sale: the margin on one,
         times the part of the day's sales your own orders usually get. Rank by it to see a thin margin that sells all day above
-        a 300% one that sells twice a month. It is what the market would take, not how many you have the job slots to build.
+        a 300% one that sells twice a month. It is what the market would take, not how many you have the job slots to build.{% if others %}
+        For an original you don't have it is no more than one of it can make.{% endif %}
         <br><br>
         <strong>Build cost</strong> is the materials at what you paid for them, or at today's price for what you'd have to buy,
         plus the job's install cost. A blueprint you invented also carries its share of what inventing it costs.
@@ -110,10 +123,10 @@ Every blueprint you own, ranked by what one run of it would earn at {{ selected_
                         <th title="How many runs to put on the shopping list. The figures on the row follow it.">Runs</th>
                         {% endif %}
                         <th title="Materials and install cost for that many runs.">Build cost</th>
-                        <th class="spare{{ " mixed" if others and not only_others }}" title="The lowest sell order at {{ selected_hub }}, for one unit, or what people have really been paying if that is a good deal less.">Sells for</th>
+                        <th class="spare{{ " mixed" if others and not only_others }}" title="{% if not only_others %}The lowest sell order at {{ selected_hub }}, for one unit, or what people have really been paying if that is a good deal less.{% endif %}{% if others and not only_others %} For one you don't have, {% endif %}{% if others %}{{ "W" if only_others else "w" }}hat it usually sold for in the last three months.{% endif %}">Sells for</th>
                         <th title="What you keep after fees and repricing, for everything those runs make.">Margin</th>
                         <th class="low">%</th>
-                        <th title="How many sell in a day across this hub's region, over the last 30 days. Not a promise you would get all of them.">Sold/day</th>
+                        <th title="How many sell in a day across this hub's region, over the last {% if only_others %}three months{% else %}30 days{% endif %}.{% if others and not only_others %} For one you don't have, over the last three months.{% endif %} Not a promise you would get all of them.">Sold/day</th>
                         <th title="What it would earn you in a day if you always had it up for sale: the margin on one, times how many of the day's sales are usually yours.">ISK/day</th>
                         {% if others %}<th title="How long until the blueprint and its research have earned their price.">Paid back in</th>{% endif %}
                     </tr>
@@ -139,6 +152,8 @@ Every blueprint you own, ranked by what one run of it would earn at {{ selected_
                         {% set how_many = band_rows | length if band_rows | length == band_total else band_rows | length ~ " of " ~ band_total %}
                         {% if band == "sells" %}
                         <strong>Sells <small>{{ how_many }}</small></strong> sold in this hub's region in the last 30 days
+                        {% elif band == "hardly sells" %}
+                        <strong>Hardly sells <small>{{ how_many }}</small></strong> sold on fewer than {{ normal_price_needs }} days of the last three months, so these go by today's prices
                         {% elif band == "not checked" %}
                         <strong>Not checked <small>{{ how_many }}</small></strong> nobody has looked up whether these sell, so they are not ruled out
                         {# formaction, not a form of its own: this sits inside the shopping
@@ -173,7 +188,7 @@ Every blueprint you own, ranked by what one run of it would earn at {{ selected_
                         {# Owned but busy. The row stays, because the opportunity is real,
                            but it can't claim to be startable right now. #}
                         {%- if o.in_use_copies %} <span class="tag" title="A blueprint in a job is locked until that job is delivered{% if o.in_use_until %}: first free {{ o.in_use_until[:16] | replace("T", " ") }}{% endif %}.">{{ "in a job" if o.all_copies_in_use else o.in_use_copies ~ " in a job" }}</span>{% endif %}
-                        {%- if o.thin_order_book %} <span class="tag" title="Fewer than 2 orders, or under 500k ISK of them, on the better side of the market here. The price could be anybody's guess.">thin book</span>{% endif %}{{ overpriced_tag(o.asking_price, o.sell_price, selected_hub) }}{{ high_price_tag(o, o.sell_price, "a run") }}{% if not o.to_get %}{{ parts_tag(o, selected_hub) }}{% endif %}{{ short_tag(o, selected_hub) }}</div></td>
+                        {%- if o.thin_order_book %} <span class="tag" title="Fewer than 2 orders, or under 500k ISK of them, on the better side of the market here. The price could be anybody's guess.">thin book</span>{% endif %}{{ overpriced_tag(o.asking_price, o.sell_price, selected_hub) }}{{ high_price_tag(o, o.sell_price, "a run") }}{{ today_tag(o) }}{% if not o.to_get %}{{ parts_tag(o, selected_hub) }}{% endif %}{{ short_tag(o, selected_hub) }}</div></td>
                     {% if o.to_get %}
                     <td class="txt"><button type="button" class="action-btn" title="{{ to_get_title(o.to_get) }}" onclick="openInGame({{ o.to_get.type_id }}, this)">{{ "T1 " if o.to_get.invents }}{{ o.to_get.price.price | price }}</button>{% if o.to_get.price.hub != selected_hub %} <span class="muted">{{ o.to_get.price.hub }}</span>{% endif %}</td>
                     {% if many_places %}<td class="where spare"></td>{% endif %}
@@ -192,8 +207,8 @@ Every blueprint you own, ranked by what one run of it would earn at {{ selected_
                     {% endif %}
                     <td class="cell-build-cost"{% if o.is_invented %} title="{{ o.invention_cost | price }} of each run is its share of inventing the blueprint."{% endif %}><span class="value">{{ o.build_cost | price }}</span></td>
                     <td class="cell-sell-price spare{{ " mixed" if others and not only_others }}">{{ o.sell_price | price }}</td>
-                    <td class="cell-margin" title="{{ o.margin | price }} before fees"><span class="value {{ 'good' if o.net_margin >= 0 else 'bad' }}">{{ o.net_margin | price }}</span></td>
-                    <td class="cell-margin-pct low" title="{{ "{:+.1f}".format(o.margin_pct) }}% before fees"><span class="value {{ 'good' if o.net_margin_pct >= 0 else 'bad' }}">{{ "{:+.1f}".format(o.net_margin_pct) }}%</span></td>
+                    <td class="cell-margin" title="{{ o.margin | price }} before fees{% if o.today %}. After fees at today's prices: {{ o.today.net_margin | price }}{% endif %}"><span class="value {{ 'good' if o.net_margin >= 0 else 'bad' }}">{{ o.net_margin | price }}</span></td>
+                    <td class="cell-margin-pct low" title="{{ "{:+.1f}".format(o.margin_pct) }}% before fees{% if o.today %}. After fees at today's prices: {{ "{:+.1f}".format(o.today.net_margin_pct) }}%{% endif %}"><span class="value {{ 'good' if o.net_margin_pct >= 0 else 'bad' }}">{{ "{:+.1f}".format(o.net_margin_pct) }}%</span></td>
                     <td>{{ sold_per_day(o) }}</td>
                     <td title="{{ earns_a_day_title(o) }}">{{ earns_a_day(o) }}</td>
                     {% if others %}<td>{% if o.to_get %}{{ pays_back(o, "short") }}{% endif %}</td>{% endif %}
@@ -204,9 +219,9 @@ Every blueprint you own, ranked by what one run of it would earn at {{ selected_
                 </tbody>
             </table>
         </div>
-        {% if others_left_out %}{% set out = others_left_out %}
-        <p class="left-out">Not shown, of what you have no blueprint for: {{ "{:,}".format(out.loses) }} you would lose money on; {{ "{:,}".format(out.not_sold) }} <span title="Not in the regions of the trade hubs. Most of these come from LP stores, contracts or loot. The LP store tab ranks what a store has.">whose blueprint isn't for sale</span>
-            {%- if out.no_price %}; {{ "{:,}".format(out.no_price) }} with a material that has no price{% endif %}.</p>
+        {% if hidden or others %}
+        <p class="left-out">{{ hidden }}{% if others %} What you have no blueprint for goes by the prices of the last three months, not today's. Not shown of that: {{ "{:,}".format(out.loses) }} you would usually lose money on; {{ "{:,}".format(out.not_sold) }} <span title="Not in the regions of the trade hubs. Most of these come from LP stores, contracts or loot. The LP store tab ranks what a store has.">whose blueprint isn't for sale</span>
+            {%- if out.no_price %}; {{ "{:,}".format(out.no_price) }} with a material that has no price{% endif %}.{% endif %}</p>
         {% endif %}
         {% if not only_others %}
         <div class="bar actions">
@@ -236,7 +251,8 @@ Every blueprint you own, ranked by what one run of it would earn at {{ selected_
     </form>
     {% else %}
     <div class="empty">
-        <p><strong>{% if only_others %}Nothing you don't have a blueprint for would make money at {{ selected_hub }} right now.{% else %}None of your blueprints can be priced at {{ selected_hub }} right now.{% endif %}</strong></p>
+        <p><strong>{% if hidden %}Nothing here at {{ selected_hub }} with &ldquo;{{ "No Tech 2" if blueprints_tech == "not2" else "Only Tech 2" }}&rdquo; picked.{% elif only_others %}Nothing you don't have a blueprint for usually makes money at {{ selected_hub }}.{% else %}None of your blueprints can be priced at {{ selected_hub }} right now.{% endif %}</strong></p>
+        {% if hidden %}<p>{{ hidden }}</p>{% endif %}
         <p>One is left out when nobody is selling the item at this hub, or when one of its materials has no price. Slow sellers are
             never left out. Try another hub above.</p>
     </div>

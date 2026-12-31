@@ -91,7 +91,8 @@ Each of these has produced a wrong answer more than once.
   week of stock), on My Orders and on Station Trading.
 - **"Price is high"** (`market_history.normal_price_if_high`): today's price is
   30% or more above the middle of the last three months. A warning, with what
-  the normal price would make of it. Nothing is counted differently.
+  the normal price would make of it. Nothing is counted differently. What nobody
+  has looked up for 45 days has no normal price (`out_of_date`).
 - **How long something takes to sell** (`market_share.days_to_sell`): the
   region's daily volume x the share of it his own orders get, and a few hours
   for the first buyer. The share is the middle one of his orders of the last
@@ -105,6 +106,8 @@ Each of these has produced a wrong answer more than once.
   orders have come down while they were up (`where_to_sell.WAITING_COSTS`).
 - **"Sells / not checked / no recorded sales"** (`standing_orders.sellability`)
   is about recorded sales in the region in 30 days, not about the order book.
+  "Hardly sells" is only for a blueprint he doesn't have: sold on fewer than 15
+  days of the last 90, so nobody can say what it usually brings.
 
 ## Page by page
 
@@ -127,11 +130,12 @@ Each of these has produced a wrong answer more than once.
 | Production, What to start, Parts | What his own builds use that he could make himself: components, R.A.M.s, T1 items. For as many weeks as he picks, at the rate his jobs of the last 90 days used them, less what he has that the Build Plan doesn't need, when building saves 10% on buying (a price far above normal counts for two thirds of the rise). Names the one skill a character is short of. | `parts_to_make.choose` |
 | Production, What to start, Parts, Blueprints to buy | For the parts he uses and has no blueprint for: what one at ME 10 would save him a month, at the normal prices of three months and at this week's, for the part and its materials alike. "Worth it" saves 10% at both and is paid back in 90 days. The price is the cheapest original in the hubs' regions; EVE's own stations sell most. | `parts_to_make.blueprints_to_buy` |
 | Production, Opportunities | Every blueprint he has, at ONE run, ranked by what sells first. | `scan_manufacturing_opportunities`, `cost_build_from_type` |
-| Production, Opportunities and Manufacture, "All blueprints" or "Not mine" | The ones nobody of his has an original of, when they would make money and an original is for sale in a hub's region. As researched to ME 10, materials at today's prices whatever he holds. A Tech 2 item is invented: its price is the Tech 1 original's, and what he can invent already is left to Potential inventions. "Paid back in" is the price and the research over what it earns in a day: what sells and is usually his, or one job at a time if that is less, at the normal price when today's is high. Manufacture has every blueprint there is, at any ME. | `blueprints_to_get.py` |
+| Production, Opportunities and Manufacture, "All blueprints" or "Not mine" | The ones nobody of his has an original of, when they usually make money and an original is for sale in a hub's region. BY THREE MONTHS OF PRICES and not today's, for the item and for all it is made of: the middle one of them, or of the last month when that leaves him less (`_usual_rows`: the same scan as for his own, at those prices). How many sell in a day is over the three months too, a bulk day for no more than four ordinary ones. What hardly trades goes by today's. The tag "loses today" and the tip on the margin have today's; Manufacture works the job out at today's, with "Usual margin" beside it. As researched to ME 10, materials at what they sell for whatever he holds. A Tech 2 item is invented: its price is the Tech 1 original's, and what he can invent already is left to Potential inventions. "Paid back in" is the price and the research over what it earns in a day: what sells and is usually his, or one job at a time if that is less. ISK/day is held to one job too, for an original. Manufacture has every blueprint there is, at any ME. "No Tech 2" and "Only Tech 2" beside it go for his own rows too, and the page says how many they hide. Tech 2 means invented from a blueprint: Tech 3 and the components aren't. | `blueprints_to_get.py`, `of_that_tech` |
 | Production, Potential inventions | Every original he could invent from: one success, ALL its runs built. What he ticks goes on a shopping list, which says which decryptor is for which job, or on the Build Plan with it, for as much as that many attempts can be expected to give. | `scan_potential_inventions`, `cost_build_from_type` |
 | Production, Buildable now | What he can start with no shopping. | `get_buildable_now` |
+| Production, My blueprints | Every blueprint of ALL his characters and the corporation: ME, TE, where, what it is in and what comes out of that, runs left on copies. "To do, not in a job" has what he could research now, the one his building jobs of the last 90 days spent the most time on first. Named at the bottom: those too new for the app's list of what blueprints make, which no other page has. No prices. | `my_blueprints.listing` |
 | Production, Manufacture / ME / TE / Invention | One job, worked out in full. | `get_build_vs_buy`, `get_research_job`, `get_invention_job` |
-| Build Plan, Running low | Of his top earners that he builds and hasn't planned: what would run out before a batch is ready, and what he has none of for sale (sold in the last 90 days, not in the last 30), at the rate it went while he had it, if it would pay now. Each for the hub it earns the most at, picked as What to start does it, with the price at the hub he prices at (`home_price`) beside it; how many is what HE sells in his days of stock, or fewer if fewer go there. | `build_plan.restock_scope`, `_at_their_best_hub`, `restock.how_fast` |
+| Build Plan, Running low | Of his top earners that he builds and hasn't planned: what would run out before a batch is ready, and what he has none of for sale (sold in the last 90 days, not in the last 30), if it would pay now. How many he sells a day counts ONLY THE DAYS HE HAD IT UP FOR SALE (`restock.days_for_sale`), out of the last 30, or 90 when it sold fewer than three times; so do the days left on every plan line. No more than his copies have runs for, and nothing he has no blueprint for any more. Each for the hub it earns the most at, picked as What to start does it, with the price at the hub he prices at (`home_price`) beside it; how many is what HE sells in his days of stock, or fewer if fewer go there. | `build_plan.restock_scope`, `_at_their_best_hub`, `restock.how_fast` |
 | Build Plan, how long it takes | From starting the first job to collecting the last, at each job's own time for who would run it. Copying, inventing and the item go one after the other; a Tech 1 part he builds goes beside the first two, and the last job waits for both. Running low counts it the same way for a batch that would last his days of stock. | `restock.lead_time_days`, `build_plan._new_batch` |
 | Shopping list | What to buy for the ticked builds. "Build parts that save 10%" swaps a part for its ingredients when he has the blueprint at that station. | `get_shopping_list`, `substitution.py` |
 | Production, Material buying | Which materials a buy order would save most on. | `material_buying.py` |
@@ -186,7 +190,12 @@ inventions when a unit sold earns at least a tenth more with it:
 `decryptors.best_guess` picks, the scan prices it in full. The row then has
 its chance, runs and ME. It goes to the shopping list and onto the Build Plan
 line (`build_plan_items.decryptor`), whose attempts, materials and profit are
-with it. Off under Production's Options.
+with it. Off under Production's Options. A line he adds himself, from Running
+low, the Add box or a shopping list, gets the best one too
+(`build_plan.pick_decryptors`, `build_economics.best_decryptor`: the same rules,
+at prices of the last hour). Until there are any it says so
+(`decryptor_to_pick`), and loading prices picks it. What he chose, none
+included, stays.
 
 **The hub an item is made for** (`what_to_start.at_best_hub`, both sides of
 What to start, off under Options): the one a week of it earns the most at, by
@@ -199,7 +208,9 @@ it. It goes onto the Build Plan line (`build_plan_items.sell_hub`, "Sell at",
 empty is the page's hub), whose profit is then at that hub, and into what How
 they turned out expects. Everything that goes by where a row is sold comes from
 one place, `opportunities.selling`. Opportunities and Potential inventions stay
-at the one hub at the top.
+at the one hub at the top. What nobody sells at the picked hub has no price
+there: What to start and Running low then look only at the others ("none_here"),
+and What to start names what isn't worth taking to any of them.
 
 **Who runs a job**: whoever can, has a slot, and is best at it. But building a
 T1 item or a component goes to somebody who can't do T2 first, quick or not,
@@ -239,6 +250,8 @@ Don't ask again, and don't undo.
   Slow items stay visible, lower down. (12-11)
 - **One row per blueprint**, never blended across ME levels. (09-02)
 - **A blueprint in a job isn't available.** (10-25)
+- **How many he sells a day goes by the days it was listed**: "days to sell
+  should only count days it was actually listed to sell". (12-28)
 - **Running low** covers only his top earners that he builds himself, with a
   week of cover: two was too long, prices move too much. (10-25, 11-03)
 - **The Build Plan flags a loss, he decides.** (10-26)
@@ -254,6 +267,8 @@ Don't ask again, and don't undo.
 - **Simple jobs are for the lower-skilled characters**, components included:
   "I have slots on lower skilled characters that could always be producing
   those". (12-27)
+- **No list of the loot in his hangars.** Offered with figures, and he isn't
+  interested. (12-29)
 - **No phone version.** He was only curious. (12-25)
 - **No console window, and no arbitrage alerts**: both were taken out. Alerts
   for undercut orders are still there. (12-12, 12-22)
@@ -273,6 +288,10 @@ Don't ask again, and don't undo.
 - The suite also has to pass on the maintainer's PC: Windows, Python 3.14, pywebview
   installed. publish.py runs it there and stops if it doesn't. There a folder
   with an open file in it can't be deleted, `sys.platform` really is "win32",
-  and `ctypes.windll` is real.
+  `ctypes.windll` is real, and two files written in the same hundredth of a
+  second have the same time.
 - Version: `app_identity.APP_VERSION` and `MyAppVersion` in `installer.iss`.
+- Installed copies look for a newer release once every 24 hours while they are
+  open (up to 0.6.3 only when they start), or from Settings > The app > Check now (0.6.3 on). Only a higher
+  number counts, and only a full release in a public project.
 - the maintainer runs PyInstaller, publishing and pushing himself.

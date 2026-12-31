@@ -202,10 +202,14 @@ def at_best_hub(home, cover_days):
         sell_hub    its name
         instead     None when that is home. Otherwise {"a_week", "price",
                     "home_a_week"}: what a week of it would earn there, and
-                    today's price and the week at home, None when it isn't
-                    worth making for home
+                    today's price and the week at home. The last is None when
+                    it isn't worth making for home, and both are when nobody
+                    is selling any there
         unchecked   whether it might pay somewhere, if anybody had looked up
                     how many sell there
+    A row that has "none_here" (scan_manufacturing_opportunities) can only be
+    for another hub: with "instead" None it is worth making for none of them.
+
     and have is without what the other hubs will need of what he has up for
     sale there, which is then "elsewhere".
     """
@@ -235,8 +239,9 @@ def at_best_hub(home, cover_days):
             """What Where to sell would say they bring there, None when it can't."""
             return where_to_sell.at_hub(name, type_id, batch, listed.get(type_id, {}).get(name, 0),
                                         books.get(name, {}).get(type_id, {}).get("sell"), shares)["worth"]
+        none_here = row.get("none_here")
         best, unchecked = as_expected(row), _nobody_looked(row, cost)
-        here = _a_week(best, left_for(home, type_id, have), units, cost, cover_days)
+        here = None if none_here else _a_week(best, left_for(home, type_id, have), units, cost, cover_days)
         most = here and here[1]
         chosen = home
         for name in names[1:]:
@@ -255,8 +260,21 @@ def at_best_hub(home, cover_days):
         return ({**row, **best, "sell_hub": chosen, "unchecked": unchecked,
                  "instead": None if chosen == home else {
                      "a_week": _a_week(best, have, units, cost, cover_days)[1],
-                     "price": row["sell_price"], "home_a_week": here and here[1]}}, have)
+                     "price": None if none_here else row["sell_price"], "home_a_week": here and here[1]}}, have)
     return pick
+
+
+def hubs_besides(home):
+    """The other hubs a thing may be made for, for the two scans' other_hubs."""
+    return where_to_sell.hubs(home)[1:] if other_hubs() else []
+
+
+def not_for_here(out, row, planned):
+    """Whether nobody sells it at the picked hub and it isn't worth making for another. It is then on one of out's lists."""
+    if not row.get("none_here") or row["instead"]:
+        return False
+    out["planned" if planned else "unchecked" if row["unchecked"] else "none_here"].append(row["product_name"])
+    return True
 
 
 def _nobody_looked(sold, cost):
@@ -318,7 +336,7 @@ def choose(hub_name, character_id=None, exclude_abyssal=False, isk_limit=None, p
     """
     {"rows", "more", "slots_free", "plan_jobs", "plan_kept", "slots_total", "slots_used", "cost", "earns",
      "waiting", "planned", "stocked", "slow", "thin", "cannot", "too_dear",
-     "unchecked", "no_parts"}, or None when the hub's prices aren't loaded.
+     "unchecked", "no_parts", "none_here"}, or None when the hub's prices aren't loaded.
 
     rows, the one that earns most first, is an Opportunities row each with,
     on top:
@@ -352,10 +370,11 @@ def choose(hub_name, character_id=None, exclude_abyssal=False, isk_limit=None, p
     cannot: [(name, what is missing)] when none of
     his characters has the skills. too_dear: over isk_limit. unchecked:
     nobody has looked up whether it sells. no_parts: nobody is selling what
-    it is made of.
+    it is made of. none_here: nobody is selling any at this hub, and it isn't
+    worth making for another.
     """
     opportunities = industry_calculator.scan_manufacturing_opportunities(
-        hub_name, exclude_abyssal=exclude_abyssal, character_id=character_id)
+        hub_name, exclude_abyssal=exclude_abyssal, character_id=character_id, other_hubs=hubs_besides(hub_name))
     if opportunities is None:
         return None
     best = best_of_each(industry_calculator.combine_opportunities_by_blueprint(opportunities))
@@ -365,7 +384,7 @@ def choose(hub_name, character_id=None, exclude_abyssal=False, isk_limit=None, p
              for c in characters}
     free = {who: status["manufacturing_slots_free"] for who, status in slots.items()}
     out = {"rows": [], "more": [], "waiting": [], "planned": [], "stocked": [], "slow": [], "thin": [], "cannot": [],
-           "unchecked": [], "no_parts": [],
+           "unchecked": [], "no_parts": [], "none_here": [],
            "too_dear": [], "slots_free": sum(free.values()), "cost": 0.0, "earns": 0.0,
            "slots_total": sum(s["manufacturing_slots_total"] for s in slots.values())}
 
@@ -388,6 +407,8 @@ def choose(hub_name, character_id=None, exclude_abyssal=False, isk_limit=None, p
         name, per_run = row["product_name"], row["units_per_run"]
         row, have = pick(row, restock.stock_position(
             cur, type_id, corp_ids, in_flight=build_plan._in_flight(cur, type_id, corp_ids)), per_run, row["build_cost"])
+        if not_for_here(out, row, type_id in on_the_plan):
+            continue
         if not pays(row):
             if row["unchecked"]:
                 out["unchecked"].append(name)

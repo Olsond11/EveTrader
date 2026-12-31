@@ -7,7 +7,7 @@
    another blueprint keeps the runs and the hub.
 #}
 {% from "_macros.html" import info, rates_from with context %}
-{% from "_production_macros.html" import blueprints_select, high_price_tag, hub_select, overpriced_tag, materials_table, copy_buttons, skill_warning, part_sentence, parts_rule, pays_back, to_get_title with context %}
+{% from "_production_macros.html" import blueprints_select, high_price_tag, hub_select, overpriced_tag, materials_table, copy_buttons, skill_warning, part_sentence, parts_rule, pays_back, tech_select, to_get_title with context %}
 <form method="get" action="/production" id="production-form" class="bar">
     <input type="hidden" name="activity" value="{{ activity }}">
     {% if activity == "manufacturing" %}
@@ -16,6 +16,7 @@
     <label title="What the blueprint is researched to, or what an invented copy comes out at. A new original is at 0.">ME <input type="number" name="me_{{ selected_blueprint_item_id }}" min="0" max="10" value="{{ result.material_efficiency }}"></label>
     {% endif %}
     {{ blueprints_select(blueprints_shown | default("mine")) }}
+    {{ tech_select(blueprints_tech | default("any")) }}
     {% elif activity in ("me", "te") %}
     <label title="How far to take the blueprint, out of 10.">Up to level
         <select name="target_level" id="target_level" onchange="this.form.submit()">
@@ -65,6 +66,9 @@
             <p class="others">{{ "{:,}".format(other_blueprints | length) }} you don't have</p>
             {% for bp in other_blueprints %}<button type="submit" form="production-form" name="blueprint_item_id" value="{{ bp.item_id }}"{% if bp.item_id == selected_blueprint_item_id %} class="active" aria-current="true"{% endif %}>{{ bp.blueprint_name }}</button>{% endfor %}
             {% endif %}
+            {% if blueprints_hidden %}
+            <p class="others">{{ "{:,}".format(blueprints_hidden) }} {{ "Tech 2 hidden" if blueprints_tech == "not2" else "that aren't Tech 2 hidden" }}</p>
+            {% endif %}
         </div>
         {# After the list, so a blueprint just clicked is read before this one. #}
         <input type="hidden" form="production-form" name="blueprint_item_id" value="{{ selected_blueprint_item_id or '' }}">
@@ -73,7 +77,10 @@
     <div class="pane" id="job-result">
     {% if not owned_blueprints and not other_blueprints and not result %}
     <div class="empty">
-        {% if activity == "manufacturing" %}
+        {% if blueprints_hidden %}
+        <p><strong>None of your blueprints are {{ "Tech 1" if blueprints_tech == "not2" else "Tech 2" }}.</strong></p>
+        <p>Pick &ldquo;Any tech&rdquo; above to see the other {{ "{:,}".format(blueprints_hidden) }}.</p>
+        {% elif activity == "manufacturing" %}
         <p><strong>None of your blueprints are here yet.</strong></p>
         <p>They come in with the same refresh as your orders. If you have some, press Refresh on the Overview.</p>
         {% elif activity in ("me", "te") %}
@@ -112,7 +119,8 @@
         would only use that up once.
         <br><br>
         <strong>Paid back in</strong> is how long until the blueprint and its research have earned their price, at what sells in a day and is usually
-        yours, or at what one job at a time can make if that is less. It doesn't count how long the research takes.
+        yours, or at what one job at a time can make if that is less. It doesn't count how long the research takes. It goes by the
+        prices of the last three months, as Opportunities does, and so does <strong>Usual margin</strong>.
         {% else %}
         <strong>Materials</strong> you already hold count at what you paid for them, the same figure as the Holdings list on the
         Overview. The rest is at {{ result.hub_name }}'s sell orders.
@@ -168,6 +176,9 @@
             {%- if result.net_margin is not none %}<strong class="{{ 'good' if result.net_margin >= 0 else 'bad' }}">{{ result.net_margin | price }}{% if result.net_margin_pct is not none %} <small>{{ "{:+.1f}".format(result.net_margin_pct) }}%</small>{% endif %}</strong>
             {%- else %}<span class="muted">unknown</span>{% endif %}</div>
         {% if result.to_get %}
+        {% if result.usual and result.usual.sellability == "sells" %}
+        <div class="stat" title="At the middle price of the last three months, or of the last month when that leaves you less."><small>Usual margin</small><strong class="{{ 'good' if result.usual.net_margin >= 0 else 'bad' }}">{{ (result.usual.net_margin * result.runs) | price }} <small>{{ "{:+.1f}".format(result.usual.net_margin_pct) }}%</small></strong></div>
+        {% endif %}
         <div class="stat" title="{{ to_get_title(result.to_get) }}"><small>{{ "Tech 1 blueprint" if result.to_get.invents else "Blueprint" }}</small>{% if result.to_get.price %}<strong>{{ result.to_get.price.price | price }}{% if result.to_get.price.hub != selected_hub %} <small>{{ result.to_get.price.hub }}</small>{% endif %}</strong>{% else %}<span class="muted">not for sale</span>{% endif %}</div>
         <div class="stat"><small>Paid back in</small>{% if result.pays_back %}<strong>{{ pays_back(result) }}</strong>{% else %}{{ pays_back(result) }}{% endif %}</div>
         {% endif %}

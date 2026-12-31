@@ -39,7 +39,7 @@ APP_NAME = "EveTrader"
 # no repository to ask, and a version that reads "unknown" in exactly the
 # situation it matters most (someone else's machine) is worse than one
 # that is occasionally a release behind.
-APP_VERSION = "0.6.2"
+APP_VERSION = "0.6.4"
 
 # Where the source lives, if it is public. Empty by default rather than
 # guessed -- a wrong URL in a User-Agent is worse than no URL, since it

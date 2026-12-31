@@ -130,7 +130,14 @@ def selling(hub_name, product_type_id, book_entry, units, build_cost, shares=Non
     }
 
 
-def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_id=None, others=None):
+def first_with_a_price(hub_caches, hub_names, product_type_id):
+    """The first of these hubs whose own station has one for sale, or None when none has."""
+    return next((name for name in hub_names if sale_price(
+        (hub_caches.get(name, {}).get(product_type_id) or {}).get("sell"), name, product_type_id)[0] is not None), None)
+
+
+def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_id=None, others=None, other_hubs=(),
+                                     hub_caches=None):
     """
     Ranks every owned manufacturing-eligible blueprint (BPO or BPC alike)
     by profitability at 1 run each -- a fair, run-count-independent
@@ -211,13 +218,21 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
     others, if given, are blueprints_to_get's candidates, and are looked at
     INSTEAD of his own: blueprints he doesn't have. Their materials are at
     today's prices, whatever he holds, and each row has the candidate's "to_get".
+
+    other_hubs are where he would sell it too, for What to start (2026-12-29).
+    What nobody is selling at hub_name then has the figures of the first of them
+    where somebody is, and "none_here". 16 of the 481 things he could build that
+    week had no row anywhere, whatever they brought at Rens or Hek.
+
+    hub_caches are other prices than the ones of the last refresh, for
+    blueprints_to_get.
     """
     import station_trading  # lazy -- avoids any import-cycle risk, same reasoning as undercut_check.py
-    hub_caches = station_trading.peek_recent_hub_caches()
+    if hub_caches is None:
+        hub_caches = station_trading.peek_recent_hub_caches()
     if hub_caches is None:
         return None
 
-    hub_book = hub_caches.get(hub_name, {})
     owned = others if others is not None else _ic.list_owned_blueprints_for_activity(
         MANUFACTURING_ACTIVITY_ID, exclude_abyssal=exclude_abyssal, character_id=character_id)
     today = {"ignore_holdings": True} if others is not None else {}
@@ -232,9 +247,6 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
         if product_type_id is None:
             continue
 
-        product_entry = hub_book.get(product_type_id)
-        if not product_entry:
-            continue
         # LIQUIDITY IS NO LONGER A GATE HERE (the maintainer, 2026-12-11). This used
         # to be `or not product_entry.get("liquid"): continue`, which
         # dropped the row with no count, no reason, and nothing on screen to
@@ -268,7 +280,8 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
         # traded item), but the actual number used for revenue has to
         # come from hub_name's own trade-hub station, not any station in
         # its region. The maintainer, 2026-08-30.
-        if sale_price(product_entry.get("sell"), hub_name, product_type_id)[0] is None:
+        sold_at = first_with_a_price(hub_caches, (hub_name, *other_hubs), product_type_id)
+        if sold_at is None:
             continue
 
         # ACTING CHARACTER for this row -- whose materials and skills this
@@ -361,7 +374,7 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
         units_per_run = bp.get("product_quantity") or 1
         # Measured on the product, not the blueprint: nobody buys the copy
         # here, they buy what it makes.
-        sold = selling(hub_name, product_type_id, product_entry, units_per_run, build_cost, shares)
+        sold = selling(sold_at, product_type_id, hub_caches[sold_at][product_type_id], units_per_run, build_cost, shares)
 
         opportunities.append({
             "item_id": bp["item_id"],
@@ -406,6 +419,7 @@ def scan_manufacturing_opportunities(hub_name, exclude_abyssal=False, character_
             "invention_cost": invention_cost,
             "build_cost": build_cost,
             "to_get": bp.get("to_get"),
+            "none_here": sold_at != hub_name,
             # sell_price in here is PER UNIT -- that's what the "Sell price"
             # column shows and what the live "Shop for" rescale needs. The
             # template stamps units_per_run on the row so the JS can reproduce
@@ -585,7 +599,7 @@ def combine_opportunities_by_blueprint(opportunities):
 # owned/invented
 # ---------------------------------------------------------------------------
 
-def scan_potential_inventions(hub_name, install_cost_overrides=None, character_id=None):
+def scan_potential_inventions(hub_name, install_cost_overrides=None, character_id=None, other_hubs=()):
     """
     For every owned blueprint ORIGINAL with an imported invention recipe
     (list_owned_bpos_with_invention_potential), estimates the full
@@ -667,6 +681,8 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
     character). Rows are already deduped by type_id regardless (see
     above), so this tab never needed a separate "combine copies" pass --
     scoping to one character just shrinks which BPOs are even candidates.
+
+    other_hubs is as in scan_manufacturing_opportunities.
     """
     import station_trading  # lazy -- same reasoning as scan_manufacturing_opportunities
     hub_caches = station_trading.peek_recent_hub_caches()
@@ -733,9 +749,6 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
             continue
         product_type_id, product_name, product_qty_per_run = prod_row
 
-        product_entry = hub_book.get(product_type_id)
-        if not product_entry:
-            continue
         # Liquidity is information, not a gate -- the identical change
         # scan_manufacturing_opportunities got on 2026-12-11, for the
         # identical reason. See the long comment at its own call site: the
@@ -750,7 +763,8 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
         #
         # Same station-only rule as scan_manufacturing_opportunities --
         # see that function's comment just above its own equivalent check.
-        if sale_price(product_entry.get("sell"), hub_name, product_type_id)[0] is None:
+        sold_at = first_with_a_price(hub_caches, (hub_name, *other_hubs), product_type_id)
+        if sold_at is None:
             continue
 
         system_id = _ic._get_blueprint_system_id(bpo["location_id"]) or _ic.HUB_SYSTEM_IDS[hub_name]
@@ -804,7 +818,8 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
             # Measured on what the invention eventually makes, not on the
             # source BPO and not on the T2 blueprint -- those are means to an
             # end, and the end is what someone has to buy.
-            sold = selling(hub_name, product_type_id, product_entry, units, cost, shares, one_run=product_qty_per_run)
+            sold = selling(sold_at, product_type_id, hub_caches[sold_at][product_type_id], units, cost, shares,
+                           one_run=product_qty_per_run)
             return {"probability": probability, "invention": invention, "build": build, "units": units,
                     "sold": sold, "after_fees": sold["net_margin"] + cost, "cost": cost, "each": sold["net_margin"] / units}
 
@@ -862,6 +877,7 @@ def scan_potential_inventions(hub_name, install_cost_overrides=None, character_i
             "total_units_produced": best["units"],
             "units_per_run": product_qty_per_run,
             "total_build_cost": best["cost"],
+            "none_here": sold_at != hub_name,
             # For all of it, of the T2 product: the same fields, meaning the
             # same, as in scan_manufacturing_opportunities' rows, so the page
             # and the ranking can treat both tabs identically.

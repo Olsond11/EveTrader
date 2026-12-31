@@ -64,6 +64,11 @@ RELEASES_PAGE_URL = "https://github.com/Olsond11/EveTrader/releases/latest"
 # restarting the app doesn't re-check -- someone who opens this app ten
 # times a day should cause one request, not ten.
 CHECK_INTERVAL_SECONDS = 24 * 60 * 60
+# Whether a day has passed is looked at this often while the app is open. It
+# was only at the start (2026-12-29): his PC stays on, so an app that is left
+# open for a week never heard of a release. After a failed one it is also when
+# the next try is.
+LOOK_EVERY_SECONDS = 60 * 60
 REQUEST_TIMEOUT_SECONDS = 10
 
 LAST_CHECK_SETTING_KEY = "update_last_checked_at"
@@ -76,6 +81,7 @@ CHECK_SETTING_KEY = "update_check_enabled"
 # check that found nothing newer.
 _STATE = {"latest": None, "newer": False, "checked_at": None, "error": None}
 _LOCK = threading.Lock()
+_LOOKER = None          # the thread that does it by itself
 
 
 def is_enabled():
@@ -156,8 +162,7 @@ def state():
 
 def _remember(latest):
     db.set_setting(LAST_CHECK_SETTING_KEY, str(time.time()))
-    if latest:
-        db.set_setting(LATEST_SEEN_SETTING_KEY, latest)
+    db.set_setting(LATEST_SEEN_SETTING_KEY, latest)
 
 
 def _load_cached():
@@ -170,22 +175,28 @@ def _load_cached():
     """
     try:
         latest = db.get_setting(LATEST_SEEN_SETTING_KEY, "") or ""
+        looked = _last_looked()
     except Exception:
         return
-    if latest:
-        with _LOCK:
+    with _LOCK:
+        _STATE["checked_at"] = looked or None
+        if latest:
             _STATE["latest"] = latest
             _STATE["newer"] = is_newer(latest, app_identity.APP_VERSION)
 
 
+def _last_looked():
+    try:
+        return float(db.get_setting(LAST_CHECK_SETTING_KEY, "") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _due():
     try:
-        last = float(db.get_setting(LAST_CHECK_SETTING_KEY, "") or 0)
-    except (TypeError, ValueError):
-        return True
+        return (time.time() - _last_looked()) >= CHECK_INTERVAL_SECONDS
     except Exception:
         return False
-    return (time.time() - last) >= CHECK_INTERVAL_SECONDS
 
 
 def check_now(force=False):
@@ -209,9 +220,10 @@ def check_now(force=False):
         )
         if resp.status_code == 404:
             # No releases published yet. A completely normal state for a
-            # project that has not cut one, and not an error to show.
+            # project that has not cut one, and not an error to show. One
+            # seen before has been taken back, so it isn't offered any more.
             with _LOCK:
-                _STATE.update({"error": None, "checked_at": time.time()})
+                _STATE.update({"latest": None, "newer": False, "error": None, "checked_at": time.time()})
             _remember("")
             return state()
         resp.raise_for_status()
@@ -236,9 +248,21 @@ def check_now(force=False):
     return state()
 
 
+def look_if_due():
+    if is_enabled() and _due():
+        check_now()
+
+
+def _keep_looking():
+    while True:
+        look_if_due()
+        time.sleep(LOOK_EVERY_SECONDS)
+
+
 def start_background_check():
     """
-    Show the cached answer now; refresh it in the background if due.
+    Show the cached answer now; refresh it in the background if due, and again
+    every day for as long as the app is open.
 
     A daemon thread, like every other background thread in this app, so
     closing the window cannot leave the process alive waiting on a
@@ -251,8 +275,8 @@ def start_background_check():
     # running the tests used to stop the real check for an hour.
     if os.environ.get("EVE_TRADER_NO_UPDATE_CHECK"):
         return None
-    if not is_enabled() or not _due():
-        return None
-    thread = threading.Thread(target=check_now, daemon=True, name="update-check")
-    thread.start()
-    return thread
+    global _LOOKER
+    if _LOOKER is None or not _LOOKER.is_alive():
+        _LOOKER = threading.Thread(target=_keep_looking, daemon=True, name="update-check")
+        _LOOKER.start()
+    return _LOOKER

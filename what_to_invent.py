@@ -102,7 +102,8 @@ def choose(hub_name, character_id=None, isk_limit=None, plan_first=True):
         batch_earns  after all of that, fees and repricing
         repricing    how much of that it was expected to cost
     """
-    found = industry_calculator.scan_potential_inventions(hub_name, character_id=character_id)
+    found = industry_calculator.scan_potential_inventions(
+        hub_name, character_id=character_id, other_hubs=what_to_start.hubs_besides(hub_name))
     if found is None:
         return None
     characters = db.list_characters(active_only=True)
@@ -110,7 +111,7 @@ def choose(hub_name, character_id=None, isk_limit=None, plan_first=True):
              for c in characters}
     free = {who: status["science_slots_free"] for who, status in slots.items()}
     out = {"rows": [], "more": [], "waiting": [], "planned": [], "stocked": [], "slow": [], "thin": [], "cannot": [],
-           "ready": [], "running": [], "busy": [], "too_dear": [], "unchecked": [],
+           "ready": [], "running": [], "busy": [], "too_dear": [], "unchecked": [], "none_here": [],
            "slots_free": sum(free.values()), "cost": 0.0, "earns": 0.0,
            "slots_total": sum(s["science_slots_total"] for s in slots.values())}
 
@@ -134,6 +135,8 @@ def choose(hub_name, character_id=None, isk_limit=None, plan_first=True):
         row, have = pick(row, restock.stock_position(
             cur, type_id, corp_ids, in_flight=build_plan._in_flight(cur, type_id, corp_ids)),
             a_copy_makes, row["total_build_cost"])
+        if what_to_start.not_for_here(out, row, type_id in on_the_plan):
+            continue
         if not what_to_start.pays(row):
             if row["unchecked"]:
                 out["unchecked"].append(name)

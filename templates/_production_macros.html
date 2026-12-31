@@ -184,7 +184,7 @@
    another than the one picked at the top. #}
 {% macro sell_at(r, home=none, days=none) %}
 {%- set home, days = home or selected_hub, days or cover_days -%}
-{%- if r.instead %}{% set i = r.instead %}<span class="good" title="It sells for {{ (r.today or {"price": r.sell_price}).price | price }} at {{ r.sell_hub }} and for {{ i.price | price }} at {{ home }}. What {{ days | int }} days would sell there earns about {{ i.a_week | price }}. {% if i.home_a_week is none %}At {{ home }} it isn't worth making now.{% else %}At {{ home }} that is {{ i.home_a_week | price }}.{% endif %} The materials are still counted at {{ home }}.">{{ r.sell_hub }}</span>
+{%- if r.instead %}{% set i = r.instead %}<span class="good" title="It sells for {{ (r.today or {"price": r.sell_price}).price | price }} at {{ r.sell_hub }}{% if i.price is none %}, and nobody is selling any at {{ home }}{% else %} and for {{ i.price | price }} at {{ home }}{% endif %}. What {{ days | int }} days would sell there earns about {{ i.a_week | price }}. {% if i.price is none %}{% elif i.home_a_week is none %}At {{ home }} it isn't worth making now. {% else %}At {{ home }} that is {{ i.home_a_week | price }}. {% endif %}The materials are still counted at {{ home }}.">{{ r.sell_hub }}</span>
 {%- else %}<span class="muted">{{ r.sell_hub }}</span>{% endif -%}
 {% endmacro %}
 
@@ -224,19 +224,37 @@
 </label>
 {% endmacro %}
 
+{# Whether Tech 2 is among them: blueprints_to_get.tech. #}
+{% macro tech_select(chosen) %}
+<label title="Tech 2 is what you invent: its blueprint is a copy that runs out.">
+    <select name="tech" aria-label="Which tech" onchange="this.form.submit()">
+        {% for key, name in (("any", "Any tech"), ("not2", "No Tech 2"), ("only2", "Only Tech 2")) %}
+        <option value="{{ key }}" {{ "selected" if key == chosen else "" }}>{{ name }}</option>
+        {% endfor %}
+    </select>
+</label>
+{% endmacro %}
+
 {# Where a blueprint he would have to get is for sale, for a title. #}
 {% macro to_get_title(get) -%}
 {% if get.invents %}There is no original to buy. It is invented from a {{ get.name }}, which you don't have. That one is{% else %}You don't have a {{ get.name }}. It is{% endif %}
 {%- if get.price %} {{ get.price.price | price }}, {% if get.price.at_hub %}at {{ get.price.hub }} itself{% else %}somewhere in {{ get.price.hub }}'s region. EVE's market window shows the station{% endif %}.{% else %} not for sale in the regions of the trade hubs.{% endif %}
 {%- endmacro %}
 
+{# It would lose money today, at a price it usually makes some at
+   (2026-12-30): blueprints_to_get.note_today. #}
+{% macro today_tag(row) %}
+{%- if row.today and row.today.net_margin <= 0 %} <span class="tag warn" title="At today's prices a run would lose {{ row.today.net_margin | abs | price }}. The figures here go by the last three months.">loses today</span>{% endif %}
+{%- endmacro %}
+
 {# How soon it has earned what it costs: blueprints_to_get.pays_back. #}
 {% macro pays_back(row, form="about") %}
-{%- set p = row.pays_back -%}
-{% if p %}<span title="{{ p.cost | price }} for the blueprint{% if row.to_get.me %} and for researching it to ME {{ row.to_get.me }}{% endif %}. It earns about {{ p.a_day | price }} a day: {{ "one job at a time, day and night" if p.one_job else "what the market would take from you" }}.{% if row.at_normal %} At the normal price, because it is unusually high now.{% endif %}">{{ p.days | days(form) }}</span>
+{%- set p, usual = row.pays_back, row.usual or row -%}
+{%- set over_months = usual.sellability == "sells" -%}
+{% if p %}<span title="{{ p.cost | price }} for the blueprint{% if row.to_get.me %} and for researching it to ME {{ row.to_get.me }}{% endif %}. It earns about {{ p.a_day | price }} a day{% if over_months %} at the prices of the last three months{% endif %}: {{ "one job at a time, day and night" if p.one_job else "what the market would take from you" }}.">{{ p.days | days(form) }}</span>
 {%- else %}
-{%- set why = "blueprint not for sale" if not row.to_get.price else "no price for it" if row.net_margin is none else "it loses money" if row.net_margin <= 0
-             else "loses at its normal price" if row.at_normal and row.at_normal.net_margin <= 0
+{%- set why = "blueprint not for sale" if not row.to_get.price else "no price for it" if usual.net_margin is none
+             else ("it usually loses money" if over_months else "it loses money") if usual.net_margin <= 0
              else "none sold in 30 days" if row.volume_checked else "sales not looked up" -%}
 <span class="muted" title="{{ why[0] | upper }}{{ why[1:] }}.">{{ "&mdash;" | safe if form == "short" else why }}</span>{% endif -%}
 {% endmacro %}
@@ -333,6 +351,7 @@
 {% endmacro %}
 {% macro earns_a_day_title(row) %}
 {%- if row.profit_per_day is not defined or row.profit_per_day is none %}No sales on record to work this out from.
+{%- elif row.to_get and row.pays_back and row.pays_back.one_job and not row.to_get.invents %}As much as one original makes, one job after another. The market would take {{ "{:,.0f}".format(row.yours_per_day) }} a day from you, which is more.
 {%- elif row.yours_per_day >= 1 %}About {{ "{:,.0f}".format(row.yours_per_day) }} of them a day would be yours: {{ row.share_note }}.
 {%- else %}About one every {{ "{:,.0f}".format([1 / row.yours_per_day, 1.5] | max) }} days would be yours: {{ row.share_note }}.
 {%- endif -%}

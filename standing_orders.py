@@ -165,14 +165,20 @@ def daily_volume_detail(region_id, type_id, window_days=VOLUME_WINDOW_DAYS):
 # and the same reasoning, as lp_store.LIQUIDITY_ORDER -- which is a
 # separate copy of this vocabulary that predates it, and wants folding in
 # here once something needs to change in both.
+#
+# "hardly sells" is for a blueprint he doesn't have (blueprints_to_get.rows,
+# 2026-12-30), which goes by three months of prices: it sold lately, but on too
+# few days for the app to say what it normally brings.
 SELLABILITY_SELLS = "sells"
+SELLABILITY_SELDOM = "hardly sells"
 SELLABILITY_UNCHECKED = "not checked"
 SELLABILITY_NO_SALES = "no recorded sales"
 
 SELLABILITY_ORDER = {
     SELLABILITY_SELLS: 0,
-    SELLABILITY_UNCHECKED: 1,
-    SELLABILITY_NO_SALES: 2,
+    SELLABILITY_SELDOM: 1,
+    SELLABILITY_UNCHECKED: 2,
+    SELLABILITY_NO_SALES: 3,
 }
 
 

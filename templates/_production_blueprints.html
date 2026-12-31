@@ -1,0 +1,103 @@
+{#
+   My blueprints: all of them, how far each is researched and what it is doing
+   (2026-12-29). my_blueprints.listing works it out; no prices are needed.
+#}
+{% from "_macros.html" import info with context %}
+{% set b = my_blueprints %}
+{% set copies = b.view in ("copies", "busy") %}
+{% set to_do = {"me": "ME", "te": "TE"}.get(b.view) %}
+{% macro level(row, key, most, tab) %}
+{%- set at = row[key] -%}
+{%- if at >= most %}<span class="good">{{ at }}</span>
+{%- elif row.is_original and not row.job %}<a class="plain" href="/production?activity={{ tab }}&amp;hub={{ selected_hub }}&amp;blueprint_item_id={{ row.item_id }}" title="What researching it further would cost">{{ at }}</a>
+{%- else %}{{ at }}{% endif -%}
+{% endmacro %}
+{# "Building", or "Research to ME 10". #}
+{% macro doing(job) %}{{ ("Research to " ~ job.then) if job.then else {"Manufacture": "Building", "Copy": "Copying", "Invent": "Inventing"}.get(job.doing, job.doing) }}{% endmacro %}
+<div class="pane" id="view-table">
+    <div class="bar">
+        <form method="get" action="/production" id="production-form">
+            <input type="hidden" name="activity" value="blueprints">
+            <input type="hidden" name="hub" value="{{ selected_hub }}">
+            <select name="show" id="show" aria-label="Which blueprints" onchange="this.form.submit()">
+                {% for key, name in blueprint_views %}
+                <option value="{{ key }}" {{ "selected" if key == b.view else "" }}>{{ name }} ({{ "{:,}".format(b.counts[key]) }})</option>
+                {% endfor %}
+            </select>
+        </form>
+        <input type="search" class="find" id="find-item" placeholder="Find a blueprint" aria-label="Find a blueprint in this list">
+        <span class="push muted">{{ "{:,}".format(b.originals) }} original{{ "s" if b.originals != 1 }}: {{ "{:,}".format(b.done) }} fully researched, {{ "{:,}".format(b.busy) }} in a job</span>
+        {% call info("My blueprints") %}
+Every blueprint your characters{% if b.with_corp %} and their corporation have{% else %} have. The corporation's are left out, because "Include corp hangar" is off under
+        Options{% endif %}, whichever character is picked in the menu.
+        <br><br>
+        <strong>ME</strong> takes that many percent off the materials of everything you build with it, and stops at 10. <strong>TE</strong> takes that many percent
+        off the time a job takes, and stops at 20. Click one that isn't there yet to see what the research would cost. Click a name to see what building it
+        would earn.
+        <br><br>
+        <strong>To do, not in a job</strong> are the originals you could start researching now. The ones your jobs have spent the most time on in the last
+        90 days come first. An original can only be in one job at a time, so while it is being researched you can't build with it. TE saves time and nothing
+        else: with slots to spare it earns you little.
+        <br><br>
+        An original is a row of its own. Copies of the same blueprint, at the same levels and in the same place, are one row with their runs added up.
+        <br><br>
+        It is as current as the last refresh. Reaction formulas and relics aren't here
+        {%- if exclude_abyssal_blueprints %}, nor are copies from Abyssal Deadspace: leaving those out is on under Options{% endif %}.
+        {% endcall %}
+    </div>
+    {% if b.rows %}
+    <div class="scroller">
+        <table class="list" data-sortable>
+            <thead>
+                <tr>
+                    <th class="txt name">Blueprint</th>
+                    <th title="Material Efficiency, of 10">ME</th>
+                    <th title="Time Efficiency, of 20">TE</th>
+                    {% if copies %}<th title="On all the copies of the row. A dash is an original, which never runs out.">Runs left</th>{% endif %}
+                    {% if b.owners > 1 %}<th class="txt spare">Owner</th>{% endif %}
+                    {% if b.places > 1 %}<th class="txt spare">Where</th>{% endif %}
+                    {% if not to_do %}<th class="txt">Doing now</th>{% endif %}
+                    <th title="Runs you started building in the last 90 days, with any blueprint of this kind.">Runs, 90 days</th>
+                    <th title="How long those jobs took, all together. TE 20 takes a fifth off it.">Job time</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for r in b.rows %}
+                <tr>
+                    <td class="name" title="{{ r.name }}"><div><a class="plain" href="/production?activity=manufacturing&amp;hub={{ selected_hub }}&amp;blueprint_item_id={{ r.item_id }}">{{ r.name }}</a>
+                        {%- if r.copies > 1 %} <span class="muted">&times;{{ r.copies }}</span>{% endif %}
+                        {%- if b.view == "busy" and not r.is_original %} <span class="tag">copy</span>{% endif %}
+                        {%- if r.asset_safety %} <span class="tag warn" title="It is in asset safety. You can use it once it is delivered.">asset safety</span>{% endif %}
+                        {%- if r.other %} <span class="tag" title="You have another original of it that is at the most already, so this one can wait.">another is at {{ "ME 10" if b.view == "me" else "TE 20" }}</span>{% endif %}</div></td>
+                    <td>{{ level(r, "me", 10, "me") }}</td>
+                    <td>{{ level(r, "te", 20, "te") }}</td>
+                    {% if copies %}<td>{% if r.runs is not none %}{{ "{:,}".format(r.runs) }}{% elif r.is_original %}&mdash;{% else %}no limit{% endif %}</td>{% endif %}
+                    {% if b.owners > 1 %}<td class="txt spare muted">{{ r.owner }}</td>{% endif %}
+                    {% if b.places > 1 %}<td class="txt spare muted" title="{{ r.place }}">{{ r.place | short_station }}</td>{% endif %}
+                    {% set j = r.job %}
+                    {% if not to_do %}<td class="txt" data-sort="{{ j.ends.timestamp() if j and j.ends else "" }}">
+                        {%- if not j %}<span class="muted">nothing</span>
+                        {%- elif j.doing is none %}<span title="Somebody else in your corporation started it.">somebody else's job</span>{% if j.ends %}, done <span data-ends="{{ j.ends.timestamp() }}">{% if j.seconds_left > 0 %}in {{ j.seconds_left | how_long }}{% else %}{{ -j.seconds_left | how_long }} ago{% endif %}</span>{% endif %}
+                        {%- elif j.finished %}<a class="good" href="/jobs" title="{{ j.who }} has it.">{{ doing(j) }} is done: collect it</a>
+                        {%- else %}{{ doing(j) }}, done <span data-ends="{{ j.ends.timestamp() }}">in {{ j.seconds_left | how_long }}</span> <span class="muted">({{ j.who }})</span>{% endif -%}
+                    </td>{% endif %}
+                    <td>{% if r.lately_runs %}{{ "{:,}".format(r.lately_runs) }}{% else %}&mdash;{% endif %}</td>
+                    <td data-sort="{{ r.lately_seconds }}">{% if r.lately_seconds %}{{ r.lately_seconds | how_long }}{% else %}&mdash;{% endif %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% elif to_do and b.originals %}
+    <div class="empty"><p><strong>Nothing to start.</strong></p><p>Every original of yours is at {{ "ME 10" if to_do == "ME" else "TE 20" }} or in a job.</p></div>
+    {% elif b.originals or b.counts.copies %}
+    <div class="empty"><p><strong>None.</strong></p><p>You have no blueprints like that. Pick another list above.</p></div>
+    {% else %}
+    <div class="empty"><p><strong>No blueprints yet.</strong></p>
+        <p>{% if b.with_corp %}None were found at the last refresh.{% else %}Your characters have none of their own, and the corporation's are left out: "Include corp hangar" is off under Options.{% endif %}</p></div>
+    {% endif %}
+    {% if b.not_known %}
+    <p class="left-out"><span title="{{ b.not_known | join(", ") }}.">{{ b.not_known | length }} {{ "is" if b.not_known | length == 1 else "are" }} new to EVE</span>:
+        the app doesn't know yet what {{ "it makes" if b.not_known | length == 1 else "they make" }}, so no page has {{ "it" if b.not_known | length == 1 else "them" }}. "Update game data" on the <a href="/settings">Settings</a> page asks for it again.</p>
+    {% endif %}
+</div>

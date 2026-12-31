@@ -104,8 +104,8 @@ for item_offset, (bpo, t2bp, product, _state) in enumerate(CASES):
 # THE THREE HISTORY STATES, as the storage itself distinguishes them:
 # rows + a sync row / a sync row alone / nothing at all.
 for day in range(1, 31):
-    # Counted back from today: only the last 30 days are looked at.
-    date = (datetime.date.today() - datetime.timedelta(days=day)).isoformat()
+    # Counted back from today, by EVE's clock: only the last 30 days are looked at.
+    date = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=day)).date().isoformat()
     conn.execute("INSERT INTO market_history (region_id, type_id, date, average_price, "
                  "highest_price, lowest_price, order_count, volume) "
                  "VALUES (?, 300, ?, 20000.0, 21000.0, 19000.0, 40, 250)", (JITA_REGION, date))
@@ -251,9 +251,10 @@ check("the counts sum to the number of candidates scanned",
       sum(as_dict.values()) == len(ranked),
       f"{sum(as_dict.values())} counted vs {len(ranked)} rows")
 check("bands are in display order, not alphabetical",
-      [b for b, _c in counts][:3] == [standing_orders.SELLABILITY_SELLS,
-                                      standing_orders.SELLABILITY_UNCHECKED,
-                                      standing_orders.SELLABILITY_NO_SALES],
+      [b for b, _c in counts] == [standing_orders.SELLABILITY_SELLS,
+                                  standing_orders.SELLABILITY_SELDOM,
+                                  standing_orders.SELLABILITY_UNCHECKED,
+                                  standing_orders.SELLABILITY_NO_SALES],
       f"got {[b for b, _c in counts]}")
 
 print("=" * 72)

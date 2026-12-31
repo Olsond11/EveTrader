@@ -193,6 +193,7 @@ from .costing import (
 )
 from .opportunities import (
     selling,
+    first_with_a_price,
     scan_manufacturing_opportunities,
     build_together,
     cost_of_runs,

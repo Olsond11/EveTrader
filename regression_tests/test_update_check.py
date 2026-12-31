@@ -175,7 +175,10 @@ check("the first check makes a request", len(calls) == 1, f"{len(calls)} calls")
 # deleted without the test noticing.
 with update_check._LOCK:
     update_check._STATE.update({"latest": None, "newer": False})
-update_check.start_background_check()
+# It looks whether a day has passed every hour (2026-12-29: it was only at the
+# start, and he leaves the app open). That hour is short here.
+update_check.LOOK_EVERY_SECONDS = 0.02
+thread = update_check.start_background_check()
 time.sleep(0.3)
 check("a second start, straight after, makes no further request",
       len(calls) == 1,
@@ -189,26 +192,41 @@ check("but the cached answer is still shown",
 # And the interval genuinely expires.
 db.set_setting(update_check.LAST_CHECK_SETTING_KEY,
                str(time.time() - update_check.CHECK_INTERVAL_SECONDS - 60))
-t = update_check.start_background_check()
-if t:
-    t.join(timeout=5)
-check("once the interval has passed, it checks again",
-      len(calls) == 2, f"{len(calls)} calls")
+
+
+def waits_for(calls_wanted):
+    for _ in range(200):
+        if len(calls) >= calls_wanted:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+check("once the interval has passed, it checks again, without being started again",
+      waits_for(2) and thread.is_alive(), f"{len(calls)} calls")
+time.sleep(0.3)
+check("and nothing before the next day is over", len(calls) == 2, f"{len(calls)} calls")
+check("starting it twice is once", update_check.start_background_check() is thread)
 
 print("=" * 72)
 print("5. It can be turned off, and off means no request at all")
 print("=" * 72)
+look, update_check.look_if_due = update_check.look_if_due, lambda: None
+time.sleep(0.2)
 _reset()
 calls.clear()
 check("checking is on by default", update_check.is_enabled() is True)
 update_check.set_enabled(False)
 check("and can be turned off", update_check.is_enabled() is False)
+update_check.look_if_due = look
 update_check.start_background_check()
 time.sleep(0.3)
 check("turned off, the background start makes no request",
       not calls,
       f"made {len(calls)} -- 'off' has to mean nothing leaves the machine, not a hidden "
       "request whose answer is discarded")
+time.sleep(0.3)
+update_check.look_if_due = lambda: None         # enough of that for here
 # AND check_now directly: start_background_check has its own enabled
 # check, so testing only through it leaves check_now's guard unproven --
 # which it was, until this line.
@@ -296,6 +314,79 @@ page = client.get("/characters").get_data(as_text=True)
 check("and it is on other pages too, not just Settings",
       "Version v9.9.9 is available" in page,
       "wired through a context processor precisely so no route can forget it")
+
+print("=" * 72)
+print("9. Check now, in Settings")
+print("=" * 72)
+NOW = {"now": "1", "update_check_enabled": "1"}
+
+
+def answer(*args, **kw):
+    """What GitHub says from here on; calls has what it was asked."""
+    calls.clear()
+    update_check.requests.get = lambda url, **k: calls.append(url) or _Resp(*args, **kw)
+
+
+def restarted():
+    with update_check._LOCK:
+        update_check._STATE.update({"latest": None, "newer": False, "checked_at": None, "error": None})
+    update_check._load_cached()
+
+
+def pressed(data=NOW):
+    return client.post("/settings/update_check", data=data, follow_redirects=True).get_data(as_text=True)
+
+
+_reset()
+page = client.get("/settings").get_data(as_text=True)
+check("there is a button for it", 'name="now" value="1">Check now</button>' in page)
+check("before the first look it says so", "Nothing has been checked yet." in page and "Last checked" not in page)
+db.set_setting(update_check.LAST_CHECK_SETTING_KEY, str(time.time() - 60))
+answer({"tag_name": "v9.9.9"})
+page = pressed()
+check("it asks, a minute after the last time", len(calls) == 1, f"{len(calls)} calls")
+check("and the banner is on the page that comes back",
+      "Version v9.9.9 is available.</strong>" in page and "You have the newest version" not in page)
+stamp = time.strftime("%b %d, %Y at ", time.localtime())
+check("with when that was", "Last checked " + stamp in page)
+restarted()
+page = client.get("/settings").get_data(as_text=True)
+check("which it still knows after a restart", "Last checked " + stamp in page and "Version v9.9.9 is available" in page)
+
+answer({"tag_name": app_identity.APP_VERSION})
+page = pressed()
+check("nothing newer is an answer too, not silence",
+      "You have the newest version." in page and "is available" not in page)
+check("only right after pressing it", "You have the newest version." not in client.get("/settings").get_data(as_text=True))
+
+answer({"tag_name": "v9.9.9"})
+pressed()
+answer(status=404)
+page = pressed()
+check("a release that was taken back isn't offered any more",
+      "There is no version to download" in page and "is available" not in page and "up to date" not in page)
+restarted()
+page = client.get("/settings").get_data(as_text=True)
+check("nor after a restart", "There was no version to download" in page and "is available" not in page)
+
+looked = str(time.time() - 3 * update_check.CHECK_INTERVAL_SECONDS)
+db.set_setting(update_check.LAST_CHECK_SETTING_KEY, looked)
+answer(status=403)
+page = pressed()
+check("no answer is not the same as nothing newer",
+      "Couldn't ask GitHub" in page.replace("&#39;", "'") and "You have the newest version" not in page)
+check("and the next start tries again", db.get_setting(update_check.LAST_CHECK_SETTING_KEY) == looked)
+
+answer({"tag_name": "v9.9.9"})
+update_check.set_enabled(False)
+pressed({"now": "1"})
+check("it works with the daily one switched off, and leaves that off",
+      len(calls) == 1 and update_check.is_enabled() is False)
+pressed(NOW)
+check("whatever the box says", update_check.is_enabled() is False)
+answer({"tag_name": "v9.9.9"})
+pressed({"update_check_enabled": "1"})
+check("Save saves, and asks nobody", not calls and update_check.is_enabled() is True)
 
 print()
 if failures:

@@ -1298,9 +1298,8 @@ def tag_personal_holding(type_id):
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO personal_holdings (type_id, tagged_at) VALUES (?, ?) "
-        "ON CONFLICT(type_id) DO NOTHING",
-        (type_id, time.time()),
+        "INSERT OR IGNORE INTO personal_holdings (type_id, tagged_at) SELECT type_id, ? FROM items WHERE type_id = ?",
+        (time.time(), type_id),
     )
     conn.commit()
     conn.close()

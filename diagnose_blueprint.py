@@ -481,6 +481,7 @@ def restock_funnel():
         "not_selling": "hasn't sold in 30 days",
         "stock_fine": "has enough stock for now",
         "at_a_loss": "ran out, and would lose money now",
+        "no_blueprint": "running low, with no blueprint left to build it from",
         "no_chain": "has no blueprint chain the app can follow",
     }
     if not held_out:

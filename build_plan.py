@@ -81,15 +81,24 @@ SCIENCE_ACTIVITIES = (RESEARCH_TE, RESEARCH_ME, COPYING, INVENTION)
 # The plan itself
 # --------------------------------------------------------------------------
 
+# For a line's decryptor: "whichever is worth its price", not one of them.
+BEST = "best"
+
+
 def add_item(product_type_id, target_quantity, note=None, assigned_character_id=None, decryptor=None,
              sell_hub=None, own_use=False):
+    """decryptor is a DECRYPTORS key, None for none, or BEST: pick_decryptors then fills it in."""
+    from industry_calculator import decryptors
+
+    to_pick = decryptor == BEST and decryptors.are_used()
+    decryptor = None if decryptor == BEST else decryptor
     conn = get_connection()
     cur = conn.cursor()
     cur.execute(
         "INSERT INTO build_plan_items (product_type_id, target_quantity, note, "
-        "assigned_character_id, created_at, decryptor, sell_hub, own_use) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "assigned_character_id, created_at, decryptor, decryptor_to_pick, sell_hub, own_use) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (int(product_type_id), max(1, int(target_quantity)), note or None,
-         assigned_character_id, time.time(), decryptor or None, sell_hub or None, int(bool(own_use))))
+         assigned_character_id, time.time(), decryptor or None, int(to_pick), sell_hub or None, int(bool(own_use))))
     conn.commit()
     item_id = cur.lastrowid
     conn.close()
@@ -140,8 +149,8 @@ def add_from_build(products, note=None):
     committed-materials plan).
 
     `products` is [{"product_type_id", "quantity", "name"}] -- what the
-    list is actually for -- with a "decryptor" when it is to be invented
-    with one, a "sell_hub" when it is made for another hub than the plan
+    list is actually for -- with a "decryptor" when that has been decided
+    (None for going without; left out, the best one is picked), a "sell_hub" when it is made for another hub than the plan
     prices at, and "own_use" when it is for his own builds.
 
     AN OPEN LINE FOR THE SAME PRODUCT IS NEVER DUPLICATED, and never
@@ -174,7 +183,7 @@ def add_from_build(products, note=None):
                 "remaining": open_line["remaining"],
             })
             continue
-        item_id = add_item(type_id, quantity, note=note, decryptor=product.get("decryptor"),
+        item_id = add_item(type_id, quantity, note=note, decryptor=product.get("decryptor", BEST),
                            sell_hub=product.get("sell_hub"), own_use=product.get("own_use"))
         added.append({
             "product_type_id": type_id,
@@ -184,6 +193,7 @@ def add_from_build(products, note=None):
             "remaining": quantity,
             "sell_hub": product.get("sell_hub"),
         })
+    pick_decryptors()
     return {"added": added, "already_planned": already}
 
 
@@ -219,8 +229,8 @@ def update_item(item_id, target_quantity=None, quantity_offset=None,
         sets.append("build_location_id = ?")
         params.append(int(build_location_id) if build_location_id else None)
     if decryptor is not _UNSET:
-        sets.append("decryptor = ?")
-        params.append(decryptor or None)
+        sets.append("decryptor = ?, decryptor_to_pick = ?")
+        params.extend([None if decryptor == BEST else decryptor or None, int(decryptor == BEST)])
     if sell_hub is not _UNSET:
         sets.append("sell_hub = ?")
         params.append(sell_hub or None)
@@ -234,6 +244,60 @@ def update_item(item_id, target_quantity=None, quantity_offset=None,
                  (*params, int(item_id)))
     conn.commit()
     conn.close()
+
+
+def pick_decryptors(hub_name=None, allow_live=False):
+    """
+    Fill in the decryptor of every line that wants the best one, as soon as it
+    can be told which that is (2026-12-29). Only lines from What to start and
+    Potential inventions had one: what he added from Running low, the Add box or
+    a shopping list was to be invented without, whatever would have paid.
+
+    It goes by prices of the last hour, as those two do, or live ones with
+    allow_live. Until there are any the line says that the best one is to be
+    picked, and "Price now" or loading the prices on any page does it. Once
+    picked it stays, like one he picked himself. A line that has all the copies
+    it needs isn't inventing anything, and keeps waiting in case it will.
+    """
+    from industry_calculator import build_economics
+    import station_trading
+
+    # Only what is invented at all: the box on the page takes anything.
+    conn = get_connection()
+    waiting = {row[0] for row in conn.execute("""
+        SELECT id FROM build_plan_items WHERE decryptor_to_pick = 1 AND archived_at IS NULL AND EXISTS (
+            SELECT 1 FROM sde_blueprint_products made
+            JOIN sde_blueprint_products invented ON invented.product_type_id = made.blueprint_type_id AND invented.activity_id = ?
+            WHERE made.product_type_id = build_plan_items.product_type_id AND made.activity_id = ?)""", (INVENTION, MANUFACTURING))}
+    conn.close()
+    hub_caches = station_trading.peek_recent_hub_caches()
+    if not waiting or (hub_caches is None and not allow_live):
+        return
+    hub_name = _or_price_hub(hub_name)
+    lines = [item for item in get_plan(with_suggestions=False) if item["id"] in waiting and has_to_be_invented(item["steps"])]
+    orders = build_economics.decryptor_orders(hub_name) if lines and hub_caches is None else None
+    conn = get_connection()
+    cur = conn.cursor()
+    picked = {}
+    for item in lines:
+        try:
+            known, key = build_economics.best_decryptor(
+                cur, item["product_type_id"], hub_name, hub_caches=hub_caches, location_id=item["effective_location_id"],
+                sell_hub=item["sell_hub"], orders=orders)
+        except Exception:
+            # The line is on the plan, whatever is the matter with this.
+            traceback.print_exc()
+            continue
+        if known:
+            picked[item["id"]] = key
+    conn.close()
+    for item_id, key in picked.items():
+        update_item(item_id, decryptor=key)
+
+
+def has_to_be_invented(steps):
+    """Whether expand_steps has attempts left to start."""
+    return any(step["activity_id"] == INVENTION and step["runs"] for step in steps)
 
 
 def delete_item(item_id):
@@ -261,7 +325,7 @@ def _rows(cur, include_archived):
         SELECT bpi.id, bpi.product_type_id, COALESCE(i.name, 'type_id ' || bpi.product_type_id),
                bpi.target_quantity, bpi.quantity_offset, bpi.assigned_character_id,
                bpi.note, bpi.created_at, bpi.archived_at, bpi.build_location_id, bpi.decryptor, bpi.sell_hub,
-               bpi.own_use
+               bpi.own_use, bpi.decryptor_to_pick
         FROM build_plan_items bpi
         LEFT JOIN items i ON i.type_id = bpi.product_type_id
         {where}
@@ -638,6 +702,22 @@ def _owned_blueprint(cur, blueprint_type_id, corp_ids=()):
     return originals, bpc_runs
 
 
+def _runs_there_are(cur, product_type_id, corp_ids=()):
+    """
+    How many runs of an item his blueprints are good for: None for as many as he
+    likes (an original, or something to invent it from), 0 when he has none left.
+    """
+    import industry_calculator.blueprints as _blueprints
+
+    blueprint_type_id = _blueprint_for_product(cur, product_type_id)[0]
+    inventor = _inventor_of(cur, blueprint_type_id)
+    if inventor is not None and any(_owned_blueprint(cur, inventor[0], corp_ids)):
+        return None
+    originals, runs = _owned_blueprint(cur, blueprint_type_id, corp_ids)
+    unlimited = _blueprints.free_copy_runs(cur, blueprint_type_id, corp_ids)[1]
+    return None if originals or unlimited else runs
+
+
 def _owned_copy_runs(cur, blueprint_type_id, corp_ids=()):
     """
     Total runs on the COPIES of this blueprint he can actually use right
@@ -679,13 +759,15 @@ def expand_steps(cur, product_type_id, units_remaining, corp_ids=(), decryptor=N
     three attempts per BPC, and planning one attempt per BPC is how a
     production run stalls halfway. decryptor, a DECRYPTORS key, is one he
     means to use on each of them: it changes the chance and the runs on a
-    copy, so how many it takes, and the step says so.
+    copy, so how many it takes, and the step says so. BEST is one that is still
+    to be picked: counted as none, and the step has "decryptor_to_pick".
 
     While he has no blueprint for it at all, the manufacturing step has
     "invented", what the copies will be like: {"runs", "me", "te"}.
     """
     steps = []
     invented = None
+    to_pick, decryptor = decryptor == BEST, None if decryptor == BEST else decryptor
     blueprint = _blueprint_for_product(cur, product_type_id)
     if blueprint is None:
         return steps
@@ -776,13 +858,14 @@ def expand_steps(cur, product_type_id, units_remaining, corp_ids=(), decryptor=N
                     "runs": remaining_attempts,
                     "chance": chance,
                     "decryptor": decryptor,
+                    "decryptor_to_pick": to_pick,
                     "running_attempts": running_attempts,
                     "running_until": running_until,
                     "detail": (f"~{remaining_attempts} more attempts at "
                                f"{chance * 100:.1f}% for {copies_short} usable "
                                f"copies"
                                + (f", one {industry_calculator.decryptors.name_of(decryptor)} on each"
-                                  if decryptor else ", no decryptor")
+                                  if decryptor else ", the best decryptor, picked once prices are loaded" if to_pick else ", no decryptor")
                                + delivering
                                + (f", on the {owned_attempt_runs} T1 copy runs you "
                                   f"already hold" if owned_attempt_runs
@@ -1365,11 +1448,11 @@ def get_plan(include_archived=False, with_suggestions=True, with_materials=False
                          if with_suggestions else set())
 
     for (item_id, product_type_id, name, target, offset, assigned,
-         note, created_at, archived_at, build_location_id, decryptor, sell_hub, own_use) in rows:
+         note, created_at, archived_at, build_location_id, decryptor, sell_hub, own_use, decryptor_to_pick) in rows:
         done = _delivered_output(cur, product_type_id, _iso(created_at), corp_ids) + offset
         in_flight = _in_flight(cur, product_type_id, corp_ids)
         remaining = max(0, target - done - in_flight)
-        steps = expand_steps(cur, product_type_id, remaining, corp_ids, decryptor) if remaining else []
+        steps = expand_steps(cur, product_type_id, remaining, corp_ids, BEST if decryptor_to_pick else decryptor) if remaining else []
         items.append({
             "id": item_id,
             "product_type_id": product_type_id,
@@ -1386,6 +1469,8 @@ def get_plan(include_archived=False, with_suggestions=True, with_materials=False
             "assigned_character_id": assigned,
             "note": note,
             "decryptor": decryptor,
+            # The best one is still to be picked: pick_decryptors.
+            "decryptor_to_pick": bool(decryptor_to_pick),
             # The hub it is made for, or None for the one the page prices at.
             "sell_hub": sell_hub,
             # For his own builds, and not to be sold.
@@ -1755,13 +1840,14 @@ def manufactured_product_ids(cur, corp_ids=()):
     return built
 
 
-def product_economics(product_type_ids, hub_name, lines=(), sell_hubs=None, allow_live=False):
+def product_economics(product_type_ids, hub_name, lines=(), sell_hubs=None, allow_live=False, decryptors=None):
     """
     {product_type_id: build_economics' answer} at the best ME he owns for each,
     built where it is usually built. lines are get_plan's: for what is on one of
     those it is that line's station, decryptor and hub, and the ME the step's
     materials and job count already use, so that the numbers on a line can't
-    contradict each other. sell_hubs is {product_type_id: hub} for the others.
+    contradict each other. sell_hubs is {product_type_id: hub} for the others,
+    and decryptors {product_type_id: key}.
     With None for the products it is every line that isn't archived.
     """
     import report
@@ -1772,7 +1858,7 @@ def product_economics(product_type_ids, hub_name, lines=(), sell_hubs=None, allo
     corp_ids = tuple(report._corp_ids_in_scope(cur, None))
     lines = {item["product_type_id"]: item for item in lines if item.get("archived_at") is None}
     product_type_ids = list(lines) if product_type_ids is None else product_type_ids
-    me_by_product, built_at, decryptors, sell_hubs = {}, {}, {}, dict(sell_hubs or {})
+    me_by_product, built_at, decryptors, sell_hubs = {}, {}, dict(decryptors or {}), dict(sell_hubs or {})
     for product_type_id in set(product_type_ids):
         line = lines.get(product_type_id)
         built_at[product_type_id] = ((line and line["effective_location_id"])
@@ -1783,10 +1869,12 @@ def product_economics(product_type_ids, hub_name, lines=(), sell_hubs=None, allo
         if line is not None:
             decryptors[product_type_id] = line["decryptor"]
             sell_hubs[product_type_id] = line["sell_hub"]
-            # Copies he has yet to invent will be better than none at all.
-            invented = next((s["invented"] for s in line["steps"] if s.get("invented")), None)
-            if invented:
-                me_by_product[product_type_id] = invented["me"]
+        steps = line["steps"] if line is not None else expand_steps(
+            cur, product_type_id, 1, corp_ids, decryptors.get(product_type_id))
+        # Copies he has yet to invent will be better than none at all.
+        invented = next((s["invented"] for s in steps if s.get("invented")), None)
+        if invented:
+            me_by_product[product_type_id] = invented["me"]
     conn.close()
     return build_economics.economics_for_products(
         product_type_ids, hub_name, me_by_product=me_by_product, allow_live=allow_live,
@@ -1813,6 +1901,9 @@ def _at_their_best_hub(rows, hub_name, refresh=True, allow_live=False):
         sell_hub    its name, or None for hub_name
         picked      at_best_hub's row, for the page, or None when there were no
                     prices to pick by
+        decryptor   for one that has to be invented ("to_invent"), the one that
+                    is worth its price (build_economics.best_decryptor): it is
+                    in the economics then. None for going without
 
     and for another hub, "suggested_quantity" is no more than sells THERE in his
     days of stock. Nor is it more than he has been selling, all hubs together,
@@ -1823,6 +1914,7 @@ def _at_their_best_hub(rows, hub_name, refresh=True, allow_live=False):
     stands, hub and all. With refresh=False it always does: for the Overview.
     """
     import industry_calculator
+    from industry_calculator import build_economics
     import market_share
     import station_trading
     import what_to_start            # they import this module
@@ -1830,28 +1922,42 @@ def _at_their_best_hub(rows, hub_name, refresh=True, allow_live=False):
     ids = [row["product_type_id"] for row in rows]
     economics = _last_priced(ids, hub_name)
     hubs = {type_id: found.get("sell_hub") for type_id, found in economics.items()}
+    to_invent = {row["product_type_id"] for row in rows if row["to_invent"]} if industry_calculator.decryptors.are_used() else set()
+    decryptors = {type_id: found.get("decryptor") for type_id, found in economics.items() if type_id in to_invent}
     books = station_trading.peek_full_hub_caches() if refresh and rows else None
+
+    def priced(ids):
+        return product_economics(ids, hub_name, sell_hubs=hubs, decryptors=decryptors, allow_live=allow_live)
     if refresh and rows:
-        economics = product_economics(ids, hub_name, sell_hubs=hubs, allow_live=allow_live)
+        economics = priced(ids)
         # Nobody has any up at the hub it was for, so no price to go by there.
         # It would have stayed that hub's, and "can't price this", for good.
         stuck = [t for t in ids if hubs.get(t) and not (economics.get(t) or {}).get("priced")]
         if stuck:
             hubs.update(dict.fromkeys(stuck))
-            economics = {**economics, **product_economics(stuck, hub_name, sell_hubs=hubs, allow_live=allow_live)}
+            economics = {**economics, **priced(stuck)}
+    # Nor has anybody at the hub he picked, so it is for another or for none.
+    where = lambda type_id: books and industry_calculator.first_with_a_price(
+        books, [hub_name, *what_to_start.hubs_besides(hub_name)], type_id)
+    elsewhere = {t: where(t) for t in ids if books and (economics.get(t) or {}).get("home_price") is None
+                 and where(t) not in (hub_name, None)}
+    if elsewhere:
+        hubs.update(elsewhere)
+        economics = {**economics, **priced(list(elsewhere))}
     if books:
         cover_days = restock.get_target_cover_days()
         shares = market_share.measure()
         pick = what_to_start.at_best_hub(hub_name, cover_days)
-        moved = {}
+        moved = set()
         for row in rows:
             type_id, found = row["product_type_id"], economics.get(row["product_type_id"]) or {}
             units, cost = found.get("units"), found.get("build_cost")
+            sold_at = elsewhere.get(type_id, hub_name)
             home = units and industry_calculator.selling(
-                hub_name, type_id, books.get(hub_name, {}).get(type_id), units, cost, shares)
+                sold_at, type_id, books.get(sold_at, {}).get(type_id), units, cost, shares)
             if not home:
                 continue
-            best, have = pick({**home, "product_type_id": type_id, "units_per_run": units},
+            best, have = pick({**home, "product_type_id": type_id, "units_per_run": units, "none_here": sold_at != hub_name},
                               row["restock"]["position"], units, cost)
             row["picked"] = best
             chosen = best["sell_hub"] if best["instead"] else None
@@ -1860,13 +1966,26 @@ def _at_their_best_hub(rows, hub_name, refresh=True, allow_live=False):
                 row["restock"]["suggested_quantity"] = min(
                     row["restock"]["suggested_quantity"], math.ceil(short / units) * units)
             if chosen != hubs.get(type_id):
-                moved[type_id] = hubs[type_id] = chosen
+                hubs[type_id] = chosen
+                moved.add(type_id)
+        if to_invent:
+            conn = get_connection()
+            cur = conn.cursor()
+            for type_id in to_invent:
+                known, key = build_economics.best_decryptor(
+                    cur, type_id, hub_name, hub_caches=books, sell_hub=hubs.get(type_id),
+                    location_id=(economics.get(type_id) or {}).get("location_id"))
+                if known and key != decryptors.get(type_id):
+                    decryptors[type_id] = key
+                    moved.add(type_id)
+            conn.close()
         if moved:
-            economics = {**economics, **product_economics(list(moved), hub_name, sell_hubs=moved, allow_live=allow_live)}
+            economics = {**economics, **priced(list(moved))}
     for row in rows:
         row.setdefault("picked", None)
         row["economics"] = economics.get(row["product_type_id"])
         row["sell_hub"] = (row["economics"] or {}).get("sell_hub")
+        row["decryptor"] = (row["economics"] or {}).get("decryptor") if row["product_type_id"] in to_invent else None
 
 
 def _rank_by_current_value(rows):
@@ -1957,7 +2076,7 @@ def restock_scope(limit=None, window_days=None, price_hub=None, refresh=True, al
                 counts, each the input to the next.
       held_out  [{"product_type_id", "name", "reason", "detail"}] with
                 reason one of "no_chain", "too_thin", "not_selling",
-                "stock_fine", "at_a_loss".
+                "stock_fine", "no_blueprint", "at_a_loss".
 
     WHAT HE HAS RUN OUT OF IS RUNNING LOW TOO (2026-12-26). Asked whether it
     should "also have it list good sellers you've run out of": "yes". His two
@@ -2049,6 +2168,8 @@ def restock_scope(limit=None, window_days=None, price_hub=None, refresh=True, al
         held_out.append({"product_type_id": type_id, "name": name_of(type_id),
                          "net_profit": profit_by_type.get(type_id, 0.0), "reason": reason, "detail": detail})
     in_use = set(_blueprint_mod().get_blueprint_item_ids_in_use(cur))
+    # How long a batch takes goes by the attempts it takes, so by the decryptor.
+    decryptors = {type_id: found.get("decryptor") for type_id, found in _last_priced(sorted(top_earner_ids), hub_name).items()}
     for product_type_id in sorted(top_earner_ids):
         steps = expand_steps(cur, product_type_id, 1, corp_ids)
         if not steps:
@@ -2099,7 +2220,8 @@ def restock_scope(limit=None, window_days=None, price_hub=None, refresh=True, al
             hold(product_type_id, "too_thin", f"{rate['sales']} sale{'' if rate['sales'] == 1 else 's'} in "
                                               f"{rate['window_days']} days is too thin to read a rate from")
             continue
-        batch = _new_batch(cur, product_type_id, corp_ids, usual_location(cur, product_type_id, corp_ids))
+        batch = _new_batch(cur, product_type_id, corp_ids, usual_location(cur, product_type_id, corp_ids),
+                           decryptors.get(product_type_id))
         _attach_materials(cur, [batch], corp_ids, hub_name=hub_name)
         _attach_people(cur, [batch], corp_ids, in_use)
         status = restock.restock_status(cur, product_type_id, batch["steps"], corp_ids, in_flight=in_flight)
@@ -2109,11 +2231,20 @@ def restock_scope(limit=None, window_days=None, price_hub=None, refresh=True, al
             else:
                 hold(product_type_id, "stock_fine", status["reason"])
             continue
+        # It told him to build 31 of a thing whose one copy he had used up two
+        # months before (2026-12-28).
+        runs = _runs_there_are(cur, product_type_id, corp_ids)
+        if runs == 0:
+            hold(product_type_id, "no_blueprint", f"{status['reason'].split(';')[0]}, but you have no blueprint for it any more")
+            continue
+        if runs is not None:
+            status["suggested_quantity"] = min(status["suggested_quantity"], runs * (_blueprint_for_product(cur, product_type_id)[1] or 1))
         out.append({
             "product_type_id": product_type_id,
             "name": name_of(product_type_id),
             "restock": status,
             "ran_out": ran_out,
+            "to_invent": has_to_be_invented(expand_steps(cur, product_type_id, status["suggested_quantity"], corp_ids)),
             # What put it in the pool, so the panel can show its ranking
             # rather than asking him to take "top earner" on trust.
             "net_profit": profit_by_type.get(product_type_id, 0.0),
@@ -2125,7 +2256,7 @@ def restock_scope(limit=None, window_days=None, price_hub=None, refresh=True, al
         # the earnings order it has always used.
         traceback.print_exc()
         for row in out:
-            row.update(economics=None, sell_hub=None, picked=None)
+            row.update(economics=None, sell_hub=None, picked=None, decryptor=None)
     for row in [row for row in out if row["ran_out"] and row["economics"]]:
         found = row["economics"]
         if not found.get("underwater") or found["age_seconds"] > OLD_PRICES_SECONDS:
@@ -2183,6 +2314,7 @@ def work_out_prices(hub_name=None, include_archived=False, allow_live=False):
     times a day its own were twelve days old.
     """
     hub_name = _or_price_hub(hub_name)
+    pick_decryptors(hub_name, allow_live=allow_live)
     product_economics(None, hub_name, lines=get_plan(include_archived=include_archived), allow_live=allow_live)
     restock_scope(price_hub=hub_name, allow_live=allow_live)
 

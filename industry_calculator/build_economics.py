@@ -48,11 +48,12 @@ from datetime import date
 
 import market_universe
 
+from . import decryptors as _decryptors
 from . import pricing as _pricing
 from . import substitution as _substitution
-from .costing import get_invention_amortization
+from .costing import _find_inventor_blueprint_type_id, get_invention_amortization
 from .pricing import estimate_install_cost
-from .skills import get_material_requirements
+from .skills import get_invention_probability, get_material_requirements
 from .constants import HUB_SYSTEM_IDS
 
 
@@ -361,6 +362,60 @@ def product_build_economics(cur, product_type_id, hub_name, runs=1,
         # of showing a loss rather than just reporting one.
         "cost_driver": _cost_driver(material_lines, build_cost, hub_name),
     }
+
+
+def decryptor_orders(hub_name):
+    """
+    What is for sale of each decryptor at one hub, asked for one by one: for
+    best_decryptor, without the shared snapshot. None when one couldn't be asked.
+    """
+    import market_browser
+    try:
+        return {d["type_id"]: {"sell": (market_browser.get_item_order_book(d["type_id"], hub_name) or {}).get("sell_orders") or []}
+                for d in _decryptors.DECRYPTORS.values()}
+    except Exception as exc:
+        _pricing._report_failed_lookups({"decryptors": exc}, 1, hub_name)
+        return None
+
+
+def best_decryptor(cur, product_type_id, hub_name, hub_caches=None, location_id=None, sell_hub=None, orders=None):
+    """
+    (known, key): the decryptor worth its price for inventing this product, or
+    None for none. known is False when that can't be told now, because there are
+    no prices or something that goes into it has none.
+
+    Which one, and when it is worth it, is decryptors', as on Potential
+    inventions: that guesses the best and has the last word once it is priced
+    in full. With no hub_caches everything is asked for live, except the
+    decryptors: orders are decryptor_orders' then. What each comes to is product_build_economics', like every other
+    figure on the Build Plan, over all the runs of one invented copy.
+    """
+    import db
+
+    blueprint = _blueprint_for_product(cur, product_type_id)
+    inventor = blueprint and _find_inventor_blueprint_type_id(blueprint[0])
+    if inventor is None:
+        return True, None
+
+    def priced(key):
+        like = get_invention_probability(inventor, db.get_primary_character_id(), **({"decryptor_key": key} if key else {}))
+        if not like or not like.get("chance") or not like.get("final_runs"):
+            return None, None
+        found = product_build_economics(
+            cur, product_type_id, hub_name, runs=like["final_runs"], material_efficiency=like["final_me"],
+            hub_caches=hub_caches, location_id=location_id, allow_live=hub_caches is None, decryptor_key=key, sell_hub=sell_hub)
+        return like, found if found["priced"] else None
+
+    like, without = priced(None)
+    orders = orders if hub_caches is None else hub_caches.get(hub_name)
+    if without is None or not orders:
+        return False, None
+    runs = without["runs"]
+    key = _decryptors.best_guess(
+        orders, hub_name, like["chance"], runs, without["invention_cost"] * like["chance"],
+        without["material_cost"] / runs, without["install_cost"] / runs, without["revenue_net"] / runs)
+    with_it = priced(key)[1] if key else None
+    return True, key if with_it and _decryptors.is_better(with_it["per_unit_margin"], without["per_unit_margin"]) else None
 
 
 def economics_for_products(product_type_ids, hub_name, me_by_product=None,

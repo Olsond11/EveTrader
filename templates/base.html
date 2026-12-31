@@ -578,10 +578,10 @@
            self-updating was rejected. #}
         {% set _u = update_state | default({}) %}
         {% if _u.get('newer') %}
-        <div class="panel" style="margin-bottom: 14px; border-left: 3px solid var(--good);">
+        <div style="flex: none; margin-bottom: 14px; padding: 10px 14px; border: 1px solid var(--line); border-left: 3px solid var(--good); border-radius: 6px; background: var(--panel);">
             <strong>Version {{ _u.get('latest') }} is available.</strong>
             You're running {{ app_version }}.
-            <a href="{{ update_download_url }}" target="_blank" rel="noopener">Download it</a>
+            <a href="{{ update_download_url }}" target="_blank" rel="noopener" style="color: var(--accent);">Download it</a>
             and run the installer over the top &mdash; it upgrades in place and leaves your
             database, saved logins and market history exactly where they are.
             <span class="muted" style="display:block; margin-top:4px;">

@@ -210,9 +210,11 @@ def build_plan_add():
         quantity = int(request.form.get("target_quantity", "1"))
     except (TypeError, ValueError):
         return redirect(url_for("build_plan_page"))
-    sell_hub = request.form.get("sell_hub")
+    sell_hub, decryptor = request.form.get("sell_hub"), request.form.get("decryptor")
     added = build_plan.add_item(product_type_id, quantity, note=(request.form.get("note") or None),
-                                sell_hub=sell_hub if sell_hub in _app.TRADE_HUBS else None)
+                                sell_hub=sell_hub if sell_hub in _app.TRADE_HUBS else None,
+                                decryptor=decryptor if decryptor in industry_calculator.DECRYPTORS else build_plan.BEST)
+    build_plan.pick_decryptors()
     return redirect(url_for("build_plan_page", added=added))       # the page opens on it
 
 
@@ -248,7 +250,7 @@ def build_plan_update():
             kwargs["build_location_id"] = int(raw) if raw.isdigit() else None
         if "decryptor" in request.form:
             key = request.form["decryptor"]
-            kwargs["decryptor"] = key if key in industry_calculator.DECRYPTORS else None
+            kwargs["decryptor"] = key if key in industry_calculator.DECRYPTORS or key == build_plan.BEST else None
         if "sell_hub" in request.form:
             hub = request.form["sell_hub"]
             kwargs["sell_hub"] = hub if hub in _app.TRADE_HUBS else None
@@ -259,6 +261,7 @@ def build_plan_update():
             quantity_offset=_int("quantity_offset"),
             **kwargs,
         )
+        build_plan.pick_decryptors()
     return redirect(url_for("build_plan_page", archived="1" if request.form.get("archived") else None))
 
 
@@ -277,7 +280,9 @@ def build_plan_cover_days():
     and 14 is only the starting point.
     """
     try:
-        restock.set_target_cover_days(float(request.form.get("target_cover_days", "")))
+        days = float(request.form.get("target_cover_days", ""))
     except (TypeError, ValueError):
-        pass
+        days = 0
+    if 0 < days <= 365:                     # as the box says
+        restock.set_target_cover_days(days)
     return redirect(url_for("build_plan_page"))
